@@ -394,6 +394,8 @@ class ChapterCache {
 
   static Iterable<String> offlineImages() => _idx.keys.whereType<String>().where((k) => k.startsWith('oimg|')).expand((k) => (_idx.get(k) as List).cast<String>());
 
+  static Stream<BoxEvent> watchChapter(String aid, String cid) => _idx.watch(key: '$aid:$cid');
+
   static bool has(String aid, String cid) => _idx.containsKey('$aid:$cid');
 
   /// 缓存的这章有多少字，没缓存为 null。

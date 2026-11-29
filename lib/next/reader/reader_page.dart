@@ -45,7 +45,7 @@ import '../progress.dart';
 import '../read_state.dart';
 import '../routes.dart';
 import '../rules.dart';
-import '../session.dart' show isCloudflare, sessionProvider, wenku8ClientProvider, wenku8UrlsProvider;
+import '../session.dart' show accessDenied, needsHumanVerification, sessionProvider, wenku8ClientProvider, wenku8UrlsProvider;
 import '../settings.dart';
 import '../stats.dart';
 import '../sync.dart';

@@ -119,7 +119,7 @@ class Api {
       rethrow;
     } catch (e) {
       if (e is DioException && e.type == DioExceptionType.cancel) rethrow;
-      if (isCloudflare(e)) onCloudflare?.call();
+      if (needsHumanVerification(e)) onCloudflare?.call();
       final saved = fresh ? null : await PageStore.get(key);
       if (saved == null) rethrow;
       return await parse(saved);
@@ -234,11 +234,11 @@ class Api {
         } on Wenku8LoginRequiredException {
           rethrow;
         } catch (e) {
-          if (isCloudflare(e)) onCloudflare?.call();
+          if (needsHumanVerification(e)) onCloudflare?.call();
           if (attempt > 0 ||
               _lastFailedSearchHtml != null ||
               isCloudflare(e) ||
-              (e is Wenku8HttpException && e.status == 429) ||
+              (e is Wenku8HttpException && (e.status == 429 || e.status == 403)) ||
               (e is DioException && e.type == DioExceptionType.cancel)) {
             rethrow;
           }

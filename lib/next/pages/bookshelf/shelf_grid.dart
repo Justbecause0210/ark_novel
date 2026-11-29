@@ -1,11 +1,12 @@
 part of '../bookshelf_page.dart';
 
 class _Shelf extends ConsumerStatefulWidget {
-  const _Shelf({super.key, required this.catId, required this.activeTab, required this.topInset, required this.resumeEnabled});
+  const _Shelf({super.key, required this.catId, required this.activeTab, required this.searching, required this.topInset, required this.resumeEnabled});
 
   /// 分类 id：空串是"默认"（全部的书），[_ongoingTab] / [_doneTab] 按是否完结分，其余是自己建的分类
   final String catId;
   final ValueListenable<String> activeTab;
+  final bool searching;
   final ValueListenable<double> topInset;
   final bool resumeEnabled;
 
@@ -25,6 +26,21 @@ class _ShelfState extends ConsumerState<_Shelf> {
   int _arrangeEpoch = 0;
   bool _arrangeDirty = false;
   bool _lastHasSelected = false;
+  (Size, double)? _spineWindow;
+  double _spineHeight = 0;
+  bool _holdingSpineHeight = false;
+
+  double _spineViewportHeight(BuildContext context, BoxConstraints constraints) {
+    final window = (MediaQuery.sizeOf(context), constraints.maxWidth);
+    final height = constraints.maxHeight;
+    // 多选工具栏占位、手机底部导航收放时，沿用勾选前的舞台高度。窗口缩放仍正常重排。
+    if (window != _spineWindow || !_holdingSpineHeight || (_selected.isEmpty && height <= _spineHeight)) {
+      _spineWindow = window;
+      _spineHeight = height;
+      _holdingSpineHeight = false;
+    }
+    return _spineHeight;
+  }
   List<LibBook>? _lastWarmedBooks;
 
   // 3D / 书脊模式焦点书号持久化防抖（400ms），避免快滑每划过一本就写 Hive
@@ -457,11 +473,12 @@ class _ShelfState extends ConsumerState<_Shelf> {
           builder: (context, c) => SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             child: SizedBox(
-              height: c.maxHeight,
+              height: o.display == 5 ? _spineViewportHeight(context, c) : c.maxHeight,
               child: ValueListenableBuilder<String>(
                   valueListenable: widget.activeTab,
                   builder: (context, tab, _) => o.display == 5
                       ? ShelfSpineView(
+                          keyboardActive: tab == widget.catId && !widget.searching,
                           books: books,
                           initialAid: initialFocusAid,
                           onFocusChanged: _saveFocusAid,
@@ -560,12 +577,14 @@ class _ShelfState extends ConsumerState<_Shelf> {
         if (mounted) _syncSelecting();
       });
     }
+    final spineToolbar = o.display == 5 && !(o.sort == ShelfSort.custom && query.isEmpty && !o.filtering);
     return CallbackShortcuts(
       bindings: {
         if (_selected.isNotEmpty) const SingleActivator(LogicalKeyboardKey.escape): () => setState(_selected.clear),
       },
       child: Focus(
         focusNode: _focus,
+        includeSemantics: false,
         child: PopScope(
           canPop: _selected.isEmpty,
           onPopInvokedWithResult: (didPop, _) {
@@ -604,82 +623,86 @@ class _ShelfState extends ConsumerState<_Shelf> {
                   },
                 ),
               ),
-              AppCollapse(
-                visible: _selected.isNotEmpty,
-                axisAlignment: 1.0,
-                duration: AppMotion.standard,
-                reverseDuration: AppMotion.fast,
-                child: Material(
-                  elevation: 3,
-                  color: theme.colorScheme.surfaceContainer,
-                  child: SafeArea(
-                    top: false,
-                    child: Row(
-                      children: [
-                        IconButton(tooltip: hz(context, '取消多选'), icon: const Icon(Icons.close), onPressed: () => setState(_selected.clear)),
-                        Expanded(
-                          child: Row(
-                            children: [
-                              AppCollapse(
-                                visible: _markingRead,
-                                axis: Axis.horizontal,
-                                duration: AppMotion.fast,
-                                child: const Padding(
-                                  padding: EdgeInsets.only(right: 8),
-                                  child: SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
-                                ),
-                              ),
-                              Expanded(
-                                child: AppCrossfade(
-                                  alignment: Alignment.centerLeft,
+              Semantics(
+                container: true,
+                explicitChildNodes: true,
+                child: Visibility(
+                  visible: _selected.isNotEmpty,
+                  maintainState: spineToolbar,
+                  maintainAnimation: spineToolbar,
+                  maintainSize: spineToolbar,
+                  child: Material(
+                    elevation: 3,
+                    color: theme.colorScheme.surfaceContainer,
+                    child: SafeArea(
+                      top: false,
+                      child: Row(
+                        children: [
+                          IconButton(tooltip: hz(context, '取消多选'), icon: const Icon(Icons.close), onPressed: () => setState(_selected.clear)),
+                          Expanded(
+                            child: Row(
+                              children: [
+                                AppCollapse(
+                                  visible: _markingRead,
+                                  axis: Axis.horizontal,
                                   duration: AppMotion.fast,
-                                  child: Text(
-                                    _markingRead ? '正在标为已读…' : '${_selected.length} 本',
-                                    key: ValueKey(_markingRead ? 'marking' : 'n:${_selected.length}'),
-                                    maxLines: 1,
-                                    softWrap: false,
-                                    overflow: TextOverflow.fade,
-                                    style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+                                  child: const Padding(
+                                    padding: EdgeInsets.only(right: 8),
+                                    child: SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
                                   ),
                                 ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        // 和 Mihon 一样只放图标（长按看名字），文字按钮一行放不下
-                        IconButton(tooltip: hz(context, '全选'), icon: const Icon(Icons.select_all), onPressed: () => setState(() => _selected.addAll(books.map((b) => b.aid)))),
-                        AppCollapse(
-                          visible: _selected.length == 1,
-                          axis: Axis.horizontal,
-                          duration: AppMotion.fast,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(tooltip: hz(context, '改名'), icon: const Icon(Icons.drive_file_rename_outline), onPressed: _rename),
-                              IconButton(tooltip: hz(context, '封面'), icon: const Icon(Icons.image_outlined), onPressed: _pickCover),
-                            ],
-                          ),
-                        ),
-                        IconButton(tooltip: hz(context, '分类'), icon: const Icon(Icons.label_outline), onPressed: _setCats),
-                        IconButton(tooltip: hz(context, '移出书架'), icon: const Icon(Icons.delete_outline), onPressed: _remove),
-                        PopupMenuButton<VoidCallback>(
-                          tooltip: hz(context, '更多'),
-                          onSelected: (f) => f(),
-                          itemBuilder: (_) => [
-                            PopupMenuItem(value: _download, child: const ListTile(dense: true, contentPadding: EdgeInsets.zero, leading: Icon(Icons.download_outlined), title: Text('下载'))),
-                            PopupMenuItem(
-                              enabled: !_markingRead,
-                              value: _markRead,
-                              child: ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: _markingRead ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.done_all),
-                                title: Text(_markingRead ? '正在标为已读…' : '标为已读'),
-                              ),
+                                Expanded(
+                                  child: AppCrossfade(
+                                    alignment: Alignment.centerLeft,
+                                    duration: AppMotion.fast,
+                                    child: Text(
+                                      _markingRead ? '正在标为已读…' : '${_selected.length} 本',
+                                      key: ValueKey(_markingRead ? 'marking' : 'n:${_selected.length}'),
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      overflow: TextOverflow.fade,
+                                      style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ],
-                        ),
-                      ],
+                          ),
+                          // 和 Mihon 一样只放图标（长按看名字），文字按钮一行放不下
+                          IconButton(tooltip: hz(context, '全选'), icon: const Icon(Icons.select_all), onPressed: () => setState(() => _selected.addAll(books.map((b) => b.aid)))),
+                          AppCollapse(
+                            visible: _selected.length == 1,
+                            axis: Axis.horizontal,
+                            duration: AppMotion.fast,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(tooltip: hz(context, '改名'), icon: const Icon(Icons.drive_file_rename_outline), onPressed: _rename),
+                                IconButton(tooltip: hz(context, '封面'), icon: const Icon(Icons.image_outlined), onPressed: _pickCover),
+                              ],
+                            ),
+                          ),
+                          IconButton(tooltip: hz(context, '分类'), icon: const Icon(Icons.label_outline), onPressed: _setCats),
+                          IconButton(tooltip: hz(context, '移出书架'), icon: const Icon(Icons.delete_outline), onPressed: _remove),
+                          PopupMenuButton<VoidCallback>(
+                            tooltip: hz(context, '更多'),
+                            onSelected: (f) => f(),
+                            itemBuilder: (_) => [
+                              PopupMenuItem(value: _download, child: const ListTile(dense: true, contentPadding: EdgeInsets.zero, leading: Icon(Icons.download_outlined), title: Text('下载'))),
+                              PopupMenuItem(
+                                enabled: !_markingRead,
+                                value: _markRead,
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: _markingRead ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.done_all),
+                                  title: Text(_markingRead ? '正在标为已读…' : '标为已读'),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -696,6 +719,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
   void _toggle(String aid) {
     // 第一本长按时重一点的震动，之后点选轻一点
     _selected.isEmpty ? HapticFeedback.mediumImpact() : HapticFeedback.selectionClick();
+    if (_selected.isEmpty && _spineHeight > 0) _holdingSpineHeight = true;
     setState(() => _selected.contains(aid) ? _selected.remove(aid) : _selected.add(aid));
     if (_selected.isNotEmpty) _focus.requestFocus(); // 保证桌面端按 Esc 可直接退出多选
   }
@@ -740,7 +764,9 @@ class _ShelfState extends ConsumerState<_Shelf> {
     });
   }
 
-  void _tap(LibBook b) => _selected.isEmpty ? _openAndRefresh(Routes.novel(b.aid), b.aid) : _toggle(b.aid);
+  bool get _tapSelects => _selected.isNotEmpty || HardwareKeyboard.instance.isMetaPressed;
+
+  void _tap(LibBook b) => !_tapSelects ? _openAndRefresh(Routes.novel(b.aid), b.aid) : _toggle(b.aid);
 
   /// 立体模式下面的按钮：读过的接着读，没读过的从第一卷开始读，没有分卷信息就打开卷册页。
   /// 这是这一屏的主按钮，不受设置里封面角「继续阅读」小按钮开关的影响
@@ -870,7 +896,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
-          onTap: () => _selected.isEmpty ? _openAndRefresh(Routes.volumes(b.aid), b.aid) : _toggle(b.aid),
+          onTap: () => !_tapSelects ? _openAndRefresh(Routes.volumes(b.aid), b.aid) : _toggle(b.aid),
           onLongPress: () => _toggle(b.aid),
           onSecondaryTap: () => _toggle(b.aid),
           child: _ShelfStackTile(book: b, catId: widget.catId, activeTab: widget.activeTab, badge: badge, coverSize: coverSize),

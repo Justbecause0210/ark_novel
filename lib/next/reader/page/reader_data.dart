@@ -139,7 +139,7 @@ Future<Content> _fetchChapterRaw(
     if (!isLockedContent(content) || !unlock.enabled) return content;
     return await unlock.chapter(aid, cid, () => catalogue(cancelToken));
   } catch (e) {
-    if (isCloudflare(e)) onCloudflare?.call();
+    if (needsHumanVerification(e)) onCloudflare?.call();
     rethrow;
   }
 }
@@ -213,20 +213,30 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
         allowChallengeFallback: allowChallenge,
         onCloudflare: allowChallenge ? () => ref.read(sessionProvider.notifier).markNeedsVerify() : null,
       );
+      if (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty) {
+        final text = formatChapter(raw.text);
+        return Chapter(text: text, images: const [], marks: ReplaceRules.marks(text, null, key.$1), locked: true);
+      }
+      // 读过的章节顺手存下来，断网也能再看；写失败不影响阅读。取的这会儿刚好清了缓存、或者开启了无痕阅读时不写回去
+      if (!Incognito.on) {
+        try {
+          await ChapterCache.put(key.$1, key.$2, raw, ticket: ticket);
+        } catch (_) {}
+      }
     } on ChapterLockedException catch (e) {
       // 受限书里取不到的章（多半是插图）：给一句说明照常往后翻；不存缓存，下次还会再试
       final text = formatChapter(e.message);
       return Chapter(text: text, images: const [], marks: ReplaceRules.marks(text, null, key.$1), locked: true);
-    }
-    if (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty) {
-      final text = formatChapter(raw.text);
-      return Chapter(text: text, images: const [], marks: ReplaceRules.marks(text, null, key.$1), locked: true);
-    }
-    // 读过的章节顺手存下来，断网也能再看；写失败不影响阅读。取的这会儿刚好清了缓存、或者开启了无痕阅读时不写回去
-    if (!Incognito.on) {
-      try {
-        await ChapterCache.put(key.$1, key.$2, raw, ticket: ticket);
-      } catch (_) {}
+    } catch (error) {
+      if (!accessDenied(error) || !ref.mounted) rethrow;
+      // 预取和前台读取可以同时进行。只响应这一章实际落盘，避免重复向网站请求。
+      final writes = ChapterCache.watchChapter(key.$1, key.$2).where((event) => !event.deleted).listen((_) {
+        if (ref.mounted) ref.invalidateSelf();
+      });
+      ref.onDispose(writes.cancel);
+      raw = await ChapterCache.get(key.$1, key.$2);
+      if (raw == null || isLockedContent(raw)) rethrow;
+      await writes.cancel();
     }
   }
   // 请求完成后加入有界保活队列（上限 4 章、每章 90 秒）：加载中若用户切章或退出，autoDispose 会立刻触发上面的 CancelToken 取消网络请求

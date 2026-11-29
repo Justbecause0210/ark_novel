@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
 
@@ -31,7 +32,7 @@ enum _GuardState { none, challenge, blocked }
 
 /// 内嵌浏览器页，两种用法：
 /// - 登录（[username] 不为空）：打开登录页，过完 Cloudflare 验证后把用户名、密码、有效期填进表单提交，出现登录 cookie 后返回
-/// - 验证（[username] 为空）：只打开站点，让用户通过 Cloudflare 验证（游客、已登录都能用），出现 `cf_clearance` 后返回，也可以点右上角"完成"
+/// - 验证（[username] 为空）：只打开站点，让用户通过 Cloudflare 验证（游客、已登录都能用），出现 `cf_clearance` 后返回，普通页面提供「返回重试」
 ///
 /// 只在登录页本身的域名上、表单提交到同一域名时才自动填密码。
 class LoginWebViewPage extends ConsumerStatefulWidget {
@@ -97,7 +98,7 @@ String defaultVerifyUrl({required String? url, required String? host, required W
 }
 
 class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
-  final _cookieManager = CookieManager.instance();
+  late final _cookieManager = CookieManager.instance();
   late final WebUri _initialUri = WebUri(widget.url);
   late final String _host = Uri.parse(widget.url).host;
   // 站点可能在 wenku8.net 和 www.wenku8.net 之间跳转，按主域名判断
@@ -109,9 +110,56 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
   bool _done = false;
   bool _submitted = false;
   int _progress = 0;
-  int _checkSeq = 0;
+  int _navigation = 0;
+  Timer? _loadTimer;
+  int? _mainStatus;
+  bool _loadFailed = false;
+  bool _canRetryRequest = false;
   String? _ua;
   final _events = <String>[]; // 最近的页面加载 / 报错记录，复制诊断信息时带上
+
+  void _waitForPage() {
+    _loadTimer?.cancel();
+    _loadTimer = Timer(const Duration(seconds: 20), () => _showLoadFailure('网页加载超时，请检查网络后重试'));
+  }
+
+  @override
+  void dispose() {
+    _loadTimer?.cancel();
+    super.dispose();
+  }
+
+  void _showLoadFailure(String description) {
+    if (!mounted || _done) return;
+    _loadTimer?.cancel();
+    _navigation++;
+    setState(() {
+      _loadFailed = true;
+      _canRetryRequest = false;
+      _hint = description;
+    });
+  }
+
+  Future<void> _retryLoad() async {
+    _waitForPage();
+    setState(() {
+      _loadFailed = false;
+      _blocked = false;
+      _canRetryRequest = false;
+      _mainStatus = null;
+      _hint = '正在重新加载…';
+    });
+    final controller = _controller;
+    if (controller == null) {
+      await _prepare();
+    } else {
+      try {
+        await controller.loadUrl(urlRequest: URLRequest(url: _initialUri));
+      } catch (_) {
+        _showLoadFailure('网页重新加载失败，请稍后重试');
+      }
+    }
+  }
 
   void _log(String line) {
     _events.add('${DateTime.now().toIso8601String().substring(11, 19)} $line');
@@ -133,6 +181,18 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
   }
 
   Future<void> _prepare() async {
+    try {
+      await _prepareWebView().timeout(const Duration(seconds: 12));
+      if (mounted) {
+        _waitForPage();
+        setState(() => _ready = true);
+      }
+    } catch (_) {
+      _showLoadFailure('内置网页初始化失败，请重试');
+    }
+  }
+
+  Future<void> _prepareWebView() async {
     await applyWebViewProxy(ref.read(sessionStoreProvider).proxy);
     final webUri = WebUri(widget.url);
     if (widget.isLogin) {
@@ -152,7 +212,6 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
         await syncWebViewLoginCookies(ref.read(sessionStoreProvider).cookie, ['https://$_host', 'https://www.wenku8.net', 'https://www.wenku8.cc']);
       }
     }
-    if (mounted) setState(() => _ready = true);
   }
 
   /// 找到带密码框的表单，确认提交地址和当前页面同域、https，再填值提交。返回 null 表示已提交，否则是没填的原因（例如还在验证页）。
@@ -249,40 +308,50 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
       final dom = await c.evaluateJavascript(
         source: "!!document.querySelector('#challenge-form, #challenge-running, .cf-turnstile, #cf-challenge-running, iframe[src*=\"challenges.cloudflare.com\"]')",
       );
-      if (dom == true) return _GuardState.challenge;
       final blockedBody = await c.evaluateJavascript(
         source: "(() => { const t = (document.body?.innerText || '').slice(0, 600).toLowerCase(); return t.includes('sorry, you have been blocked') || t.includes('you have been blocked') || t.includes('error 1015') || t.includes('error 1020'); })()",
       );
       if (blockedBody == true) return _GuardState.blocked;
-      return _GuardState.none;
+      return dom == true ? _GuardState.challenge : _GuardState.none;
     } catch (_) {
       return _GuardState.none;
     }
   }
 
   Future<void> _check(InAppWebViewController c, WebUri? uri) async {
-    if (_done || uri == null) return;
+    final navigation = _navigation;
+    try {
+      await _checkPage(c, uri);
+    } catch (_) {
+      if (navigation == _navigation) _showLoadFailure('无法读取网页状态，请重新加载');
+    }
+  }
+
+  Future<void> _checkPage(InAppWebViewController c, WebUri? uri) async {
+    if (_done || _loadFailed || uri == null) return;
+    final navigation = _navigation;
     _log('加载完成 ${uri.host}${uri.path}');
     _ua ??= await _readUserAgent(c);
-    if (!widget.isLogin && await _finishIfVerifyCleared(c, uri)) return;
+    if (!mounted || navigation != _navigation) return;
     if (!isTrustedLoginHost(uri.host, _host)) {
       if (mounted) {
         setState(() {
           _blocked = false;
           _status = widget.isLogin ? '当前在其他域名 ${uri.host}，不会自动填表（登录页是 $_host）' : '站点已跳转到 ${uri.host}（原验证域名 $_host）';
-          _hint = widget.isLogin ? '当前跳转到 ${uri.host}，为保护账号安全未自动填写密码' : '站点已跳转到 ${uri.host}，若验证已完成可点右上角「完成」返回';
+          _hint = widget.isLogin ? '当前跳转到 ${uri.host}，为保护账号安全未自动填写密码' : '站点已跳转到 ${uri.host}，可使用返回按钮回到原页面';
         });
       }
       return;
     }
     final guard = await _guardState(c);
     final names = (await _cookiesOf(uri)).map((e) => e.name).toSet();
+    if (!mounted || navigation != _navigation) return;
     _status = '${uri.host}${uri.path}  登录cookie：${names.any((n) => n.startsWith('jieqiUserInfo')) ? '有' : '无'}  已填表：${_submitted ? '是' : '否'}';
     if (guard == _GuardState.blocked) {
       if (mounted) {
         setState(() {
           _blocked = true;
-          _hint = '当前网络/IP 已被 Cloudflare 拒绝访问（403 封锁页），无法通过点击验证解除，请尝试切换网络、更换代理节点或切换站点线路';
+          _hint = '网站拒绝了当前请求。可返回检查网络设置，或稍后重新加载';
         });
       }
       return;
@@ -297,6 +366,10 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
       return;
     }
     if (_blocked && mounted) setState(() => _blocked = false);
+    if ((_mainStatus ?? 0) >= 400) {
+      _showLoadFailure('网站返回 HTTP $_mainStatus，请稍后重试');
+      return;
+    }
     if (widget.isLogin) {
       if (names.any((n) => n.startsWith('jieqiUserInfo'))) return _finish(c, uri);
       String? why;
@@ -321,38 +394,16 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
       _status = '${uri.host}${uri.path}  登录cookie：无  已填表：${_submitted ? '是' : '否${why == null ? '' : '（$why）'}'}';
     } else if (names.contains('cf_clearance')) {
       await _finish(c, uri);
-    } else if (mounted) {
-      // 未出现 Cloudflare 质询页且未下发 cf_clearance：稍候 650ms 复检，若仍无质询且已加载正常站点内容则自动回写 cookie/UA 返回，避免把网页登录页晾给用户
-      final seq = ++_checkSeq;
-      setState(() => _hint = '正在检查验证状态…');
-      Future<void>.delayed(const Duration(milliseconds: 650), () async {
-        if (!mounted || _done || seq != _checkSeq) return;
-        final curUri = await c.getUrl() ?? uri;
-        if (!mounted || _done || seq != _checkSeq) return;
-        if (await _finishIfVerifyCleared(c, curUri)) return;
-        final nextGuard = await _guardState(c);
-        if (!mounted || _done || seq != _checkSeq) return;
-        if (nextGuard == _GuardState.challenge) {
-          setState(() {
-            _blocked = false;
-            _hint = '请点击完成页面中的 Cloudflare 人机验证，通过后将自动继续…${_appleProxyNote()}';
-          });
-          return;
-        }
-        if (nextGuard == _GuardState.blocked) {
-          setState(() {
-            _blocked = true;
-            _hint = '当前网络/IP 已被 Cloudflare 拒绝访问（403 封锁页），无法通过点击验证解除，请尝试切换网络、更换代理节点或切换站点线路';
-          });
-          return;
-        }
-        final hasContent = await c.evaluateJavascript(source: "((document.body?.innerText || '').trim().length > 0 || (document.title || '').trim().length > 0)");
-        if (!mounted || _done || seq != _checkSeq) return;
-        if (hasContent == true) {
-          await _finish(c, curUri);
-        } else {
-          setState(() => _hint = '页面已加载，若已正常显示网站内容可点右上角「完成」返回');
-        }
+    } else {
+      final content = await c.evaluateJavascript(source: "((document.body?.innerText || '').trim().length > 0)");
+      if (!mounted || _done || navigation != _navigation) return;
+      if (content != true) {
+        _showLoadFailure('网页没有显示内容，请重试');
+        return;
+      }
+      setState(() {
+        _canRetryRequest = true;
+        _hint = '此页未要求人机验证，可以返回重试原请求';
       });
     }
   }
@@ -376,13 +427,15 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
         title: Text(widget.title),
         actions: [
           if (_ready) IconButton(tooltip: hz(context, '复制诊断信息'), icon: const Icon(Icons.bug_report_outlined), onPressed: _copyDiagnostics),
-          if (_ready)
+          if (_loadFailed || _blocked)
+            TextButton(onPressed: _retryLoad, child: const Text('重新加载')),
+          if (_ready && !_loadFailed && !_blocked && (widget.isLogin || _canRetryRequest))
             TextButton(
               onPressed: () async {
                 final c = _controller;
                 if (c != null) await _finish(c, (await c.getUrl()) ?? WebUri(widget.url));
               },
-              child: const Text('完成'),
+              child: Text(widget.isLogin ? '完成' : '返回重试'),
             ),
         ],
         bottom: _progress < 100
@@ -420,7 +473,7 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
               ),
             ),
       body: !_ready
-          ? const SizedBox.shrink()
+          ? (_loadFailed ? const SizedBox.shrink() : const Center(child: CircularProgressIndicator()))
           : InAppWebView(
               initialUrlRequest: URLRequest(url: WebUri(widget.url)),
               // Android 15/16 + Impeller 下 Hybrid Composition 容易导致 WebView 网页输入框无法唤起软键盘，使用 TLHC（useHybridComposition: false）修复输入焦点
@@ -448,14 +501,32 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
                 }
                 return NavigationActionPolicy.ALLOW;
               },
-              onLoadStop: _check,
+              onLoadStart: (_, _) {
+                if (!mounted || _done) return;
+                _navigation++;
+                _waitForPage();
+                setState(() {
+                  _canRetryRequest = false;
+                  _loadFailed = false;
+                  _blocked = false;
+                  _mainStatus = null;
+                  _hint = '正在加载网页…';
+                });
+              },
+              onLoadStop: (controller, uri) async {
+                _loadTimer?.cancel();
+                await _check(controller, uri);
+              },
               onReceivedError: (c, req, err) {
                 _log('出错 ${req.url.host}${req.url.path}：${err.description}');
-                if (!widget.isLogin && !_done && req.isForMainFrame != false) {
-                  _finishIfVerifyCleared(c, _initialUri);
+                if (req.isForMainFrame == true && err.type != WebResourceErrorType.CANCELLED) {
+                  _showLoadFailure('网页加载失败：${err.description}');
                 }
               },
-              onReceivedHttpError: (_, req, res) => _log('HTTP ${res.statusCode} ${req.url.host}${req.url.path}'),
+              onReceivedHttpError: (_, req, res) {
+                _log('HTTP ${res.statusCode} ${req.url.host}${req.url.path}');
+                if (req.isForMainFrame == true) _mainStatus = res.statusCode;
+              },
             ),
     );
   }

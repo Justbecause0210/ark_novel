@@ -103,7 +103,7 @@ class StatePanel extends ConsumerWidget {
     final art = CharacterArt.of(context);
     final isError = error != null || onRetry != null;
     final shownDetail = error != null ? friendlyError(error!) : detail;
-    final canSwitchNode = error != null && !isCloudflare(error!) && !isWebPreview && ref.watch(nodeProvider) == Wenku8Node.wwwWenku8Net;
+    final canSwitchNode = error != null && !isCloudflare(error!) && !accessDenied(error) && !isWebPreview && ref.watch(nodeProvider) == Wenku8Node.wwwWenku8Net;
     final artCacheHeight = (140 * MediaQuery.devicePixelRatioOf(context)).round();
     return Semantics(
       container: true,
@@ -144,7 +144,9 @@ class StatePanel extends ConsumerWidget {
               ),
             ),
           ],
-          if (error != null && isCloudflare(error!))
+          if (accessDenied(error))
+            Center(child: TextButton(onPressed: () => context.push(Routes.settingsSection('network')), child: const Text('网络设置'))),
+          if (needsHumanVerification(error))
             Padding(
               padding: const EdgeInsets.only(top: 12),
               child: Center(

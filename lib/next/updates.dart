@@ -12,7 +12,7 @@ import 'library.dart';
 import 'net_state.dart';
 import 'progress.dart';
 import 'read_state.dart';
-import 'session.dart' show friendlyError, isCloudflare;
+import 'session.dart' show accessDenied, friendlyError, isCloudflare;
 import 'volumes.dart';
 
 class UpdateEntry {
@@ -32,7 +32,17 @@ class UpdateStore {
 
   static Box get _box => Hive.box('session');
 
-  static List<UpdateEntry> feed() => ((_box.get('updates') as List?) ?? const []).cast<Map>().map((e) {
+  // 列表按发现时间倒序；旧版本可能在不同轮次重复写入同一章。
+  static Iterable<Map> _distinctChapters(Iterable<Map> rows) sync* {
+    final seen = <(String, String)>{};
+    for (final e in rows) {
+      if (seen.add((e['aid'] as String, e['cid'] as String))) yield e;
+    }
+  }
+
+  static Iterable<Map> get _rows => _distinctChapters(((_box.get('updates') as List?) ?? const []).whereType<Map>());
+
+  static List<UpdateEntry> feed() => _rows.map((e) {
     return UpdateEntry(aid: e['aid'] as String, title: e['title'] as String, img: e['img'] as String, chapter: e['chapter'] as String, cid: e['cid'] as String, time: DateTime.fromMillisecondsSinceEpoch(e['time'] as int));
   }).toList();
 
@@ -44,14 +54,8 @@ class UpdateStore {
   static Future<void> markSeen() => _box.put('updates:seen', DateTime.now().millisecondsSinceEpoch);
 
   static int unread() {
-    final raw = _box.get('updates') as List?;
-    if (raw == null || raw.isEmpty) return 0;
     final seen = lastSeen;
-    var count = 0;
-    for (final item in raw) {
-      if (item is Map && ((item['time'] as int?) ?? 0) > seen) count++;
-    }
-    return count;
+    return _rows.where((e) => ((e['time'] as int?) ?? 0) > seen).length;
   }
 
   /// 这本书最近一次发现更新的时间（毫秒），没有为 0。
@@ -61,7 +65,7 @@ class UpdateStore {
 
   static Future<void> save(Map<String, int> known, List<Map> feed, {required Map<String, int> at}) => _box.putAll({
     'updates:known': known,
-    'updates': feed.take(300).toList(),
+    'updates': _distinctChapters(feed).take(300).toList(),
     'updates:check': DateTime.now().millisecondsSinceEpoch,
     for (final e in at.entries) 'updates:at:${e.key}': e.value,
   });
@@ -154,7 +158,7 @@ class UpdateController extends Notifier<UpdateProgress> {
     return !b.cats.any(exclude.contains);
   }
 
-  static bool _shouldAbortImmediately(Object err) => isCloudflare(err) || (err is Wenku8HttpException && err.status == 429);
+  static bool _shouldAbortImmediately(Object err) => isCloudflare(err) || accessDenied(err) || (err is Wenku8HttpException && err.status == 429);
 
   /// 检查本地书架里的书。第一次只记录当前章节数作为基准，不产生更新。
   /// [force] 为 false 是自动检查（要看间隔和网络限制）；[only] 只检查这几本（检查某个分类）。
@@ -168,6 +172,7 @@ class UpdateController extends Notifier<UpdateProgress> {
       if (force) state = const UpdateProgress(error: '当前处于离线状态，无法检查更新');
       return;
     }
+    if (!ref.mounted || state.running) return;
     final api = ref.read(apiProvider);
     final cancelToken = _cancelToken = CancelToken();
     _cancelled = false;
@@ -183,6 +188,7 @@ class UpdateController extends Notifier<UpdateProgress> {
           if ((only == null ? _catOk(b) && !(firstRun && known.containsKey(b.aid)) : only.contains(b.aid)) && _wanted(b, known)) b.aid: (title: b.title, img: b.img),
       };
       final feed = UpdateStore.feed().map((e) => {'aid': e.aid, 'title': e.title, 'img': e.img, 'chapter': e.chapter, 'cid': e.cid, 'time': e.time.millisecondsSinceEpoch}).toList();
+      final recorded = {for (final e in feed) (e['aid'], e['cid'])};
       final at = <String, int>{};
       final fresh = <Map>[];
       var succeeded = 0;
@@ -208,9 +214,10 @@ class UpdateController extends Notifier<UpdateProgress> {
           if (before != null && chapters.length > before) {
             final now = DateTime.now().millisecondsSinceEpoch;
             for (final c in chapters.skip(before)) {
+              if (!recorded.add((e.key, c.cid))) continue;
+              at[e.key] = now;
               fresh.add({'aid': e.key, 'title': e.value.title, 'img': e.value.img, 'chapter': c.title, 'cid': c.cid, 'time': now});
             }
-            at[e.key] = now;
           }
           known[e.key] = chapters.length;
         } catch (err) {

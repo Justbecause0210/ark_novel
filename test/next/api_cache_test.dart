@@ -115,7 +115,7 @@ void main() {
     final client = Wenku8Client(baseUrl: () => base, charset: () => CharsetType.gbk, headers: const {}, dio: Dio()..httpClientAdapter = adapter, rateLimitPause: Duration.zero);
     final trackedApi = Api(client, Wenku8Urls(base, CharsetType.gbk), base, 'guest', onCloudflare: () => cfNotified++);
 
-    adapter.responses.addAll([(200, fixture('catalogue.html')), (403, '<html>blocked by cf</html>')]);
+    adapter.responses.addAll([(200, fixture('catalogue.html')), (403, '<title>Just a moment</title>')]);
     final first = await trackedApi.catalogue('2001');
     final second = await trackedApi.catalogue('2001');
     expect(second.map((v) => v.title), first.map((v) => v.title));
@@ -135,7 +135,7 @@ void main() {
     sw.stop();
     expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
     expect(adapter.responses.length, 1);
-    expect(cfNotified, 1);
+    expect(cfNotified, 0);
 
     // 429：Wenku8Client 内试 3 次后立即上抛，search 不再等 5.2s 重跑
     adapter.responses.clear();

@@ -1,10 +1,11 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show listEquals;
-import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerHoverEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
+import 'package:flutter/gestures.dart' show kPrimaryButton, LongPressGestureRecognizer, TapGestureRecognizer, PointerDeviceKind, PointerHoverEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/scheduler.dart' show Ticker;
-import 'package:flutter/services.dart' show HapticFeedback, KeyDownEvent, KeyEvent, KeyRepeatEvent, LogicalKeyboardKey;
+import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, KeyDownEvent, KeyEvent, KeyRepeatEvent, KeyUpEvent, LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'cover_color.dart';
@@ -55,7 +56,8 @@ abstract final class ShelfSpineLayout {
   }
 
   /// 相对中心偏移 [r] 本书的水平中心坐标：书脊紧凑等距排列，中央展开封面紧贴推开两侧邻书。
-  static double centerX(double r, double ws, double d, double gap) => r * (ws + gap) + (d - ws + 2.0 * gap + 12.0) * smoothStepB(r);
+  static double centerX(double r, double ws, double d, double gap, {double reveal = 1}) =>
+      r * (ws + gap) + (d - ws + 2.0 * gap + 12.0) * smoothStepB(r) * math.sin(reveal * math.pi / 2);
 
   /// 计算相对位置 [r] 处书盒的 3D 姿态与双面受光压暗系数。
   static ({double x, double o, double rotY, double rotZ, double z, double dy, double spineShade, double coverShade}) pose(
@@ -64,11 +66,12 @@ abstract final class ShelfSpineLayout {
     double ws,
     double d,
     double gap, {
+    double reveal = 1,
     double lift = 0,
     double tiltY = 0,
     bool reduceMotion = false,
   }) {
-    final o = openness(r);
+    final o = openness(r) * reveal;
     final rotY = (math.pi / 2) * o + (reduceMotion ? 0.0 : tiltY * o);
     final rotZ = reduceMotion ? 0.0 : -0.056 * o; // 抽出时逆时针微倾约 3.2°，克制稳重
     // z_world 负方向朝向观察者：竖插时书脊落在 z=0，抽出后封面向观察者推近 0.14H
@@ -76,7 +79,7 @@ abstract final class ShelfSpineLayout {
     // 中央展开封面严格垂直居中，仅侧面书脊悬停时轻轻上抽，避免顶部越界
     final dy = reduceMotion ? 0.0 : -(lift * 0.042 * h);
     return (
-      x: centerX(r, ws, d, gap),
+      x: centerX(r, ws, d, gap, reveal: reveal),
       o: o,
       rotY: rotY,
       rotZ: rotZ,
@@ -88,16 +91,16 @@ abstract final class ShelfSpineLayout {
   }
 
   /// 计算当前视口内可见的书籍序号，按离中心由远及近排序（远的先画，近的叠在上面）。
-  static List<int> visibleIndices(double page, int count, double stageW, double ws, double d, double gap) {
+  static List<int> visibleIndices(double page, int count, double stageW, double ws, double d, double gap, {double reveal = 1}) {
     if (count <= 0) return const [];
     final step = ws + gap;
     final limitX = stageW / 2 + d * 1.1;
-    final span = ((limitX / math.max(step, 1.0)).ceil() + 2).clamp(2, count);
+    final span = ((limitX / math.max(step, 1.0)).ceil() + 2).clamp(1, count);
     final lo = math.max(0, page.floor() - span);
     final hi = math.min(count - 1, page.ceil() + span);
     final out = <int>[];
     for (var i = lo; i <= hi; i++) {
-      if (centerX(i - page, ws, d, gap).abs() <= limitX) out.add(i);
+      if (centerX(i - page, ws, d, gap, reveal: reveal).abs() <= limitX) out.add(i);
     }
     out.sort((a, b) => (b - page).abs().compareTo((a - page).abs()));
     return out;
@@ -105,6 +108,7 @@ abstract final class ShelfSpineLayout {
 
   /// 根据舞台相对中心的横坐标 [localDx]，从前到后精确命中对应的书（兼顾宽封面与窄书脊）。
   static int? hitTest({
+    double reveal = 1,
     required double localDx,
     required double page,
     required int count,
@@ -113,12 +117,12 @@ abstract final class ShelfSpineLayout {
     required double d,
     required double gap,
   }) {
-    final visible = visibleIndices(page, count, stageW, ws, d, gap);
+    final visible = visibleIndices(page, count, stageW, ws, d, gap, reveal: reveal);
     for (var idx = visible.length - 1; idx >= 0; idx--) {
       final i = visible[idx];
       final r = i - page;
-      final o = openness(r);
-      final cx = centerX(r, ws, d, gap);
+      final o = openness(r) * reveal;
+      final cx = centerX(r, ws, d, gap, reveal: reveal);
       final rotY = (math.pi / 2) * o;
       final halfW = (ws * math.cos(rotY).abs() + d * math.sin(rotY).abs()) / 2 + gap * 0.5;
       if ((localDx - cx).abs() <= halfW) return i;
@@ -136,6 +140,7 @@ class ShelfSpineView extends StatefulWidget {
     this.onFocusChanged,
     required this.selected,
     required this.heroEnabled,
+    this.keyboardActive = true,
     required this.coverOf,
     required this.badgeOf,
     required this.subtitleOf,
@@ -152,6 +157,7 @@ class ShelfSpineView extends StatefulWidget {
   final ValueChanged<String>? onFocusChanged;
   final Set<String> selected;
   final bool heroEnabled;
+  final bool keyboardActive;
   final String Function(LibBook book) coverOf;
   final Widget? Function(LibBook book) badgeOf;
   final String Function(LibBook book) subtitleOf;
@@ -166,8 +172,18 @@ class ShelfSpineView extends StatefulWidget {
   State<ShelfSpineView> createState() => _ShelfSpineViewState();
 }
 
-class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProviderStateMixin {
+class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStateMixin {
   int _cur = 0;
+  late final _reveal = AnimationController(vsync: this, value: 1);
+  int _trip = 0;
+  int? _destination;
+  bool _cruising = false;
+  bool _keyboardTrip = false;
+  int? _interruptedPointer;
+  String? _pressedAid;
+  late final AppLifecycleListener _lifecycle;
+  Timer? _holdTimer;
+  LogicalKeyboardKey? _heldArrow;
   int _dir = 1;
   PageController? _pc;
   double _fraction = 0;
@@ -223,7 +239,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
     final dx = e.localPosition.dx - stageW / 2;
     final dy = e.localPosition.dy - stageH / 2;
     final inVert = dy.abs() <= _h * 0.56;
-    final hit = inVert ? ShelfSpineLayout.hitTest(localDx: dx, page: _page, count: widget.books.length, stageW: stageW, ws: _ws, d: _d, gap: _gap) : null;
+    final hit = inVert ? ShelfSpineLayout.hitTest(reveal: _reveal.value, localDx: dx, page: _page, count: widget.books.length, stageW: stageW, ws: _ws, d: _d, gap: _gap) : null;
     final overBook = hit != null;
     if (overBook != _pointerOverBook) setState(() => _pointerOverBook = overBook);
 
@@ -319,11 +335,13 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
   @override
   void initState() {
     super.initState();
+    _lifecycle = AppLifecycleListener(onInactive: _releaseArrow);
+    FocusManager.instance.addEarlyKeyEventHandler(_onKey);
     _cur = math.max(0, widget.books.indexWhere((b) => b.aid == widget.initialAid));
   }
 
   PageController _controller(double fraction) {
-    if (_pc != null && (fraction - _fraction).abs() < 0.004) return _pc!;
+    if (_pc != null && (_destination != null || _interruptedPointer != null || (fraction - _fraction).abs() < 0.004)) return _pc!;
     final old = _pc;
     _fraction = fraction;
     _pc = PageController(viewportFraction: fraction, initialPage: _cur);
@@ -339,6 +357,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
   @override
   void didUpdateWidget(ShelfSpineView old) {
     super.didUpdateWidget(old);
+    if (!widget.keyboardActive || widget.books.isEmpty) _releaseArrow();
     if (old.books.isEmpty || widget.books.isEmpty) return;
     final aid = old.books[_cur.clamp(0, old.books.length - 1)].aid;
     final i = widget.books.indexWhere((b) => b.aid == aid);
@@ -364,6 +383,11 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
 
   @override
   void dispose() {
+    _stopHold();
+    FocusManager.instance.removeEarlyKeyEventHandler(_onKey);
+    _trip++;
+    _lifecycle.dispose();
+    _reveal.dispose();
     _ticker.dispose();
     _motion.dispose();
     _pc?.dispose();
@@ -371,50 +395,126 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
     super.dispose();
   }
 
-  void _go(int i) {
+  Future<void> _go(int i, {bool keyboard = false}) async {
     final pc = _pc;
-    if (pc == null || !pc.hasClients) return;
+    if (pc == null || !pc.hasClients || widget.books.isEmpty) return;
     final target = i.clamp(0, widget.books.length - 1);
-    if (target == _cur) return;
-    _dir = target > _cur ? 1 : -1;
-    if (_reduceMotion) {
-      pc.jumpToPage(target);
-      return;
+    final trip = ++_trip;
+    _reveal.stop();
+    _cruising = false;
+    _interruptedPointer = null;
+    _keyboardTrip = keyboard;
+    _destination = target;
+    _dir = target >= _page ? 1 : -1;
+    if (pc.position.isScrollingNotifier.value) pc.position.hold(() {});
+    try {
+      if (_reduceMotion) {
+        pc.jumpToPage(target);
+      } else if (keyboard) {
+        // 与手拖共用由页位置决定的翻转姿态，邻书在移向中央时逐渐露出封面。
+        if (_reveal.value < 1) _reveal.animateTo(1, duration: const Duration(milliseconds: 120));
+        var next = target;
+        while (true) {
+          final distance = (next - _page).abs();
+          if (distance > 0.001) {
+            await pc.animateToPage(next, duration: Duration(milliseconds: (300 * distance).round().clamp(75, 340)), curve: Curves.easeInOutSine);
+            if (trip != _trip || !pc.hasClients) return;
+          }
+          final key = _heldArrow;
+          if (key == null) break;
+          next += key == LogicalKeyboardKey.arrowRight ? 1 : -1;
+          if (next < 0 || next >= widget.books.length) break;
+          _cruising = true;
+          _destination = next;
+        }
+      } else {
+        if ((_page - target).abs() > 0.001) {
+          await _reveal.animateTo(0, duration: Duration(milliseconds: (140 * _reveal.value).round()), curve: Curves.easeInOut).orCancel;
+          if (trip != _trip || !pc.hasClients) return;
+          final distance = (target - _page).abs();
+          await pc.animateToPage(target, duration: Duration(milliseconds: (130 + 55 * distance).round().clamp(140, 680)), curve: Curves.easeInOut);
+          if (trip != _trip || !pc.hasClients) return;
+        }
+        await _reveal.animateTo(1, duration: const Duration(milliseconds: 200), curve: Curves.easeOutCubic).orCancel;
+      }
+    } on TickerCanceled {
+      // 另一段切书动画接管，或书架已销毁。
+    } finally {
+      if (_trip == trip) {
+        _cruising = false;
+        _destination = null;
+      }
     }
-    pc.animateToPage(
-      target,
-      duration: Duration(milliseconds: math.min(320 + 50 * (target - _cur).abs(), 720)),
-      curve: kShelfEase,
-    );
   }
 
   void _tapIndex(int i) {
+    _stopHold();
     _focus.requestFocus();
     final book = widget.books[i];
-    if (widget.selected.isNotEmpty) {
-      widget.onToggleSelect(book);
-    } else if (i == _cur) {
+    if (widget.selected.isNotEmpty || HardwareKeyboard.instance.isMetaPressed) {
+      _selectIndex(i);
+    } else if (i == _cur && _destination == null && _interruptedPointer == null) {
       widget.onOpen(book);
     } else {
       _go(i);
     }
   }
 
+  void _selectIndex(int i) {
+    _stopHold();
+    if (i != _cur) {
+      _go(i);
+    } else if (_interruptedPointer != null || _destination != null || (_page - i).abs() > 0.001) {
+      _go(i, keyboard: true);
+    }
+    widget.onToggleSelect(widget.books[i]);
+    _focus.requestFocus();
+  }
+
   int? _hitAtGlobal(Offset globalPos) {
     final box = _stageKey.currentContext?.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize) return null;
     final local = box.globalToLocal(globalPos);
-    return ShelfSpineLayout.hitTest(localDx: local.dx - box.size.width / 2, page: _page, count: widget.books.length, stageW: box.size.width, ws: _ws, d: _d, gap: _gap);
+    return ShelfSpineLayout.hitTest(reveal: _reveal.value, localDx: local.dx - box.size.width / 2, page: _page, count: widget.books.length, stageW: box.size.width, ws: _ws, d: _d, gap: _gap);
+  }
+
+  void _interruptAt(PointerDownEvent event) {
+    final pc = _pc;
+    if (_interruptedPointer != null || pc == null || !pc.hasClients) return;
+    if (_destination == null && !pc.position.isScrollingNotifier.value) return;
+    final index = _hitAtGlobal(event.position);
+    _pressedAid = index == null ? null : widget.books[index].aid;
+    _interruptedPointer = event.pointer;
+    _stopHold();
+    _trip++;
+    _destination = null;
+    _cruising = false;
+    _reveal.stop();
+    if (pc.position.isScrollingNotifier.value) pc.position.hold(() {});
+  }
+
+  int? _pressedIndex(Offset position) {
+    if (_interruptedPointer == null) return _hitAtGlobal(position);
+    final i = widget.books.indexWhere((b) => b.aid == _pressedAid);
+    return i < 0 ? null : i;
+  }
+
+  void _finishPointer(PointerEvent event) {
+    if (_interruptedPointer != event.pointer) return;
+    // 点击和拖动识别器先接管；取消触摸或点在空隙时才就近停靠。
+    scheduleMicrotask(() {
+      if (mounted && _interruptedPointer == event.pointer) _go(_page.round(), keyboard: true);
+    });
   }
 
   void _onTapGlobal(Offset globalPos) {
-    final i = _hitAtGlobal(globalPos);
+    final i = _pressedIndex(globalPos);
     if (i != null) _tapIndex(i);
   }
 
   void _onSelectGlobal(Offset globalPos) {
-    final i = _hitAtGlobal(globalPos);
-    if (i != null) widget.onToggleSelect(widget.books[i]);
+    final i = _pressedIndex(globalPos);
+    if (i != null) _selectIndex(i);
   }
 
   void _onWheel(PointerSignalEvent e) {
@@ -457,17 +557,86 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
     _go(_cur + step);
   }
 
-  KeyEventResult _onKey(FocusNode node, KeyEvent e) {
-    if (e is! KeyDownEvent && e is! KeyRepeatEvent) return KeyEventResult.ignored;
+  bool get _canNavigate {
+    if (!widget.keyboardActive || widget.books.isEmpty || !TickerMode.valuesOf(context).enabled) return false;
+    // 书架在嵌套导航里；分卷页、弹窗和正在编辑的输入框各自处理键盘。
+    for (var route = ModalRoute.of(context); route != null; route = ModalRoute.of(route.navigator!.context)) {
+      if (!route.isCurrent || route.navigator == null) return false;
+    }
+    return FocusManager.instance.primaryFocus?.context?.findAncestorStateOfType<EditableTextState>() == null;
+  }
+
+  void _stopHold() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _heldArrow = null;
+  }
+
+  void _releaseArrow() {
+    _stopHold();
+    if (_cruising) _go(_page.round(), keyboard: true);
+  }
+
+  void _reducedMotionStep() {
+    if (_heldArrow == null || !_canNavigate || !_focus.hasFocus) {
+      _stopHold();
+      return;
+    }
+    _go(_cur + (_heldArrow == LogicalKeyboardKey.arrowRight ? 1 : -1));
+    _holdTimer = Timer(const Duration(milliseconds: 155), _reducedMotionStep);
+  }
+
+  KeyEventResult _onKey(KeyEvent e) {
     final key = e.logicalKey;
-    if (key == LogicalKeyboardKey.arrowRight) {
-      _go(_cur + 1);
-    } else if (key == LogicalKeyboardKey.arrowLeft) {
-      _go(_cur - 1);
-    } else if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
-      _tapIndex(_cur);
-    } else {
+    if (e is KeyUpEvent) {
+      if (key == _heldArrow) _releaseArrow();
       return KeyEventResult.ignored;
+    }
+    final open = key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter;
+    final arrow = key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.arrowLeft;
+    final traversal = key == LogicalKeyboardKey.tab || key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown;
+    if (!open && !arrow && !traversal) return KeyEventResult.ignored;
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isMetaPressed || keyboard.isControlPressed || keyboard.isAltPressed || (keyboard.isShiftPressed && key != LogicalKeyboardKey.tab)) {
+      return KeyEventResult.ignored;
+    }
+    final pc = _pc;
+    if (!_canNavigate || pc == null || !pc.hasClients) return KeyEventResult.ignored;
+    if (e is KeyRepeatEvent) return KeyEventResult.handled;
+    if (e is! KeyDownEvent) return KeyEventResult.ignored;
+    if (traversal) {
+      _releaseArrow();
+    } else {
+      _stopHold();
+    }
+    _focus.requestFocus();
+    if (arrow) {
+      _heldArrow = key;
+      final step = key == LogicalKeyboardKey.arrowRight ? 1 : -1;
+      final page = _page;
+      final target = _destination;
+      final adjacent = step > 0 ? page.floor() + 1 : page.ceil() - 1;
+      var next = adjacent;
+      if (target != null && _keyboardTrip && !_cruising) {
+        // 连点最多领先当前画面一本；反向时回到眼前这一步的起点。
+        if ((target - page) * step > 0) {
+          next = adjacent + step;
+        } else if ((target - page) * step < 0) {
+          next = step > 0 ? page.ceil() : page.floor();
+        }
+      }
+      _go(next, keyboard: true);
+      if (_reduceMotion) _holdTimer = Timer(const Duration(milliseconds: 330), _reducedMotionStep);
+    } else if (open) {
+      final index = (_cruising ? _page.round() : (_destination ?? _cur)).clamp(0, widget.books.length - 1);
+      if (_destination != null) {
+        _trip++;
+        _destination = null;
+        _cruising = false;
+        _reveal.value = 1;
+        pc.jumpToPage(index);
+      }
+      widget.onOpen(widget.books[index]);
     }
     return KeyEventResult.handled;
   }
@@ -493,7 +662,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
         _gap = m.gap;
         final stageH = ShelfSpineLayout.stageHeight(m.h);
         final canScroll = stageH + infoH > height + 1;
-        final pc = _controller(((m.ws + m.gap) / math.max(c.maxWidth, 1.0)).clamp(0.08, 0.85));
+        final pc = _controller((m.d * 0.5 / math.max(c.maxWidth, 1.0)).clamp(0.08, 0.85));
         final cur = _cur.clamp(0, books.length - 1);
         final widthChanged = (_lastCoverWidth - m.d).abs() > 8;
         if (widthChanged) {
@@ -506,9 +675,9 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
           });
         }
         return Focus(
-          autofocus: true,
           focusNode: _focus,
-          onKeyEvent: _onKey,
+          onFocusChange: (focused) { if (!focused) _releaseArrow(); },
+          includeSemantics: false,
           child: Listener(
             onPointerSignal: _onWheel,
             child: SingleChildScrollView(
@@ -570,6 +739,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
     Widget? badgeFor(LibBook b) => badges.containsKey(b.aid) ? badges[b.aid] : (badges[b.aid] = widget.badgeOf(b));
     // 舞台对外只暴露一个稳定的 Semantics 节点，屏蔽内部窄页 PageView 高频增删/重挂，规避 macOS AXNode 闪退
     return Semantics(
+      container: true,
       button: true,
       selected: widget.selected.contains(curBook.aid),
       label: curBook.shown,
@@ -585,46 +755,77 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
           child: ClipRect(
             key: _stageKey,
             clipper: const ShelfSidesClipper(),
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTapUp: (d) => _onTapGlobal(d.globalPosition),
-              onLongPressStart: (d) => _onSelectGlobal(d.globalPosition),
-              onSecondaryTapUp: (d) => _onSelectGlobal(d.globalPosition),
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  IgnorePointer(
-                    child: AnimatedBuilder(
-                      animation: Listenable.merge([pc, _motion]),
-                      builder: (context, _) {
-                        final p = _page;
-                        final shown = ShelfSpineLayout.visibleIndices(p, books.length, stageW, _ws, _d, _gap);
-                        return Stack(
-                          alignment: Alignment.center,
-                          clipBehavior: Clip.none,
-                          children: [for (final i in shown) _cuboidBook(i, i - p, persp, spineBodyFor, badgeFor)],
-                        );
-                      },
-                    ),
-                  ),
-                  PageView.builder(
-                    controller: pc,
-                    itemCount: books.length,
-                    pageSnapping: false,
-                    physics: const ShelfFlingSnapPhysics(),
-                    onPageChanged: (i) {
-                      HapticFeedback.selectionClick();
-                      setState(() {
-                        if (i != _cur) _dir = i > _cur ? 1 : -1;
-                        _cur = i;
-                      });
-                      if (_lifts.isNotEmpty || _tiltX != 0 || _tiltY != 0) _ensureTicking();
-                      widget.onFocusChanged?.call(books[i].aid);
-                      _precacheAround(i);
+            child: Listener(
+              onPointerDown: _interruptAt,
+              onPointerUp: _finishPointer,
+              onPointerCancel: _finishPointer,
+              child: RawGestureDetector(
+                behavior: HitTestBehavior.translucent,
+                gestures: {
+                  TapGestureRecognizer: GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                    () => TapGestureRecognizer(debugOwner: this),
+                    (tap) {
+                      tap.onTapUp = (d) => _onTapGlobal(d.globalPosition);
+                      tap.onSecondaryTapUp = (d) => _onSelectGlobal(d.globalPosition);
                     },
-                    itemBuilder: (context, i) => SizedBox.expand(key: ValueKey('shelf-spine-hit-${books[i].aid}')),
                   ),
-                ],
+                  LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                    // 按住正在移动的书架可以稍后再拖，静止书架上的长按仍进入多选。
+                    () => LongPressGestureRecognizer(debugOwner: this, allowedButtonsFilter: (buttons) =>
+                        buttons == kPrimaryButton && _destination == null && _interruptedPointer == null && _pc?.hasClients == true && !_pc!.position.isScrollingNotifier.value),
+                    (press) => press.onLongPressStart = (d) => _onSelectGlobal(d.globalPosition),
+                  ),
+                },
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    IgnorePointer(
+                      child: AnimatedBuilder(
+                        animation: Listenable.merge([pc, _motion, _reveal]),
+                        builder: (context, _) {
+                          final p = _page;
+                          final shown = ShelfSpineLayout.visibleIndices(p, books.length, stageW, _ws, _d, _gap, reveal: _reveal.value);
+                          return Stack(
+                            alignment: Alignment.center,
+                            clipBehavior: Clip.none,
+                            children: [for (final i in shown) _cuboidBook(i, i - p, persp, spineBodyFor, badgeFor)],
+                          );
+                        },
+                      ),
+                    ),
+                    NotificationListener<ScrollStartNotification>(
+                      onNotification: (event) {
+                        if (event.dragDetails != null && (_interruptedPointer != null || _destination != null)) {
+                          _interruptedPointer = null;
+                          _stopHold();
+                          _trip++;
+                          _destination = null;
+                          _cruising = false;
+                          _reveal.animateTo(1, duration: const Duration(milliseconds: 120), curve: Curves.easeOut);
+                        }
+                        return false;
+                      },
+                      child: PageView.builder(
+                        key: ObjectKey(pc),
+                        controller: pc,
+                        itemCount: books.length,
+                        pageSnapping: false,
+                        physics: const ShelfFlingSnapPhysics(spineGlide: true),
+                        onPageChanged: (i) {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            if (i != _cur) _dir = i > _cur ? 1 : -1;
+                            _cur = i;
+                          });
+                          if (_lifts.isNotEmpty || _tiltX != 0 || _tiltY != 0) _ensureTicking();
+                          widget.onFocusChanged?.call(books[i].aid);
+                          _precacheAround(i);
+                        },
+                        itemBuilder: (context, i) => SizedBox.expand(key: ValueKey('shelf-spine-hit-${books[i].aid}')),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -644,7 +845,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
   ) {
     final book = widget.books[i];
     final lift = _reduceMotion ? 0.0 : (_lifts[i] ?? 0.0);
-    final pose = ShelfSpineLayout.pose(r, _h, _ws, _d, _gap, lift: lift, tiltY: _tiltY, reduceMotion: _reduceMotion);
+    final pose = ShelfSpineLayout.pose(r, _h, _ws, _d, _gap, reveal: _reveal.value, lift: lift, tiltY: _tiltY * _reveal.value, reduceMotion: _reduceMotion);
     final effTiltX = _reduceMotion ? 0.0 : _tiltX * pose.o;
     final front = r.abs() < 0.5;
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -660,7 +861,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
     // 避开接近 0°/90° 的极窄亚像素边缘，消除 3D 翻出首帧的细黑条闪烁
     final showSpine = math.cos(pose.rotY) > 0.035;
     final showCover = math.sin(pose.rotY) > 0.04;
-    final badge = pose.o > 0.65 ? badgeFor(book) : null;
+    final badge = !selected && pose.o > 0.65 ? badgeFor(book) : null;
 
     Widget? spineFace;
     if (showSpine) {
@@ -720,7 +921,10 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with SingleTickerProvid
             clipBehavior: Clip.none,
             children: [
               cover,
-              if (badge != null) Positioned(top: 8, right: 8, child: badge),
+              if (selected)
+                const Positioned(top: 8, right: 8, child: _SpineSelectionMark(size: 26))
+              else if (badge != null)
+                Positioned(top: 8, right: 8, child: badge),
             ],
           ),
         ),
@@ -1149,6 +1353,29 @@ class _StaticSpineBody extends ConsumerWidget {
   }
 }
 
+class _SpineSelectionMark extends StatelessWidget {
+  const _SpineSelectionMark({required this.size});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final fill = Theme.of(context).colorScheme.primary;
+    final ink = fill.computeLuminance() > 0.179 ? Colors.black : Colors.white;
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: fill,
+        border: Border.all(color: ink, width: 1.5),
+        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 3, offset: Offset(0, 1))],
+      ),
+      child: Icon(Icons.check_rounded, color: ink, size: size * 0.72),
+    );
+  }
+}
+
 /// 书脊动态外层：只承载每帧变化的投影、受光压暗遮罩与选中描边，复用外层传入的静态书脊印刷体 [body]。
 class _BookSpine extends StatelessWidget {
   const _BookSpine({
@@ -1202,6 +1429,7 @@ class _BookSpine extends StatelessWidget {
               ),
             ),
           ),
+          if (selected) const Positioned(top: 7, left: 0, right: 0, child: Center(child: _SpineSelectionMark(size: 22))),
         ],
       ),
     );

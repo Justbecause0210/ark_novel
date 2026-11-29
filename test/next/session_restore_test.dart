@@ -123,7 +123,7 @@ void main() {
     await settle(c, (s) => s is SessionLoggedIn && s.offline);
     expect(requested.first.query, isEmpty);
     final err = await c.read(sessionProvider.notifier).restore(silent: true);
-    expect(err, '网站返回 HTTP 403');
+    expect(err, '网站拒绝了当前请求（HTTP 403）');
   });
 
   test('acceptWebCookies 按实际 origin 原位覆盖写入，不清空已有登录 cookie', () async {
