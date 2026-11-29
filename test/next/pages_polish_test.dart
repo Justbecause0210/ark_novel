@@ -189,6 +189,30 @@ void main() {
     expect(AppPrefs.read(P.hideShelved, false), isTrue);
   });
 
+  testWidgets('更新列表从本地目录补卷名，纯数字章名补单位，旧记录找不到卷时仍可读', (tester) async {
+    await resetBox(tester);
+    final time = DateTime(2026, 11, 21, 23, 8).millisecondsSinceEpoch;
+    await tester.runAsync(() => Hive.box('session').putAll({
+      'updates': [
+        for (final (cid, title) in [('a', '8'), ('b', '1 直到到达你家'), ('c', '后记')])
+          {'aid': '1', 'title': '测试书', 'img': '', 'cid': cid, 'chapter': title, 'time': time},
+      ],
+      'updates:seen': time,
+      'vols:1': [
+        {'t': '第十卷', 'c': ['a']},
+        {'t': '番外', 'c': ['b']},
+      ],
+    }));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [sessionStoreProvider.overrideWithValue(store), updateProvider.overrideWith(() => _FakeUpdateController(const UpdateProgress()))],
+      child: const MaterialApp(home: UpdatesPage()),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('第十卷 · 第 8 章 · 23:08'), findsOneWidget);
+    expect(find.text('番外 · 1 直到到达你家 · 23:08'), findsOneWidget);
+    expect(find.text('后记 · 23:08'), findsOneWidget);
+  });
+
   testWidgets('UpdatesPage：含 RefreshIndicator、空态 XEmpty、运行中支持取消按钮', (tester) async {
     await resetBox(tester);
     final ctrl = _FakeUpdateController(const UpdateProgress(running: true, done: 2, total: 10));
