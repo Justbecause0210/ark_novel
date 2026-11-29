@@ -861,7 +861,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     // 避开接近 0°/90° 的极窄亚像素边缘，消除 3D 翻出首帧的细黑条闪烁
     final showSpine = math.cos(pose.rotY) > 0.035;
     final showCover = math.sin(pose.rotY) > 0.04;
-    final badge = pose.o > 0.65 ? badgeFor(book) : null;
+    final badge = !selected && pose.o > 0.65 ? badgeFor(book) : null;
 
     Widget? spineFace;
     if (showSpine) {
@@ -921,7 +921,10 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
             clipBehavior: Clip.none,
             children: [
               cover,
-              if (badge != null) Positioned(top: 8, right: 8, child: badge),
+              if (selected)
+                const Positioned(top: 8, right: 8, child: _SpineSelectionMark(size: 26))
+              else if (badge != null)
+                Positioned(top: 8, right: 8, child: badge),
             ],
           ),
         ),
@@ -1350,6 +1353,29 @@ class _StaticSpineBody extends ConsumerWidget {
   }
 }
 
+class _SpineSelectionMark extends StatelessWidget {
+  const _SpineSelectionMark({required this.size});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final fill = Theme.of(context).colorScheme.primary;
+    final ink = fill.computeLuminance() > 0.179 ? Colors.black : Colors.white;
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: fill,
+        border: Border.all(color: ink, width: 1.5),
+        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 3, offset: Offset(0, 1))],
+      ),
+      child: Icon(Icons.check_rounded, color: ink, size: size * 0.72),
+    );
+  }
+}
+
 /// 书脊动态外层：只承载每帧变化的投影、受光压暗遮罩与选中描边，复用外层传入的静态书脊印刷体 [body]。
 class _BookSpine extends StatelessWidget {
   const _BookSpine({
@@ -1403,6 +1429,7 @@ class _BookSpine extends StatelessWidget {
               ),
             ),
           ),
+          if (selected) const Positioned(top: 7, left: 0, right: 0, child: Center(child: _SpineSelectionMark(size: 22))),
         ],
       ),
     );

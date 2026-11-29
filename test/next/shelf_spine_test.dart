@@ -95,6 +95,15 @@ void main() {
     ),
   );
 
+  testWidgets('多选的正面和窄书脊都显示实心勾选标记', (tester) async {
+    await tester.pumpWidget(shelf(books, width: 800, initial: '2', selected: {'1', '2', '3'}));
+    await tester.pumpAndSettle();
+    for (final b in books) {
+      final marks = find.descendant(of: find.byKey(ValueKey('spine-book-${b.aid}')), matching: find.byIcon(Icons.check_rounded));
+      expect(marks, b.aid == '4' ? findsNothing : findsOneWidget);
+    }
+  });
+
   testWidgets('书脊拖动半个封面切换一本，慢拖就近停靠，轻拨逐本，快划最多再滑四本', (tester) async {
     final many = List.generate(12, (i) => LibBook(aid: '$i', title: '书 $i', img: ''));
     await tester.pumpWidget(shelf(many, initial: '5'));
