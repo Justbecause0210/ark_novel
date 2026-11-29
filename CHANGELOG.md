@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.9.2](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.9.1...ark_novel-v1.9.2) (2026-11-29)
+
+
+### Features
+
+* 更新列表显示章节所属卷名 ([4e2ff62](https://github.com/chenshi221/ark_novel/commit/4e2ff62b354f9fedb853f3e86edf81cd11a6635d))
+
+
+### Bug Fixes
+
+* 书架支持 Command 多选并保持中央封面稳定 ([a87f8cc](https://github.com/chenshi221/ark_novel/commit/a87f8cc69fe87b99e0c5d05c4440216e776cfbe3))
+* 区分网站拒绝访问与人机验证，并支持重新加载验证页 ([ab36185](https://github.com/chenshi221/ark_novel/commit/ab361855426fae85717e25189513fb311158c312))
+* 改善书脊书架的滑动定位、长按方向键和切书动画 ([755b2ca](https://github.com/chenshi221/ark_novel/commit/755b2ca8eeb7c99ea4c6b9058ff2887a3835303f))
+* 更新列表和未读数按书籍与章节去重 ([09c0d06](https://github.com/chenshi221/ark_novel/commit/09c0d060a8c6c381a6b1b7a6f82eddc9c20457a2))
+* 章节遇到 403 后可在本地缓存就绪时恢复阅读 ([b571335](https://github.com/chenshi221/ark_novel/commit/b571335aedfb371e119a0c73fcc73d134e5453ea))
+
 ## [1.9.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.9.0...ark_novel-v1.9.1) (2026-11-28)
 
 
