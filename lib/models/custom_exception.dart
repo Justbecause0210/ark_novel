@@ -14,5 +14,5 @@ class Cloudflare403Exception extends DioException {
   Cloudflare403Exception({required super.requestOptions, super.message = cloudflare403ExceptionMessage});
 
   @override
-  String toString() => '被网站防火墙拦截（HTTP 403），请尝试验证或切换站点线路';
+  String toString() => '网站拒绝了当前请求（HTTP 403）';
 }

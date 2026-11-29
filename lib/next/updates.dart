@@ -12,7 +12,7 @@ import 'library.dart';
 import 'net_state.dart';
 import 'progress.dart';
 import 'read_state.dart';
-import 'session.dart' show friendlyError, isCloudflare;
+import 'session.dart' show accessDenied, friendlyError, isCloudflare;
 import 'volumes.dart';
 
 class UpdateEntry {
@@ -154,7 +154,7 @@ class UpdateController extends Notifier<UpdateProgress> {
     return !b.cats.any(exclude.contains);
   }
 
-  static bool _shouldAbortImmediately(Object err) => isCloudflare(err) || (err is Wenku8HttpException && err.status == 429);
+  static bool _shouldAbortImmediately(Object err) => isCloudflare(err) || accessDenied(err) || (err is Wenku8HttpException && err.status == 429);
 
   /// 检查本地书架里的书。第一次只记录当前章节数作为基准，不产生更新。
   /// [force] 为 false 是自动检查（要看间隔和网络限制）；[only] 只检查这几本（检查某个分类）。

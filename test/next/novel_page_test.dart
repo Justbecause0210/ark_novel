@@ -344,6 +344,21 @@ void main() {
     expect(find.text('已选 1 章'), findsNothing);
   });
 
+  testWidgets('StatePanel：拒绝访问时显示重试和网络设置', (tester) async {
+    var retries = 0;
+    final error = Cloudflare403Exception(requestOptions: RequestOptions(path: '/'));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [sessionStoreProvider.overrideWithValue(store)],
+      child: MaterialApp(home: Scaffold(body: StatePanel(title: '加载失败', error: error, onRetry: () => retries++))),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('网站拒绝了当前请求（HTTP 403）'), findsOneWidget);
+    expect(find.text('去验证'), findsNothing);
+    expect(find.text('网络设置'), findsOneWidget);
+    await tester.tap(find.text('重试'));
+    expect(retries, 1);
+  });
+
   testWidgets('StatePanel：去验证返回 true 后自动触发 onRetry 恢复', (tester) async {
     var retried = 0;
     final router = GoRouter(

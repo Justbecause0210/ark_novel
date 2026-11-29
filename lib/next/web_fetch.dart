@@ -112,6 +112,7 @@ Future<String> _load(
   final reqOrigin = _originOf(url, null);
   await syncWebViewLoginCookies(loginCookies, [reqOrigin, 'https://www.wenku8.net', 'https://www.wenku8.cc']);
   final done = Completer<String>();
+  var sawChallenge = false;
   var upgradingToHttps = false;
 
   final view = HeadlessInAppWebView(
@@ -142,8 +143,8 @@ Future<String> _load(
           return;
         }
         // Cloudflare 的验证页过了会自己跳走；保留完整 20 秒自然放行等待，避免把 5~8 秒内能自动通过的无感挑战提前掐断
-        final hasChallengeDom = _isChallengeTitle(title) || await c.evaluateJavascript(source: _challengeDomQuery) == true;
-        if (hasChallengeDom) return;
+        sawChallenge = _isChallengeTitle(title) || await c.evaluateJavascript(source: _challengeDomQuery) == true;
+        if (sawChallenge) return;
         final html = await c.evaluateJavascript(source: 'document.documentElement.outerHTML');
         if (done.isCompleted) return;
         if (html is String) {
@@ -172,8 +173,11 @@ Future<String> _load(
     },
   );
   try {
-    await view.run().timeout(const Duration(seconds: 10), onTimeout: () => throw CloudflareChallengeException(requestOptions: RequestOptions(path: url)));
-    return await done.future.timeout(const Duration(seconds: 20), onTimeout: () => throw CloudflareChallengeException(requestOptions: RequestOptions(path: url)));
+    await view.run().timeout(const Duration(seconds: 10));
+    return await done.future.timeout(const Duration(seconds: 20), onTimeout: () {
+      if (sawChallenge) throw CloudflareChallengeException(requestOptions: RequestOptions(path: url));
+      throw TimeoutException('网页加载超时');
+    });
   } finally {
     await view.dispose();
   }
@@ -182,6 +186,7 @@ Future<String> _load(
 Future<Uint8List> _loadImage(String url, String? referer, String proxy, Future<void> Function(String cookies, String? userAgent, String origin)? onSession) async {
   await applyWebViewProxy(proxy);
   final done = Completer<Uint8List>();
+  var sawChallenge = false;
 
   final view = HeadlessInAppWebView(
     initialUrlRequest: URLRequest(url: WebUri(url), headers: referer == null ? null : {'Referer': referer}),
@@ -192,7 +197,8 @@ Future<Uint8List> _loadImage(String url, String? referer, String proxy, Future<v
           if (!done.isCompleted) done.completeError(Cloudflare403Exception(requestOptions: RequestOptions(path: url)));
           return;
         }
-        if (_isChallengeTitle(title) || await c.evaluateJavascript(source: _challengeDomQuery) == true) return;
+        sawChallenge = _isChallengeTitle(title) || await c.evaluateJavascript(source: _challengeDomQuery) == true;
+        if (sawChallenge) return;
         final origin = _originOf(url, loadedUri);
         final res = await c.callAsyncJavaScript(
           functionBody: '''
@@ -236,8 +242,11 @@ Future<Uint8List> _loadImage(String url, String? referer, String proxy, Future<v
     },
   );
   try {
-    await view.run().timeout(const Duration(seconds: 10), onTimeout: () => throw CloudflareChallengeException(requestOptions: RequestOptions(path: url)));
-    return await done.future.timeout(const Duration(seconds: 20), onTimeout: () => throw CloudflareChallengeException(requestOptions: RequestOptions(path: url)));
+    await view.run().timeout(const Duration(seconds: 10));
+    return await done.future.timeout(const Duration(seconds: 20), onTimeout: () {
+      if (sawChallenge) throw CloudflareChallengeException(requestOptions: RequestOptions(path: url));
+      throw TimeoutException('网页加载超时');
+    });
   } finally {
     await view.dispose();
   }

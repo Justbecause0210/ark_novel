@@ -508,13 +508,10 @@ class _CloudflareInterceptor extends Interceptor {
 
   final Completer<void>? Function(String host, RequestOptions options)? onChallengeTriggered;
 
-  static bool _looksLikeChallengeBody(dynamic data) {
-    if (data is! List<int> || data.isEmpty) return false;
-    final head = latin1.decode(data.take(2048).toList(), allowInvalid: true).toLowerCase();
+  static bool _looksLikeChallengeBody(String head) {
     return head.contains('just a moment') ||
         head.contains('checking your browser') ||
         head.contains('cf-turnstile') ||
-        head.contains('challenge-platform') ||
         head.contains('cf_chl_') ||
         head.contains('id="challenge-form"') ||
         head.contains('id="challenge-running"');
@@ -530,16 +527,24 @@ class _CloudflareInterceptor extends Interceptor {
   @override
   void onResponse(Response<dynamic> response, ResponseInterceptorHandler handler) {
     // 验证页本身可能是 403 或 503，先认出来，免得当成被封或普通源站错误
+    final status = response.statusCode;
+    final data = response.data;
+    final head = (status == 403 || status == 503) && data is List<int>
+        ? latin1.decode(data.take(8192).toList()).toLowerCase()
+        : '';
+    if (status == 403 && (head.contains('you have been blocked') || head.contains('error 1020'))) {
+      handler.next(response);
+      return;
+    }
     final cfMitigated = response.headers['cf-mitigated'];
     if (cfMitigated != null && cfMitigated.any((v) => v.toLowerCase().contains('challenge'))) {
       _rejectCf(response, handler, CloudflareChallengeException(requestOptions: response.requestOptions));
       return;
     }
-    final status = response.statusCode;
     final server = response.headers.value('server')?.toLowerCase() ?? '';
     final hasCfRay = response.headers.value('cf-ray') != null;
     if (status == 503) {
-      final isCf503 = _looksLikeChallengeBody(response.data) || (server.contains('cloudflare') && hasCfRay);
+      final isCf503 = _looksLikeChallengeBody(head);
       if (isCf503) {
         _rejectCf(response, handler, CloudflareChallengeException(requestOptions: response.requestOptions));
         return;
@@ -551,7 +556,7 @@ class _CloudflareInterceptor extends Interceptor {
         handler.next(response);
         return;
       }
-      final err = _looksLikeChallengeBody(response.data)
+      final err = _looksLikeChallengeBody(head)
           ? CloudflareChallengeException(requestOptions: response.requestOptions)
           : Cloudflare403Exception(requestOptions: response.requestOptions);
       _rejectCf(response, handler, err);
