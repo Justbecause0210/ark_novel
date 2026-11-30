@@ -95,6 +95,27 @@ void main() {
     expect(UpdateStore.unread(), 0);
   });
 
+  test('旧列表和重复发现的同一章只算一次，同名章节和其他书各自保留', () async {
+    final box = Hive.box('session');
+    await _seedLibrary([(aid: '1', title: 'A', done: false, cats: const [])]);
+    Map row(String aid, String cid, int time) => {'aid': aid, 'cid': cid, 'title': 'A', 'chapter': '短篇', 'img': '', 'time': time};
+    await box.putAll({
+      'updates': [row('1', '2', 3000), row('1', '2', 2000), row('1', '1', 1500), row('2', '2', 1000)],
+      'updates:known': {'1': 1},
+      'updates:seen': 1600,
+      'updates:check': 1000,
+    });
+    expect(UpdateStore.feed(), hasLength(3));
+    expect(UpdateStore.unread(), 1);
+    final c = ProviderContainer(overrides: [apiProvider.overrideWithValue(_FakeApi((_, _) async => _cat(2)))]);
+    addTearDown(c.dispose);
+    await c.read(updateProvider.notifier).refresh();
+    expect(c.read(updateProvider).error, isNull);
+    expect(box.get('updates'), hasLength(3));
+    expect(UpdateStore.feed().first.time.millisecondsSinceEpoch, 3000);
+    expect(UpdateStore.updatedAt('1'), 0);
+  });
+
   test('首次检查记录基准不产生更新，二次检查发现新章节写入 feed', () async {
     await _seedLibrary([(aid: '10', title: '测试书', done: false, cats: const [])]);
     var chapterCount = 2;

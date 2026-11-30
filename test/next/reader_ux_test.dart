@@ -2,6 +2,11 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ark_novel/data/wenku8/wenku8_client.dart';
+import 'package:ark_novel/data/wenku8/wenku8_exceptions.dart';
+import 'package:ark_novel/models/content.dart';
+import 'package:ark_novel/data/wenku8/wenku8_urls.dart';
+import 'package:ark_novel/models/common/charset_type.dart';
 import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
 import 'package:ark_novel/models/common/wenku8_node.dart';
@@ -19,6 +24,7 @@ import 'package:ark_novel/next/reader/reader_tts.dart';
 import 'package:ark_novel/next/routes.dart';
 import 'package:ark_novel/next/session.dart';
 import 'package:ark_novel/next/text.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart' as material show Text;
 import 'package:flutter/material.dart';
@@ -27,6 +33,19 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce/hive.dart';
+
+class _DeniedChapterClient extends Fake implements Wenku8Client {
+  final started = Completer<void>();
+  final response = Completer<String>();
+  int requests = 0;
+
+  @override
+  Future<String> getPage(String url, {bool charsetParam = true, String? referer, CancelToken? cancelToken, bool retryTransient = true, bool allowChallengeFallback = true}) {
+    requests++;
+    if (!started.isCompleted) started.complete();
+    return response.future;
+  }
+}
 
 class _StubImageStore implements ImageStore {
   static final png1x1 = Uint8List.fromList([
@@ -128,6 +147,36 @@ void main() {
     await Hive.close();
     if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
   });
+
+  for (final cachedFirst in [true, false]) {
+    test('403 与同章缓存先后到达都恢复正文（缓存先到 $cachedFirst）', () async {
+      final client = _DeniedChapterClient();
+      final c = ProviderContainer(retry: (_, _) => null, overrides: [
+        wenku8ClientProvider.overrideWithValue(client),
+        wenku8UrlsProvider.overrideWithValue(Wenku8Urls('https://example.test', CharsetType.gbk)),
+      ]);
+      addTearDown(c.dispose);
+      final cid = cachedFirst ? '901' : '902';
+      final provider = chapterProvider(('90', cid));
+      final subscription = c.listen(provider, (_, _) {});
+      addTearDown(subscription.close);
+      final loading = c.read(provider.future);
+      await Future.any([client.started.future, loading.then<void>((_) => fail('意外命中缓存'))]);
+      final body = Content(text: '已经预取的正文', images: []);
+      if (cachedFirst) await ChapterCache.put('90', cid, body);
+      client.response.completeError(const Wenku8HttpException(403));
+      if (!cachedFirst) {
+        await expectLater(loading, throwsA(isA<Wenku8HttpException>()));
+        await ChapterCache.put('90', 'other', body);
+        await c.pump();
+        expect(c.read(provider).hasError, isTrue);
+        await ChapterCache.put('90', cid, body);
+        await c.pump();
+      }
+      expect((await c.read(provider.future)).text, contains(body.text));
+      expect(client.requests, 1);
+    });
+  }
 
   group('正文绕开 UiHant', () {
     final hant = Hant.parse('简\t簡\n体\t體\n阅\t閱\n读\t讀\n章\t章\n软\t軟\n件\t件\n', '');

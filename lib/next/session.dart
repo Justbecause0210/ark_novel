@@ -464,12 +464,13 @@ class SessionLoggedOut extends SessionState {
 }
 
 class SessionLoggedIn extends SessionState {
-  const SessionLoggedIn(this.user, {this.offline = false, this.needsVerify = false});
+  const SessionLoggedIn(this.user, {this.offline = false, this.needsVerify = false, this.offlineReason});
 
   final UserInfo user;
 
   /// 没连上网站，用的是上次保存的账号信息；已缓存的内容仍可阅读
   final bool offline;
+  final String? offlineReason;
 
   /// 离线的原因是被 Cloudflare 拦住：去验证一下就能恢复，不是真的没网
   final bool needsVerify;
@@ -479,6 +480,7 @@ class SessionLoggedIn extends SessionState {
       identical(this, other) ||
       other is SessionLoggedIn &&
           other.offline == offline &&
+          other.offlineReason == offlineReason &&
           other.needsVerify == needsVerify &&
           other.user.uid == user.uid &&
           other.user.username == user.username &&
@@ -495,6 +497,7 @@ class SessionLoggedIn extends SessionState {
   @override
   int get hashCode => Object.hash(
     offline,
+    offlineReason,
     needsVerify,
     user.uid,
     user.username,
@@ -510,10 +513,15 @@ class SessionLoggedIn extends SessionState {
   );
 }
 
+bool needsHumanVerification(Object? error) => error is CloudflareChallengeException;
+
+bool accessDenied(Object? error) => error is Cloudflare403Exception || (error is Wenku8HttpException && error.status == 403);
+
 bool isCloudflare(Object e) => e is Cloudflare403Exception || e is CloudflareChallengeException;
 
 /// 把各种底层网络 / 解析 / Dart 异常转成适合直接展示给普通用户的中文说明。
 String friendlyError(Object e) {
+  if (accessDenied(e)) return '网站拒绝了当前请求（HTTP 403）';
   if (e is Wenku8HttpException) return e.status == 429 ? e.message : '网站返回 HTTP ${e.status}';
   if (e is Wenku8Exception) return e.message;
   if (isCloudflare(e)) return e.toString();
@@ -698,9 +706,10 @@ class SessionController extends Notifier<SessionState> {
       }
       // 联网失败不等于没登录：有 cookie 和上次保存的账号信息就按离线登录处理
       final cached = _store.cachedUser;
-      final verify = isCloudflare(e);
-      state = cached == null ? SessionLoggedOut(needsVerify: verify) : SessionLoggedIn(cached, offline: true, needsVerify: verify);
-      return _describeError(e);
+      final verify = needsHumanVerification(e);
+      final reason = _describeError(e);
+      state = cached == null ? SessionLoggedOut(needsVerify: verify, message: reason) : SessionLoggedIn(cached, offline: true, needsVerify: verify, offlineReason: reason);
+      return reason;
     } finally {
       timer.cancel();
       if (identical(_restoreCancel, cancel)) _restoreCancel = null;

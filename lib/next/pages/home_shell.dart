@@ -7,7 +7,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
-import '../../models/common/wenku8_node.dart';
 import '../app_prefs.dart';
 import '../cache.dart';
 import '../env.dart';
@@ -304,11 +303,11 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
       final wasOffline = prev is! SessionLoggedIn || prev.offline;
       if (wasOffline && next is SessionLoggedIn && !next.offline) _syncAndCheck();
     });
-    final (:offline, :needsVerify) = ref.watch(
+    final (:offline, :needsVerify, :offlineReason) = ref.watch(
       sessionProvider.select((session) {
         final needsVerify = (session is SessionLoggedIn && session.needsVerify) || (session is SessionLoggedOut && session.needsVerify);
         final offline = (session is SessionLoggedIn && session.offline) || needsVerify;
-        return (offline: offline, needsVerify: needsVerify);
+        return (offline: offline, needsVerify: needsVerify, offlineReason: session is SessionLoggedIn ? session.offlineReason : null);
       }),
     );
     final palette = appPalettes[ref.watch(paletteProvider)];
@@ -354,6 +353,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
             child: InkWell(
               onTap: needsVerify
                   ? () async {
+                      ScaffoldMessenger.of(context).hideCurrentSnackBar();
                       final ok = await context.push<bool>(Routes.verify);
                       if (ok == true && mounted) {
                         await _syncAndCheck();
@@ -361,18 +361,11 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
                         final after = ref.read(sessionProvider);
                         final stillBlocked = (after is SessionLoggedIn && after.needsVerify) || (after is SessionLoggedOut && after.needsVerify);
                         if (stillBlocked) {
-                          final onNet = ref.read(nodeProvider) == Wenku8Node.wwwWenku8Net;
                           final messenger = ScaffoldMessenger.of(this.context)..hideCurrentSnackBar();
                           messenger.showSnackBar(
                             SnackBar(
-                              content: Text(
-                                onNet
-                                    ? '网页未触发人机验证，但当前线路仍被拦截，可切到 wenku8.cc 或检查代理出口'
-                                    : '网页未触发人机验证，但接口仍被拦截，请检查系统代理与 App 代理出口是否一致',
-                              ),
-                              action: onNet
-                                  ? SnackBarAction(label: '切到 wenku8.cc', onPressed: () => ref.read(nodeProvider.notifier).set(Wenku8Node.wwwWenku8Cc))
-                                  : SnackBarAction(label: '网络设置', onPressed: () => this.context.push(Routes.settingsSection('network'))),
+                              content: const Text('重试后网站仍要求验证，请稍后再试'),
+                              action: SnackBarAction(label: '网络设置', onPressed: () => this.context.push(Routes.settingsSection('network'))),
                             ),
                           );
                         }
@@ -385,14 +378,11 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
                             try {
                               final reason = await ref.read(sessionProvider.notifier).restore(silent: true);
                               if (!mounted || reason == null) return;
-                              final onNet = ref.read(nodeProvider) == Wenku8Node.wwwWenku8Net;
                               final messenger = ScaffoldMessenger.of(this.context)..hideCurrentSnackBar();
                               messenger.showSnackBar(
                                 SnackBar(
-                                  content: Text(onNet ? '$reason（wenku8.net 可能被本地 DNS 拦截，可切到 wenku8.cc）' : reason),
-                                  action: onNet
-                                      ? SnackBarAction(label: '切到 wenku8.cc', onPressed: () => ref.read(nodeProvider.notifier).set(Wenku8Node.wwwWenku8Cc))
-                                      : null,
+                                  content: Text(reason),
+                                  action: SnackBarAction(label: '网络设置', onPressed: () => this.context.push(Routes.settingsSection('network'))),
                                 ),
                               );
                             } finally {
@@ -417,7 +407,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
                           child: Text(
                             needsVerify
                                 ? '被网站的验证拦住了，点这里去验证'
-                                : (_reconnecting ? '正在重新连接…' : '离线模式，显示的是已保存的内容，点这里重新连接'),
+                                : (_reconnecting ? '正在重新连接…' : offlineReason == null ? '离线模式，显示的是已保存的内容，点这里重新连接' : '$offlineReason，点这里重试'),
                             key: ValueKey((needsVerify, _reconnecting)),
                             style: const TextStyle(fontSize: 12),
                           ),

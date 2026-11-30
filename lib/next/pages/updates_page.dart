@@ -7,7 +7,7 @@ import '../motion.dart';
 import '../routes.dart';
 import '../updates.dart';
 import '../volume_covers.dart';
-import '../volumes.dart' show volumeChangesProvider;
+import '../volumes.dart' show Volumes, volumeChangesProvider;
 import '../widgets.dart';
 import '../x_list.dart';
 import '../text.dart';
@@ -25,6 +25,18 @@ String dayLabel(DateTime t) {
 }
 
 String hhmm(DateTime t) => '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+final _numericChapter = RegExp(r'^[0-9]+$');
+
+String _updateSubtitle(UpdateEntry e) {
+  final volume = Volumes.of(e.aid).where((v) => v.cids.contains(e.cid)).firstOrNull?.title.trim();
+  final chapter = e.chapter.trim();
+  return [
+    if (volume != null && volume.isNotEmpty) volume,
+    if (chapter.isNotEmpty) _numericChapter.hasMatch(chapter) ? '第 $chapter 章' : chapter,
+    hhmm(e.time),
+  ].join(' · ');
+}
 
 /// 更新：追踪书架里的书有没有新章节，按日期分组，未读的有标记。
 class UpdatesPage extends ConsumerStatefulWidget {
@@ -119,7 +131,7 @@ class _UpdatesPageState extends ConsumerState<UpdatesPage> {
           _UpdateEntryRow(entry: final e) => ListTile(
             leading: SizedBox(width: 40, height: 54, child: CoverImage(covers.bookCover(e.aid, e.img), aid: e.aid, thumbnail: true, decodeSize: const Size(40, 54))),
             title: Text(LibraryStore.shown(e.aid, e.title), maxLines: 1, overflow: TextOverflow.ellipsis),
-            subtitle: Text('${e.chapter} · ${hhmm(e.time)}', maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(_updateSubtitle(e), maxLines: 2, overflow: TextOverflow.ellipsis),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [

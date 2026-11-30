@@ -4,7 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart' show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb, listEquals;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/rendering.dart' show RenderProxyBox, ScrollCacheExtent;
-import 'package:flutter/services.dart' show HapticFeedback, LogicalKeyboardKey;
+import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -152,7 +152,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
     if (tc.indexIsChanging) return;
     if (AppPrefs.read(P.lastTab, '') != id) AppPrefs.write(P.lastTab, id);
     if (id == _shown) return;
-    _shown = id;
+    setState(() => _shown = id);
     // 换标签就放出「继续阅读」条：新标签可能短到滚不动，收起了就再也出不来
     _scrollAccum = 0;
     _resumeHidden.value = false;
@@ -393,7 +393,10 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
       },
       child: Scaffold(
         resizeToAvoidBottomInset: false, // 外层主界面已经让开了键盘，这里再让一次，书架只剩上面一小截
-        appBar: appBar,
+        appBar: PreferredSize(
+          preferredSize: appBar.preferredSize,
+          child: ExcludeFocus(excluding: o.display == 5 && !_searching, child: appBar),
+        ),
         body: Stack(
           children: [
             Positioned.fill(
@@ -408,6 +411,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
                         key: ValueKey(c.id),
                         catId: c.id,
                         activeTab: _activeTab,
+                        searching: _searching,
                         topInset: _resumeHeight,
                         resumeEnabled: resumeForDisplay,
                       ),

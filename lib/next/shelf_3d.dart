@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerHoverEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/scheduler.dart' show Ticker;
-import 'package:flutter/services.dart' show HapticFeedback, KeyDownEvent, KeyEvent, KeyRepeatEvent, LogicalKeyboardKey;
+import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, KeyDownEvent, KeyEvent, KeyRepeatEvent, LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'cover_color.dart';
@@ -457,7 +457,7 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
   void _tap(int i) {
     _focus.requestFocus(); // Mac 上点过一下之后方向键就能切书
     final book = widget.books[i];
-    if (widget.selected.isNotEmpty) {
+    if (widget.selected.isNotEmpty || HardwareKeyboard.instance.isMetaPressed) {
       widget.onToggleSelect(book);
     } else if (i == _cur) {
       widget.onOpen(book);
@@ -986,13 +986,16 @@ class ShelfSidesClipper extends CustomClipper<Rect> {
 ///
 /// 轻轻一拨（够得上甩的速度）至少走一本；慢慢拖完松手，回到离得最近的那本。
 class ShelfFlingSnapPhysics extends ScrollPhysics {
-  const ShelfFlingSnapPhysics({super.parent});
+  const ShelfFlingSnapPhysics({this.spineGlide = false, super.parent});
+
+  /// 书脊模式保留轻拨定位，快速甩动最多再前进四本。
+  final bool spineGlide;
 
   /// 甩出去的速度 × 这个秒数 ≈ 惯性能走的距离
   static const _glide = 0.32;
 
   @override
-  ShelfFlingSnapPhysics applyTo(ScrollPhysics? ancestor) => ShelfFlingSnapPhysics(parent: buildParent(ancestor));
+  ShelfFlingSnapPhysics applyTo(ScrollPhysics? ancestor) => ShelfFlingSnapPhysics(spineGlide: spineGlide, parent: buildParent(ancestor));
 
   @override
   Simulation? createBallisticSimulation(ScrollMetrics position, double velocity) {
@@ -1004,14 +1007,18 @@ class ShelfFlingSnapPhysics extends ScrollPhysics {
     if (velocity.abs() < minFlingVelocity) {
       target = now.roundToDouble();
     } else {
-      target = ((position.pixels + velocity * _glide) / page).roundToDouble();
+      final glideSeconds = spineGlide ? 0.18 : _glide;
+      target = (now + velocity * glideSeconds / page).roundToDouble();
+      if (spineGlide) target = target.clamp(now.ceilToDouble() - 4, now.floorToDouble() + 4);
       // 一拨至少走一本
       if (velocity > 0 && target <= now) target = now.floorToDouble() + 1;
       if (velocity < 0 && target >= now) target = now.ceilToDouble() - 1;
     }
     final to = (target * page).clamp(position.minScrollExtent, position.maxScrollExtent);
     if ((to - position.pixels).abs() < toleranceFor(position).distance) return null;
-    return _GlideSimulation(from: position.pixels, to: to, velocity: velocity, tolerance: toleranceFor(position));
+    // 最后一小段也要看得清封面转出，避免高速甩动把吸附动画压缩到几帧。
+    final speedLimit = (to - position.pixels).abs() * 8;
+    return _GlideSimulation(from: position.pixels, to: to, velocity: spineGlide ? velocity.clamp(-speedLimit, speedLimit) : velocity, tolerance: toleranceFor(position));
   }
 }
 

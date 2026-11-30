@@ -40,7 +40,7 @@ void main() {
         step++;
         return switch (step) {
           1 => _gbk('<html><title>Just a moment...</title><div id="challenge-running"></div></html>', status: 503, headers: {'server': ['cloudflare'], 'cf-ray': ['abc']}),
-          2 => _gbk('maintenance', status: 503),
+          2 => _gbk('maintenance', status: 503, headers: {'server': ['cloudflare'], 'cf-ray': ['abc']}),
           3 => _gbk('forbidden', status: 403, headers: {'server': ['nginx']}),
           4 => _gbk('<html><div class="cf-turnstile"></div></html>', status: 403, headers: {'server': ['cloudflare']}),
           _ => _gbk('blocked', status: 403, headers: {'server': ['cloudflare']}),
@@ -59,6 +59,18 @@ void main() {
       await expectLater(client.getPage('https://www.wenku8.net/3', charsetParam: false), throwsA(isA<Wenku8HttpException>().having((e) => e.status, 'status', 403)));
       await expectLater(client.getPage('https://www.wenku8.net/4', charsetParam: false), throwsA(isA<CloudflareChallengeException>()));
       await expectLater(client.getPage('https://www.wenku8.net/5', charsetParam: false), throwsA(isA<Cloudflare403Exception>()));
+    });
+
+    test('明确拒绝访问的 403 含通用验证脚本时仍显示拒绝，不进入验证流程', () async {
+      final client = Wenku8Client(
+        baseUrl: () => 'https://www.wenku8.cc',
+        charset: () => CharsetType.gbk,
+        headers: const {},
+        dio: Dio()..httpClientAdapter = _CallbackAdapter((_, _) async =>
+            _gbk('<h1>Sorry, you have been blocked</h1><script src="/challenge-platform/test"></script>', status: 403)),
+        challengeFallback: (_, {referer}) async => fail('拒绝页不应触发验证'),
+      );
+      await expectLater(client.getPage('https://www.wenku8.cc/index.php'), throwsA(isA<Wenku8HttpException>().having((e) => e.status, 'status', 403)));
     });
 
     test('单域名单飞 CF 协调：并发 3 条请求撞 403 仅拉起 1 次 challengeFallback，其余直接走 Dio 重试成功', () async {
