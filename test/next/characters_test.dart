@@ -74,6 +74,16 @@ void main() {
       expect(ReplaceRule.validate(pat), isNull);
     });
 
+    test('两本书交错导入及同书并发编辑，规则和人物一起保留', () async {
+      await Future.wait([
+        for (final (aid, id) in [('A', '1'), ('B', '2'), ('A', '3')])
+          BookCharacters.importMany(aid, [BookCharacter(id: id, aid: aid, name: '人物$id')]),
+      ]);
+      expect(BookCharacters.of('A').map((c) => c.id), ['1', '3']);
+      expect(BookCharacters.of('B').single.id, '2');
+      expect(ReplaceRules.allView().map((r) => (r.aid, r.id)).toSet(), {('A', 'chr_1'), ('B', 'chr_2'), ('A', 'chr_3')});
+    });
+
     test('CRUD：新增/更新自动同步 ReplaceRule 与 RuleNotes，关闭高亮保留笔记，删除记墓碑', () async {
       const aid = '2501';
       final created = await BookCharacters.upsert(

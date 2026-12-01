@@ -1,6 +1,6 @@
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
-import 'sync.dart';
+import 'sync_merge.dart';
 
 class Bookmark {
   const Bookmark({required this.aid, required this.book, required this.cid, required this.chapter, required this.offset, required this.excerpt, required this.time});
@@ -98,11 +98,11 @@ class Bookmarks {
     return List<Bookmark>.of(aid == null ? _cachedAll : (_cachedByAid[aid] ?? const []));
   }
 
-  static Future<void> _save(List<Bookmark> list) {
+  static Future<void> _save(List<Bookmark> list, [Iterable<String> removed = const []]) {
     _cachedRaw = _unset;
-    return _box.put('bookmarks', [
+    return SyncMerge.writeWithTombstones(removed, {'bookmarks': [
       for (final b in list) {'aid': b.aid, 'book': b.book, 'cid': b.cid, 'chapter': b.chapter, 'offset': b.offset, 'excerpt': b.excerpt, 'time': b.time.millisecondsSinceEpoch},
-    ]);
+    ]});
   }
 
   static bool _near(Bookmark b, String aid, String cid, int offset) => b.aid == aid && b.cid == cid && (b.offset - offset).abs() <= 40;
@@ -132,9 +132,9 @@ class Bookmarks {
   /// 已有就删除，没有就添加；返回添加后是否存在。
   static Future<bool> toggle(String aid, String book, String cid, String chapter, int offset, String excerpt) async {
     final list = all();
-    if (list.any((b) => _near(b, aid, cid, offset))) {
-      await Sync.tombstone(list.where((b) => _near(b, aid, cid, offset)).map(_key));
-      await _save(list.where((b) => !_near(b, aid, cid, offset)).toList());
+    final removed = list.where((b) => _near(b, aid, cid, offset)).toSet();
+    if (removed.isNotEmpty) {
+      await _save(list.where((b) => !removed.contains(b)).toList(), removed.map(_key));
       return false;
     }
     await _save([Bookmark(aid: aid, book: book, cid: cid, chapter: chapter, offset: offset, excerpt: excerpt, time: DateTime.now()), ...list]);
@@ -144,7 +144,6 @@ class Bookmarks {
   static String _key(Bookmark b) => 'b:${b.aid}:${b.cid}:${b.offset}';
 
   static Future<void> remove(Bookmark b) async {
-    await Sync.tombstone([_key(b)]);
-    await _save(all().where((e) => !(e.aid == b.aid && e.cid == b.cid && e.offset == b.offset)).toList());
+    await _save(all().where((e) => !(e.aid == b.aid && e.cid == b.cid && e.offset == b.offset)).toList(), [_key(b)]);
   }
 }

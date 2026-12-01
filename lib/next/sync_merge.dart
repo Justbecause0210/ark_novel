@@ -57,14 +57,17 @@ class SyncMerge {
   }
 
   /// 记下被删掉的东西（`b:书:章:偏移`、`r:规则编号`），同步时告诉其他设备也删掉。
-  static Future<void> tombstone(Iterable<String> keys) async {
-    if (keys.isEmpty) return;
-    final t = tombs();
+  static Future<void> tombstone(Iterable<String> keys) => writeWithTombstones(keys, const {});
+
+  /// 删除时间先于列表写入。同一批次在首个 await 前发布到 Hive 内存，其他变更会读到最新的表。
+  static Future<void> writeWithTombstones(Iterable<String> keys, Map<String, Object?> writes) {
+    if (keys.isEmpty) return writes.isEmpty ? Future.value() : _box.putAll(writes);
     final now = DateTime.now().millisecondsSinceEpoch;
-    for (final k in keys) {
-      t[k] = now;
+    final tomb = tombs();
+    for (final key in keys) {
+      tomb[key] = max(now, tomb[key] ?? 0);
     }
-    await _box.put('sync:tomb', t);
+    return _box.putAll({'sync:tomb': tomb, ...writes});
   }
 
   static String bookmarkKey(Map b) => 'b:${b['aid']}:${b['cid']}:${b['offset']}';
@@ -444,7 +447,7 @@ class SyncMerge {
 
     // 规则：按编号建索引 O(1) 合并，同一条取修改时间较新的；备注：并集，本机优先
     int ts(Map r) => (r['ts'] as int?) ?? 0;
-    final localRules = _maps(_box.get('rules'));
+    final localRules = validRows(_box.get('rules'), validRule);
     final rules = <Map>[];
     final ruleIndex = <Object?, int>{};
     var rulesChanged = false;
@@ -456,7 +459,7 @@ class SyncMerge {
       ruleIndex[r['id']] = rules.length;
       rules.add(r);
     }
-    for (final r in _maps(remote['rules'])) {
+    for (final r in validRows(remote['rules'], validRule)) {
       final id = r['id'];
       if (id == null || dead('r:$id', ts(r))) continue;
       final i = ruleIndex[id];
@@ -688,7 +691,7 @@ class SyncMerge {
       final l = _box.get('vols:${e.key}') as List?;
       final r = e.value;
       // 格式不对的整本跳过，免得写进本机后 [Volumes.of] 每次读都出错
-      if (r is! List || !r.every(_isVol)) continue;
+      if (r is! List || !r.every(validVolume)) continue;
       if (l == null || r.length > l.length) puts['vols:${e.key}'] = r;
     }
     var coverChanged = false;
@@ -749,7 +752,7 @@ class SyncMerge {
       final ru = remote['updates'] as Map;
       final localFeedRaw = _box.get('updates');
       final feedMap = <String, Map>{};
-      for (final f in [..._maps(localFeedRaw), ..._maps(ru['feed'])]) {
+      for (final f in [...validRows(localFeedRaw, validUpdate), ...validRows(ru['feed'], validUpdate)]) {
         final key = '${f['aid']}:${f['cid']}';
         final old = feedMap[key];
         if (old == null || (f['time'] as int) > (old['time'] as int)) feedMap[key] = f;
@@ -872,9 +875,8 @@ class SyncMerge {
     // 先删本机的再记「删过了」：中途被打断的话下次合并会再删一次（按日期删，重复删没有副作用）
     for (final MapEntry(key: aid, value: at) in purge.entries) {
       await ReadingStats.purgeLocal(aid, before: at);
-      purged[aid] = at;
+      await forgetBookStats(aid, at);
     }
-    if (purge.isNotEmpty) await _box.put('stats:purged', purged);
     for (final aid in changedReadAids) {
       await Volumes.refreshDone(aid);
     }
@@ -903,8 +905,6 @@ class SyncMerge {
     final def = _box.get('p.${P.defaultCat}');
     if (ids[def] != null) puts['p.${P.defaultCat}'] = ids[def];
   }
-
-  static bool _isVol(Object? v) => v is Map && v['t'] is String && v['c'] is List && (v['c'] as List).every((c) => c is String) && (v['i'] == null || v['i'] is String);
 
   /// 可选设置并入 [puts]：只收本组已知的键，并按固定字段定义检查类型和范围。
   static void _putPrefs(Object? remote, bool Function(String key) allowed, Map<String, Object?> puts) {
@@ -975,15 +975,17 @@ class SyncMerge {
     final tomb = tombs();
     final cutoff = max(at, tomb['stats:$aid'] ?? 0);
     tomb['stats:$aid'] = cutoff;
-    final purged = Map<String, int>.from((_box.get('stats:purged') as Map?) ?? const {});
-    // 本次用户操作已经清理了本机截至 at 的数据；若收到更新的墓碑，仍交由常规合并处理。
-    purged[aid] = max(at, purged[aid] ?? 0);
-    await _box.putAll({'sync:tomb': tomb, 'stats:purged': purged});
+    // 先持久化删除意图，再按原时间清理各来源。写到一半退出时完成标记仍落后。
+    if ((_box.get('sync:tomb') as Map?)?['stats:$aid'] != cutoff) await _box.put('sync:tomb', tomb);
     for (final k in _keys('sync:stats:').toList()) {
-      final stats = Map<String, dynamic>.from(jsonDecode(_box.get(k) as String) as Map);
+      final old = _box.get(k) as String;
+      final stats = Map<String, dynamic>.from(jsonDecode(old) as Map);
       ReadingStats.stripBook(stats, aid, before: cutoff);
-      await _box.put(k, jsonEncode(stats));
+      final next = jsonEncode(stats);
+      if (next != old) await _box.put(k, next);
     }
+    final purged = Map<String, int>.from((_box.get('stats:purged') as Map?) ?? const {});
+    if (at > (purged[aid] ?? 0)) await _box.put('stats:purged', purged..[aid] = at);
   }
 
   /// 其他设备的统计（设备 → 内容），统计页把它们加到本机数据上。

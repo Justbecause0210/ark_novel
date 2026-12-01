@@ -8,6 +8,7 @@ import 'progress.dart';
 import 'read_state.dart';
 import 'stats.dart';
 import 'sync.dart';
+import 'sync_validation.dart';
 
 /// 目录里的一卷：卷名、章节 cid（按顺序）、插图章节的 cid（没有为 null）。
 class Vol {
@@ -110,8 +111,8 @@ class Volumes {
   }
 
   static List<Vol> of(String aid) {
-    final raw = _box.get('vols:$aid') as List?;
-    if (raw == null) {
+    final raw = _box.get('vols:$aid');
+    if (raw is! List) {
       _volsCache.remove(aid);
       return const [];
     }
@@ -121,7 +122,7 @@ class Volumes {
       return hit.$2;
     }
     final list = List<Vol>.unmodifiable([
-      for (final m in raw.cast<Map>()) Vol(m['t'] as String, List<String>.unmodifiable((m['c'] as List).cast<String>()), m['i'] as String?),
+      for (final m in validRows(raw, validVolume)) Vol(m['t'] as String, List<String>.unmodifiable((m['c'] as List).cast<String>()), m['i'] as String?),
     ]);
     _volsCache[aid] = (raw, list);
     while (_volsCache.length > _cacheCap) {

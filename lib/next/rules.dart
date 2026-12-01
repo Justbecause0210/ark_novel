@@ -4,7 +4,8 @@ import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
-import 'sync.dart';
+import 'sync_merge.dart';
+import 'sync_validation.dart';
 
 /// 替换：改写文字；高亮：底色 + 可写备注；变色：只改字的颜色（比如给不同人物分色），不带备注。
 enum RuleKind { replace, highlight, color }
@@ -89,7 +90,8 @@ class ReplaceRules {
     final raw = _box.get('rules');
     if (identical(raw, _cachedRaw)) return _cachedList;
     final out = <ReplaceRule>[];
-    for (final (i, e) in ((raw as List?) ?? const []).cast<Map>().indexed) {
+    for (final (i, e) in (raw is List ? raw : const []).indexed) {
+      if (e is! Map || !validRule(e)) continue;
       out.add(
         ReplaceRule(
           pattern: e['p'] as String,
@@ -113,9 +115,9 @@ class ReplaceRules {
   static List<ReplaceRule> all() => List<ReplaceRule>.of(allView());
 
   /// 保存时顺带给改过的规则打上修改时间，删掉的规则记墓碑，同步靠它们决定谁新谁旧。
-  static Future<void> save(List<ReplaceRule> rules) async {
+  static Future<void> save(List<ReplaceRule> rules, {Map<String, Object?> writes = const {}, Iterable<String> tombstones = const []}) async {
     final old = {
-      for (final e in ((_box.get('rules') as List?) ?? const []).cast<Map>())
+      for (final e in validRows(_box.get('rules'), validRule))
         if (e['id'] != null) e['id'] as String: e,
     };
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -127,12 +129,8 @@ class ReplaceRules {
       out.add({'p': r.pattern, 'r': r.replacement, 'e': r.enabled, 'k': r.kind.index, 'c': r.color, 'n': r.name, 'a': r.aid, 'id': id, 'ts': same ? (o['ts'] as int?) ?? 0 : now});
     }
     final kept = {for (final e in out) e['id']};
-    await Sync.tombstone([for (final id in old.keys) if (!kept.contains(id)) 'r:$id']);
-    await _box.put('rules', out);
-    _cachedRaw = _unset;
-    _cachedList = const [];
-    _matcherCache.clear();
-    changes.value++;
+    await SyncMerge.writeWithTombstones([...tombstones, for (final id in old.keys) if (!kept.contains(id)) 'r:$id'], {'rules': out, ...writes});
+    notifyChanged();
   }
 
   /// 外部（如同步合并）写入 `rules` 后调用：清缓存并通知下游刷新。

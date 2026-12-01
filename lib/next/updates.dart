@@ -14,6 +14,7 @@ import 'progress.dart';
 import 'read_state.dart';
 import 'session.dart' show accessDenied, friendlyError, isCloudflare;
 import 'volumes.dart';
+import 'sync_validation.dart';
 
 class UpdateEntry {
   const UpdateEntry({required this.aid, required this.title, required this.img, required this.chapter, required this.cid, required this.time});
@@ -40,7 +41,7 @@ class UpdateStore {
     }
   }
 
-  static Iterable<Map> get _rows => _distinctChapters(((_box.get('updates') as List?) ?? const []).whereType<Map>());
+  static Iterable<Map> get _rows => _distinctChapters(validRows(_box.get('updates'), validUpdate));
 
   static List<UpdateEntry> feed() => _rows.map((e) {
     return UpdateEntry(aid: e['aid'] as String, title: e['title'] as String, img: e['img'] as String, chapter: e['chapter'] as String, cid: e['cid'] as String, time: DateTime.fromMillisecondsSinceEpoch(e['time'] as int));

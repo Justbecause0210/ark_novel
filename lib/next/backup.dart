@@ -11,6 +11,8 @@ import 'library.dart';
 import 'meta_cache.dart';
 import 'stats.dart';
 import 'sync.dart';
+import 'sync_merge.dart';
+import 'sync_validation.dart';
 
 /// 完整备份：一个 zip，里面是本地数据库里除登录信息外的全部键（`data.json`），加上自选的头像和字体（`files/`）。
 /// 封面、缓存的正文能重新下载，不进备份，恢复时也不动。
@@ -57,7 +59,7 @@ class Backup {
     'unlock:addon',
   };
 
-  /// 设备私有键：不进备份，恢复时也不覆盖/删除本机。
+  /// 不随备份迁移的键；恢复书架时单独重置账号绑定与操作队列。
   static bool _isLocal(String k) => _localKeys.contains(k) || k.startsWith('cf:') || k.startsWith('unlock:txt:');
 
   /// 可再生缓存键：新导出排除出备份（缩小体积），旧备份里若带有则仍兼容恢复（下次启动自动迁入 `meta_cache`）。
@@ -253,6 +255,20 @@ class Backup {
     final saved = Map<String, dynamic>.from(data['box'] as Map);
     final from = data['device'] ?? saved['sync:device'];
     saved.removeWhere((k, _) => _isLocal(k) || LibraryStore.isBookPatch(k));
+    // bid 和待推送操作属于网站账号，恢复后首次拉取按 aid 重新绑定。
+    if (saved['lib:books'] case final Map books) {
+      for (final book in books.values.whereType<Map>()) {
+        book.remove('bid');
+      }
+    }
+    local.removeWhere((k, _) => const {'lib:imported', 'lib:ops', 'lib:opsFor', 'lib:shelves'}.contains(k));
+    saved.remove('lib:sync');
+    final timestamp = data['at'];
+    if (timestamp != null && (timestamp is! int || timestamp <= 0)) throw const FormatException('备份时间无效');
+    // 未标时间的早期 ZIP 同样无法证明其中的数据仍受云端墓碑保护。
+    final at = timestamp as int? ?? 1;
+    final last = local['sync:last'] as int? ?? 0;
+    if ((last > 0 && at < last) || (last == 0 && at < SyncMerge.tombCutoff)) local['sync:last'] = at;
     for (final k in saved.keys) {
       if (utf8.encode(k).length > 255) throw const FormatException('备份中的数据键过长');
     }
@@ -275,6 +291,12 @@ class Backup {
     }
     final checked = await Hive.openBox('session', path: stage.path, crashRecovery: false);
     try {
+      for (final key in checked.keys.whereType<String>()) {
+        final valid = key.startsWith('vols:') ? validVolume : switch (key) {'rules' => validRule, 'updates' => validUpdate, _ => null};
+        if (valid == null) continue;
+        final rows = checked.get(key);
+        if (rows is! List || !rows.every(valid)) throw FormatException('备份中的 $key 数据无效');
+      }
       for (final entry in ((checked.get('lib:books') as Map?) ?? const {}).entries) {
         final book = LibBook.fromMap(entry.value as Map);
         if (book.aid != entry.key || (entry.value['cats'] as List?)?.any((c) => c is! String) == true) throw const FormatException('备份中的书架数据无效');

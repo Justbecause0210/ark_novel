@@ -178,6 +178,16 @@ class ReadingStats {
     for (final entry in _deleteIntents().entries) {
       await _finishBookDeletion(entry.key, entry.value);
     }
+    // 远端墓碑已经写入、其他来源未清理完成时，按同一时间继续。
+    final tomb = (_box.get('sync:tomb') as Map?) ?? const {};
+    final purged = (_box.get('stats:purged') as Map?) ?? const {};
+    for (final key in tomb.keys.whereType<String>().where((k) => k.startsWith('stats:'))) {
+      final aid = key.substring(6);
+      final at = tomb[key] as int;
+      if (at <= ((purged[aid] as int?) ?? 0)) continue;
+      await purgeLocal(aid, before: at);
+      await Sync.forgetBookStats(aid, at);
+    }
   }
 
   static Future<void> _recoverPurgeJournal(Object journal) async {

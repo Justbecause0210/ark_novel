@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:ark_novel/next/app_prefs.dart';
+import 'package:ark_novel/next/backup.dart';
+import 'package:ark_novel/next/updates.dart';
 import 'package:ark_novel/next/bookmarks.dart';
 import 'package:ark_novel/next/history.dart';
 import 'package:ark_novel/next/progress.dart';
@@ -49,6 +51,71 @@ void main() {
     'stats': {'day': {}, 'book': {}, 'chapters': 0, 'meta': {}, 'days': {}},
     ...extra,
   };
+
+  test('WebDAV B 删除统计时也清理 ETag 未变的 C，只保留其他书的时长', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    final day = ReadingStats.dayKey(DateTime.now().subtract(const Duration(days: 1)));
+    final at = DateTime.now().millisecondsSinceEpoch;
+    final gets = <String>[];
+    var deleted = false;
+    server.listen((req) async {
+      await req.drain<void>();
+      if (req.method == 'PROPFIND') {
+        req.response.statusCode = 207;
+        req.response.write('<d:multistatus xmlns:d="DAV:">');
+        for (final device in ['B', 'C']) {
+          req.response.write('<d:response><d:href>/dav/A/$device.json</d:href><d:propstat><d:prop><d:getetag>${device == 'B' && deleted ? 2 : 1}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>');
+        }
+        req.response.write('</d:multistatus>');
+      } else {
+        final device = req.uri.pathSegments.last.split('.').first;
+        gets.add(device);
+        req.response.write(jsonEncode(remote(extra: {
+          'device': device,
+          if (device == 'B' && deleted) 'tomb': {'stats:1': at},
+          'stats': {
+            'day': {day: 14}, 'book': {'1': 10, '2': 4}, 'days': {'1': [day], '2': [day]},
+            'ch': {'1': {'c': {day: 10}}},
+          },
+        })));
+      }
+      await req.response.close();
+    });
+    await Sync.save(url: 'http://127.0.0.1:${server.port}/dav/', user: 'me', pass: 'x', folder: 'A');
+    await box.putAll({'sync:device': 'A', 'stats:book': {'1': 3}, 'stats:day': {day: 3}, 'stats:ch:1': {'c': {day: 3}}});
+    await Sync.pullOnly();
+    expect(ReadingStats.perDay(), {day: 31});
+    gets.clear();
+    deleted = true;
+    await Sync.pullOnly();
+    expect(gets, ['B']);
+    expect(ReadingStats.perDay(), {day: 8});
+    expect(ReadingStats.perBook(), {'2': 8});
+    expect(ReadingStats.chapterSeconds('1'), isEmpty);
+    expect((box.get('stats:purged') as Map)['1'], at);
+  });
+
+  test('缺必填字段的远端规则、卷和更新逐条过滤，保留有效记录', () async {
+    await Sync.merge(remote(extra: {
+      'rules': [false, {'id': 'bad', 'ts': 9}, {'id': 'good', 'p': 'x', 'r': '', 'e': true}],
+      'updates': {'feed': [false, {'aid': 'bad'}, {'aid': '1', 'img': '', 'title': '书', 'chapter': '章', 'cid': '2', 'time': 3}]},
+      'vols': {'bad': [{'t': '卷'}], 'good': [{'t': '卷', 'c': ['2']}]},
+    }));
+    expect((box.get('rules') as List).length, 1);
+    expect(ReplaceRules.allView().single.id, 'good');
+    expect(UpdateStore.feed().single.aid, '1');
+    expect(Volumes.of('bad'), isEmpty);
+    expect(Volumes.of('good').single.cids, ['2']);
+  });
+
+  test('删除一个书签的同时新增另一书签，两项改动均落盘', () async {
+    Future<bool> toggle(String aid) => Bookmarks.toggle(aid, '书', 'c', '章', 0, '');
+    await toggle('A');
+    expect(await Future.wait([toggle('A'), toggle('B')]), [false, true]);
+    expect(Bookmarks.all().map((b) => b.aid), ['B']);
+    expect((box.get('sync:tomb') as Map).keys, contains('b:A:c:0'));
+  });
 
   test('进度：新的赢；书签、已读章节、备注取并集，本机的备注优先', () async {
     await box.put('progress:1', ['a', 10, 1000]);
@@ -559,6 +626,31 @@ void main() {
     }
   });
 
+  test('刚同步的目标恢复过期 ZIP 后，自动同步在 PUT 前停止', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    final requests = <String>[];
+    server.listen((req) async {
+      requests.add(req.method);
+      await req.response.close();
+    });
+    await Sync.save(url: 'http://127.0.0.1:${server.port}/dav/', user: 'me', pass: 'x', folder: 'A');
+    final now = DateTime.now();
+    final at = now.subtract(const Duration(days: 91)).millisecondsSinceEpoch;
+    final support = await Directory('${tmp.path}/restore').create();
+    final zip = '${tmp.path}/old.zip';
+    final backup = Backup.makeData()..['at'] = at;
+    await Backup.pack(zip, jsonEncode(backup), support.path);
+    await box.put('sync:last', now.millisecondsSinceEpoch);
+    await box.close();
+    await Backup.unpack(zip, support.path);
+    await Backup.apply(support.path);
+    box = await Hive.openBox('session');
+    expect(Sync.lastSync, at);
+    await expectLater(Sync.run(skipUnchangedUpload: true), throwsA(isA<LocalSyncExpiredException>()));
+    expect(requests, isEmpty);
+  });
+
   test('本机超过 90 天没同步：联网和上传之前停止，旧数据不改成新快照', () async {
     final server = await HttpServer.bind('127.0.0.1', 0);
     addTearDown(() => server.close(force: true));
@@ -743,6 +835,27 @@ void statsDeleteTests(Box Function() box) {
     expect(ReadingStats.perBook(), {'B': 40});
     expect(ReadingStats.chapterSeconds('A'), isEmpty);
     expect(b.containsKey('stats:pendingPurge'), isFalse);
+  });
+
+  test('远端统计墓碑已落盘但尚未清理 C，冷启动无需再拉取即可完成', () async {
+    final b = box();
+    final cutoff = DateTime.now().subtract(const Duration(days: 2));
+    final at = cutoff.millisecondsSinceEpoch;
+    final old = ReadingStats.dayKey(cutoff.subtract(const Duration(days: 1)));
+    final fresh = ReadingStats.dayKey(DateTime.now());
+    await b.putAll({
+      'sync:tomb': {'stats:1': at},
+      'sync:stats:B': '{}',
+      'sync:stats:C': jsonEncode({
+        'day': {old: 6, fresh: 4}, 'book': {'1': 10}, 'days': {'1': [old, fresh]},
+        'ch': {'1': {'c': {old: 6, fresh: 4}}}, 'last': {'1': at + 86400000},
+      }),
+    });
+    await ReadingStats.recoverPendingPurge();
+    await ReadingStats.recoverPendingPurge();
+    expect(ReadingStats.perDay(), {fresh: 4});
+    expect(ReadingStats.perBook(), {'1': 4});
+    expect((b.get('stats:purged') as Map)['1'], at);
   });
 
   for (final firstPeerDone in [false, true]) {

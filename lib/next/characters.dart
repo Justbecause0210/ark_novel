@@ -13,7 +13,7 @@ import 'files.dart';
 import 'progress.dart';
 import 'rules.dart';
 import 'session.dart';
-import 'sync.dart';
+import 'sync_merge.dart';
 import 'volumes.dart';
 
 /// 人物高亮自动分配精选色板：避开在浅色纸面发虚的亮黄/荧光黄绿，保持柔和但高对比度。
@@ -525,6 +525,17 @@ class BookCharacters {
     return wenkuVolumeNumber(vols[idx].title) ?? (idx + 1);
   }
 
+  static Future<void> _commit(String aid, List<BookCharacter> chars, {List<ReplaceRule>? rules, Map<String, String>? notes, Iterable<String> tombs = const []}) {
+    final writes = {'chars:$aid': [for (final c in chars) c.toMap()], 'notes:$aid': ?notes};
+    return rules == null ? SyncMerge.writeWithTombstones(tombs, writes) : ReplaceRules.save(rules, writes: writes, tombstones: tombs);
+  }
+
+  static void _moveNote(Map<String, String> notes, String from, String to) {
+    if (from == to) return;
+    final text = notes.remove(from);
+    if (text != null && text.isNotEmpty && (notes[to] ?? '').isEmpty) notes[to] = text;
+  }
+
   /// 新增或更新一个人物/设定词条，可选同步维护绑定的正文高亮规则与备注。
   static Future<BookCharacter> upsert(BookCharacter input, {bool? enableHighlight, String? note}) async {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -533,6 +544,7 @@ class BookCharacters {
     final list = List<BookCharacter>.of(of(char.aid));
     final existingIdx = list.indexWhere((c) => c.id == id);
     final old = existingIdx >= 0 ? list[existingIdx] : null;
+    final notes = RuleNotes.of(char.aid);
     final wantHighlight = enableHighlight ?? char.ruleId.isNotEmpty;
 
     final rules = ReplaceRules.all();
@@ -564,28 +576,23 @@ class BookCharacters {
     } else if (char.ruleId.isNotEmpty || (old != null && old.ruleId.isNotEmpty)) {
       final oldRuleId = char.ruleId.isNotEmpty ? char.ruleId : old!.ruleId;
       final stableKey = 'chr_$id';
-      if (oldRuleId != stableKey) {
-        final oldNote = RuleNotes.get(char.aid, oldRuleId);
-        if (oldNote.isNotEmpty && RuleNotes.get(char.aid, stableKey).isEmpty) {
-          await RuleNotes.set(char.aid, stableKey, oldNote);
-        }
-        if (oldNote.isNotEmpty) await RuleNotes.set(char.aid, oldRuleId, '');
-      }
+      _moveNote(notes, oldRuleId, stableKey);
       final beforeLen = rules.length;
       rules.removeWhere((r) => r.id == oldRuleId);
       if (rules.length != beforeLen) rulesChanged = true;
       char = char.copyWith(ruleId: '');
     }
 
-    if (rulesChanged) await ReplaceRules.save(rules);
-    if (note != null) await RuleNotes.set(char.aid, char.effectiveNoteKey, note);
+    if (note != null) {
+      note.trim().isEmpty ? notes.remove(char.effectiveNoteKey) : notes[char.effectiveNoteKey] = note;
+    }
 
     if (existingIdx >= 0) {
       list[existingIdx] = char;
     } else {
       list.add(char);
     }
-    await _box.put('chars:${char.aid}', [for (final c in list) c.toMap()]);
+    await _commit(char.aid, list, rules: rulesChanged ? rules : null, notes: notes);
     changes.value++;
     return char;
   }
@@ -642,8 +649,7 @@ class BookCharacters {
       added.add(char);
     }
 
-    if (rulesChanged) await ReplaceRules.save(rules);
-    await _box.put('chars:$aid', [for (final c in list) c.toMap()]);
+    await _commit(aid, list, rules: rulesChanged ? rules : null);
     changes.value++;
     return added;
   }
@@ -655,6 +661,7 @@ class BookCharacters {
     final now = DateTime.now().millisecondsSinceEpoch;
     final rules = ReplaceRules.all();
     var rulesChanged = false;
+    final notes = RuleNotes.of(aid);
     var charsChanged = false;
 
     for (var i = 0; i < list.length; i++) {
@@ -687,13 +694,7 @@ class BookCharacters {
       } else if (!want && (c.ruleId.isNotEmpty || active)) {
         final oldRuleId = c.ruleId;
         final stableKey = 'chr_${c.id}';
-        if (oldRuleId.isNotEmpty && oldRuleId != stableKey) {
-          final oldNote = RuleNotes.get(aid, oldRuleId);
-          if (oldNote.isNotEmpty && RuleNotes.get(aid, stableKey).isEmpty) {
-            await RuleNotes.set(aid, stableKey, oldNote);
-          }
-          if (oldNote.isNotEmpty) await RuleNotes.set(aid, oldRuleId, '');
-        }
+        if (oldRuleId.isNotEmpty) _moveNote(notes, oldRuleId, stableKey);
         final beforeLen = rules.length;
         rules.removeWhere((r) => r.id == oldRuleId);
         if (rules.length != beforeLen) rulesChanged = true;
@@ -702,18 +703,17 @@ class BookCharacters {
       }
     }
 
-    if (rulesChanged) await ReplaceRules.save(rules);
     if (charsChanged) {
-      await _box.put('chars:$aid', [for (final c in list) c.toMap()]);
+      await _commit(aid, list, rules: rulesChanged ? rules : null, notes: notes);
       changes.value++;
     }
   }
 
   /// 一键整理已有词条：清除冗余带空格日文别名、推导常用中文姓/名称呼、同步更新开启中的高亮规则。返回有变动的条数。
   static Future<int> normalizeExisting(String aid) async {
+    final bgmCached = await BangumiCovers.loadSavedCharacters(aid) ?? const <BgmCharacter>[];
     final list = List<BookCharacter>.of(of(aid));
     if (list.isEmpty) return 0;
-    final bgmCached = await BangumiCovers.loadSavedCharacters(aid) ?? const <BgmCharacter>[];
     final spacedByBgmId = {for (final b in bgmCached) if (b.spacedName.isNotEmpty) b.id: b.spacedName};
 
     final batch = [
@@ -751,9 +751,8 @@ class BookCharacters {
       }
     }
 
-    if (rulesChanged) await ReplaceRules.save(rules);
     if (updatedCount > 0) {
-      await _box.put('chars:$aid', [for (final c in list) c.toMap()]);
+      await _commit(aid, list, rules: rulesChanged ? rules : null);
       changes.value++;
     }
     return updatedCount;
@@ -774,40 +773,23 @@ class BookCharacters {
     if (removed.isEmpty) return 0;
 
     final removeRuleIds = {for (final r in removed) if (r.ruleId.isNotEmpty) r.ruleId};
-    if (removeRuleIds.isNotEmpty) {
-      final rules = ReplaceRules.all();
-      final next = [for (final r in rules) if (!removeRuleIds.contains(r.id)) r];
-      if (next.length != rules.length) await ReplaceRules.save(next);
-    }
+    final rules = removeRuleIds.isEmpty ? null : (ReplaceRules.all()..removeWhere((r) => removeRuleIds.contains(r.id)));
+    final notes = RuleNotes.of(aid);
     for (final r in removed) {
-      if (r.ruleId.isNotEmpty) await RuleNotes.set(aid, r.ruleId, '');
-      await RuleNotes.set(aid, 'chr_${r.id}', '');
+      if (r.ruleId.isNotEmpty) notes.remove(r.ruleId);
+      notes.remove('chr_${r.id}');
+    }
+    await _commit(aid, list, rules: rules, notes: notes, tombs: [for (final r in removed) 'ch:$aid:${r.id}']);
+    changes.value++;
+    for (final r in removed) {
       if (r.localAvatar.isNotEmpty) await deleteLocalAvatar(r.localAvatar);
     }
-    await Sync.tombstone([for (final r in removed) 'ch:$aid:${r.id}']);
-    await _box.put('chars:$aid', [for (final c in list) c.toMap()]);
-    changes.value++;
     return removed.length;
   }
 
   /// 删除一个人物词条：移除绑定高亮规则与备注、清理本地裁剪头像、记录 `ch:$aid:$id` 墓碑。
   static Future<void> delete(String aid, String id) async {
-    final list = List<BookCharacter>.of(of(aid));
-    final idx = list.indexWhere((c) => c.id == id);
-    if (idx < 0) return;
-    final removed = list.removeAt(idx);
-
-    if (removed.ruleId.isNotEmpty) {
-      final rules = ReplaceRules.all();
-      final next = [for (final r in rules) if (r.id != removed.ruleId) r];
-      if (next.length != rules.length) await ReplaceRules.save(next);
-      await RuleNotes.set(aid, removed.ruleId, '');
-    }
-    await RuleNotes.set(aid, 'chr_$id', '');
-    if (removed.localAvatar.isNotEmpty) await deleteLocalAvatar(removed.localAvatar);
-    await Sync.tombstone(['ch:$aid:$id']);
-    await _box.put('chars:$aid', [for (final c in list) c.toMap()]);
-    changes.value++;
+    await deleteMany(aid, {id});
   }
 
   // ---- 本地裁剪头像（ApplicationSupport/char_avatar/）----

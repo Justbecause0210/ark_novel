@@ -5,6 +5,9 @@ import 'package:archive/archive_io.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:ark_novel/next/backup.dart';
+import 'package:ark_novel/next/rules.dart';
+import 'package:ark_novel/next/updates.dart';
+import 'package:ark_novel/next/volumes.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -32,10 +35,11 @@ void main() {
       'lib:cats': [{'id': 'c', 'name': '在追'}],
       'stats:day': {'2026-10-21': 2728},
       'stats:ch:1': {'a': {'2026-10-21': 7}},
-      'vols:1': [{'t': '第一卷'}],
+      'vols:1': [{'t': '第一卷', 'c': ['c1']}],
       'vdone:1': {'第一卷': 9},
       'vrate:1': {'第一卷': 5},
-      'updates': [{'aid': '1', 'time': 3}],
+      'updates': [{'aid': '1', 'cid': 'c1', 'time': 3, 'img': '', 'title': '书名', 'chapter': '序'}],
+      'rules': [{'p': 'x', 'r': '', 'e': true}],
       'updates:at:1': 3,
       'sync:device': 'dA',
       'sync:stats:dB': '{}',
@@ -45,6 +49,10 @@ void main() {
       'searchHistory': ['冰菓'],
     };
     await box.putAll(data);
+    await box.putAll({
+      'lib:imported': 'source',
+      'lib:books': {'1': {...(data['lib:books'] as Map)['1'] as Map, 'bid': 'source-bid'}},
+    });
     await box.putAll({'cookie': 'old-cookie', 'cf:a.com': 'old-cf', 'sync:user': 'old-user', 'avatar': '/data/old/files/avatar/x.png'});
     await File(p.join(support, 'imgcache', 'cover')).writeAsString('封面');
     await Directory(p.join(support, 'avatar')).create();
@@ -63,7 +71,10 @@ void main() {
     expect(json, isNot(contains('old-user')));
 
     // 恢复之前本机变了：多了书和新键，换了登录，头像没了
-    await box.put('lib:books', {'2': {'aid': '2'}});
+    await box.putAll({
+      'lib:books': {'2': {'aid': '2', 'bid': 'target-bid'}},
+      'lib:imported': 'target', 'lib:opsFor': 'target', 'lib:ops': {'2': {'op': 'remove', 'bid': 'target-bid'}},
+    });
     await box.put('stats:ch:9', {});
     await box.put('cookie', 'new-cookie');
     await File(p.join(support, 'avatar', 'x.png')).delete();
@@ -76,6 +87,12 @@ void main() {
     for (final e in data.entries) {
       expect(restored.get(e.key), e.value, reason: e.key);
     }
+    expect(restored.get('lib:imported'), isNull);
+    expect(restored.get('lib:ops'), isNull);
+    expect(restored.get('lib:opsFor'), isNull);
+    expect(Volumes.of('1').single.cids, ['c1']);
+    expect(UpdateStore.feed().single.chapter, '序');
+    expect(ReplaceRules.allView().single.id, 'r0');
     expect(restored.containsKey('stats:ch:9'), false);
     expect(restored.get('cookie'), 'new-cookie');
     expect(restored.get('avatar'), p.join(support, 'avatar', 'x.png'));
@@ -106,6 +123,9 @@ void main() {
       {'x' * 256: true},
       {'progress:1': ['broken']},
       {'lib:books': {'1': false}},
+      {'vols:1': [{'t': '第一卷'}]},
+      {'updates': [{'aid': '1', 'cid': 'c1', 'time': 3}]},
+      {'rules': [{'id': 'bad', 'ts': 4}]},
     ]) {
       await writeZip({'data.json': jsonEncode({'backup': 3, 'box': invalid})});
       await Backup.unpack(zip, support);

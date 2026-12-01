@@ -236,8 +236,7 @@ class HighlightStore {
     final before = list.length;
     list.removeWhere((e) => e.id == id);
     if (list.length == before) return;
-    await _box.put('highlights', [for (final e in list) e.toMap()]);
-    await SyncMerge.tombstone(['hl:$id']);
+    await SyncMerge.writeWithTombstones(['hl:$id'], {'highlights': [for (final e in list) e.toMap()]});
     _invalidateCache();
     changes.value++;
   }

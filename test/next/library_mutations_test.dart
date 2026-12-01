@@ -97,6 +97,38 @@ void main() {
   void login() => (container.read(sessionProvider.notifier) as _Session).set(loggedIn);
   BookshelfNovelInfo remote(String aid, String bid) => BookshelfNovelInfo(aid: aid, bid: bid, url: '', title: aid, img: '');
 
+  test('恢复 A 书架到 B：清掉两边旧操作，首次对账前移除只使用 B 返回的 bid', () async {
+    await box.putAll({
+      'lib:imported': 'A', 'lib:opsFor': 'A',
+      'lib:books': {for (final id in ['1', '2']) id: LibBook(aid: id, title: id, img: '', bid: 'A-$id').toMap()},
+      'lib:ops': {'1': {'op': 'remove', 'bid': 'A-1'}},
+    });
+    final support = await Directory('${tmp.path}/support').create();
+    final zip = '${tmp.path}/source.zip';
+    await Backup.pack(zip, Backup.make(), support.path);
+    await box.putAll({
+      'lib:imported': loggedIn.user.uid, 'lib:opsFor': loggedIn.user.uid,
+      'lib:sync': DateTime.now().millisecondsSinceEpoch,
+      'lib:ops': {'2': {'op': 'remove', 'bid': 'B-2'}},
+    });
+    await box.close();
+    await Backup.unpack(zip, support.path);
+    await Backup.apply(support.path);
+    box = await Hive.openBox('session');
+    expect(box.get('lib:ops'), isNull);
+    expect(box.get('lib:opsFor'), isNull);
+    expect(box.get('lib:imported'), isNull);
+    login();
+    api.books = [remote('1', 'B-1'), remote('2', 'B-2')];
+    expect(library().state.books['1']!.bid, isNull);
+    await library().remove(['1']);
+    expect(api.removes, isEmpty);
+    expect(await library().sync(details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.removes, ['B-1']);
+    expect(library().state.books['2']!.bid, 'B-2');
+    expect(box.get('lib:imported'), loggedIn.user.uid);
+  });
+
   test('同时移出和加入：新书、队列和墓碑都保留', () async {
     await box.put('lib:books', {'1': const LibBook(aid: '1', title: 'one', img: '').toMap()});
     final controller = library();
