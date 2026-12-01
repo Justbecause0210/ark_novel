@@ -52,6 +52,25 @@ void main() {
     ...extra,
   };
 
+  test('备份导入独占同步锁，本机编辑头像后晚到的远端文件不能覆盖或清理新头像', () async {
+    final mine = File('${tmp.path}/new.png')..writeAsStringSync('本机新头像');
+    final snapshot = remote(extra: {
+      'avatar': {'ts': 9, 'ext': '.png', 'data': base64Encode([1, 2, 3])},
+    });
+    final importing = Sync.importDecodedBackup(snapshot);
+    final busy = throwsA(isA<SyncException>().having((e) => e.toString(), '提示', contains('正在同步')));
+    final pull = expectLater(Sync.pullOnly(), busy);
+    final other = expectLater(Sync.importDecodedBackup(snapshot), busy);
+    await box.putAll({'avatar:ts': 10, 'avatar': mine.path});
+    await Future.wait([pull, other]);
+    expect(await importing, isTrue);
+    expect(box.get('avatar:ts'), 10);
+    expect(box.get('avatar'), mine.path);
+    expect(mine.readAsStringSync(), '本机新头像');
+    expect(Sync.changedDomains, isNot(contains('avatar')));
+    expect(await Sync.importDecodedBackup(snapshot), isTrue);
+  });
+
   test('WebDAV B 删除统计时也清理 ETag 未变的 C，只保留其他书的时长', () async {
     final server = await HttpServer.bind('127.0.0.1', 0);
     addTearDown(() => server.close(force: true));

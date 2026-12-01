@@ -82,7 +82,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
 
   void _onSyncChanged() {
     if (!mounted) return;
-    ref.read(syncProvider.notifier).refreshProviders();
+    refreshAllSyncedProviders(ref, domains: Sync.changedDomains);
   }
 
   /// 同步把本机删除之后还读过的书移出了书架：提示一下，可以一键加回。提示过就清掉，不点也不再提。

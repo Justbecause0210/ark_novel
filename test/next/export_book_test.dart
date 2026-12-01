@@ -71,6 +71,22 @@ void main() {
     if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
   });
 
+  test('桌面导出完整写入后替换，流中断保留原件并清理临时文件', () async {
+    final dir = await tempDir.createTemp();
+    final target = File('${dir.path}/book.txt')..writeAsStringSync('原件');
+    Stream<List<int>> broken() async* {
+      yield [1, 2];
+      throw const FileSystemException('读取失败');
+    }
+    await expectLater(saveExportStream(broken(), target.uri), throwsA(isA<FileSystemException>()));
+    expect(await target.readAsString(), '原件');
+    expect(await dir.list().length, 1);
+    await saveExportStream(Stream.value([3, 4]), target.uri);
+    expect(await target.readAsBytes(), [3, 4]);
+    expect(await dir.list().length, 1);
+    await expectLater(saveExportStream(Stream.value([5]), Uri.parse('content://example/book')), throwsFormatException);
+  });
+
   test('ExportBook 支持导出已缓存书籍为 EPUB / TXT（含按选中章节过滤与无缓存报错）', () async {
     const aid = '2026';
     await ChapterCache.put(aid, '101', Content(text: '第一章正文内容。\n第二段。', images: const []));

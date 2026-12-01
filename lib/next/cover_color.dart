@@ -151,11 +151,15 @@ final coverColorProvider = FutureProvider.autoDispose.family<Color, String>((ref
   final saved = savedCoverColor(url);
   if (saved != null) return saved;
   final store = ref.read(imageStoreProvider);
+  var cancelled = false;
+  ref.onDispose(() => cancelled = true);
   final crop = splitCrop(url).crop;
   return _coverColorSem.run(() async {
+    if (cancelled) return kNeutralCoverColor;
     final again = savedCoverColor(url);
     if (again != null) return again;
     final loaded = await _loadCoverForColor(store, url);
+    if (cancelled) return kNeutralCoverColor;
     final effectiveCrop = loaded.baked ? null : crop;
     ui.Codec? codec;
     ui.Image? image;

@@ -269,15 +269,17 @@ class SyncMerge {
   /// 把 [remote]（别的设备的快照，已解码的 JSON）按规则并入本机；无任何实质变更时返回 false。
   ///
   /// 超过 90 天没更新的快照抛 [StaleSnapshotException]：那之前的墓碑已经清掉了，并进来会把删过的东西加回来。
-  static Future<bool> merge(Map<String, dynamic> remote, {required String deviceId, bool fromBackup = false}) async {
+  static Future<bool> merge(Map<String, dynamic> remote, {required String deviceId, bool fromBackup = false, Set<String>? changedDomains}) async {
     validateSyncSnapshot(remote);
     if (remote['device'] == deviceId) return false;
     if (remote['at'] case final num at when at < tombCutoff) throw const StaleSnapshotException();
     // 要读写文件的头像先做完：从下面读本机数据到最后一起写入之间不能有 await，
     // 否则这段时间里本机的改动（阅读器记历史、加书签）会被这里读到的旧值盖掉
+    final previousAvatar = (_box.get('avatar:ts'), _box.get('avatar'));
     final avatar = await _mergeAvatar(remote);
-    final puts = <String, Object?>{...avatar.puts};
-    final dels = <String>{...avatar.dels};
+    final acceptAvatar = previousAvatar == (_box.get('avatar:ts'), _box.get('avatar'));
+    final puts = <String, Object?>{if (acceptAvatar) ...avatar.puts};
+    final dels = <String>{if (acceptAvatar) ...avatar.dels};
 
     // 墓碑：取较新的删除时间，超过 90 天的丢掉；比删除时间旧的东西视为已删
     final localTombRaw = _box.get('sync:tomb');
@@ -848,6 +850,7 @@ class SyncMerge {
 
     // 删除和写入放在最后一起做：前面出错时本机什么都没改
     dels.removeAll(puts.keys);
+    puts.removeWhere((key, value) => key != 'lib:books' && _deepEquals(_box.get(key), value));
     dels.removeWhere((k) => !_box.containsKey(k));
     if (puts.isEmpty && dels.isEmpty && purge.isEmpty && removedCharAvatars.isEmpty && readAfter.isEmpty) {
       await avatar.cleanup?.call();
@@ -855,6 +858,8 @@ class SyncMerge {
     }
 
     // 两个调用都先更新 Hive 内存，再一起等落盘；删除和写入之间不能让出事件循环。
+    final domains = {for (final key in [...puts.keys, ...dels]) key.split(RegExp(r'[:.]')).first};
+    if (purge.isNotEmpty || statsChanged) domains.add('stats');
     await Future.wait([if (dels.isNotEmpty) _box.deleteAll(dels), if (puts.isNotEmpty) LibraryStore.putMerged(puts)]);
     if (rulesChanged) ReplaceRules.notifyChanged();
     if (highlightsChanged) HighlightStore.notifyChanged();
@@ -885,6 +890,7 @@ class SyncMerge {
     if (coverChanged || rateChanged) Volumes.changes.value++;
     if (charsChanged) BookCharacters.changes.value++;
     if (statsChanged || purge.isNotEmpty) ReadingStats.changes.value++;
+    changedDomains?.addAll(domains);
     LibraryStore.noteRemovedElsewhere(readAfter);
     return true;
   }
@@ -924,6 +930,7 @@ class SyncMerge {
     const none = (puts: <String, Object?>{}, dels: <String>{}, cleanup: null);
     if (kIsWeb || !AppPrefs.read(P.syncAvatar, true) || remote['avatar'] is! Map) return none;
     final ra = remote['avatar'] as Map;
+    final previousPath = _box.get('avatar') as String?;
     final rTs = (ra['ts'] as int?) ?? 0;
     final lTs = (_box.get('avatar:ts') as int?) ?? 0;
     if (rTs <= lTs) return none;
@@ -940,12 +947,15 @@ class SyncMerge {
         dir = Directory(p.join(Directory.systemTemp.path, 'ark_avatar'));
       }
       await dir.create(recursive: true);
-      final dest = File(p.join(dir.path, 'avatar_$rTs$ext'));
+      final dest = File(p.join(dir.path, 'remote_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(1 << 30)}$ext'));
       await writeFileAtomic(dest, bytes);
       Future<void> cleanup() async {
         try {
-          await for (final f in dir.list()) {
-            if (f is File && f.path != dest.path) await f.delete();
+          final active = _box.get('avatar');
+          if (active != dest.path) {
+            await dest.delete();
+          } else if (previousPath != null && previousPath != active && p.equals(p.dirname(previousPath), dir.path)) {
+            await File(previousPath).delete();
           }
         } catch (e) {
           debugPrint('清理旧头像失败：$e');

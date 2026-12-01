@@ -101,6 +101,7 @@ class Sync {
   static Box get _box => Hive.box('session');
 
   /// 同步合并完成时通知界面刷新（书架、分类、封面、头像、偏好等）
+  static Set<String> changedDomains = const {};
   static final changes = ValueNotifier<int>(0);
 
   static const _secure = FlutterSecureStorage(mOptions: MacOsOptions(usesDataProtectionKeychain: false)); // 没开发者签名的 Mac 版用不了新式钥匙串（-34018）
@@ -188,8 +189,12 @@ class Sync {
 
   /// 把 [remote]（别的设备的快照，已解码的 JSON）按规则并入本机；无实质变更返回 false。
   static Future<bool> merge(Map<String, dynamic> remote, {bool fromBackup = false}) async {
-    final merged = await SyncMerge.merge(remote, deviceId: deviceId, fromBackup: fromBackup);
-    if (merged) changes.value++;
+    final domains = <String>{};
+    final merged = await SyncMerge.merge(remote, deviceId: deviceId, fromBackup: fromBackup, changedDomains: domains);
+    if (merged) {
+      changedDomains = Set.unmodifiable(domains);
+      changes.value++;
+    }
     return merged;
   }
 
@@ -211,15 +216,22 @@ class Sync {
   static Future<bool> importDecodedBackup(Map<String, dynamic> decoded) async {
     if (_running) throw const SyncException('正在同步，请稍候');
     if (decoded['device'] == deviceId) return false;
-    await merge(decoded, fromBackup: true);
-    return true;
+    _running = true;
+    try {
+      await merge(decoded, fromBackup: true);
+      return true;
+    } finally {
+      _running = false;
+    }
   }
 
   static Future<dynamic> _decodeJsonAsync(String text) =>
       !kIsWeb && text.length > _jsonComputeThreshold ? compute(_decodeJsonDynamic, text) : Future.value(jsonDecode(text));
 
-  static Future<({String json, String fingerprint})> _encodeSnapshotAsync(Map<String, dynamic> snap) =>
-      !kIsWeb && _looksLargeSnapshot(snap) ? compute(_encodeSnapshotTask, snap) : Future.value(_encodeSnapshotTask(snap));
+  static Future<({String json, String fingerprint})> _encodeSnapshotAsync(Map<String, dynamic> snap, {bool background = false}) =>
+      !kIsWeb && (background || _looksLargeSnapshot(snap)) ? compute(_encodeSnapshotTask, snap) : Future.value(_encodeSnapshotTask(snap));
+
+  static Future<String> exportJson() async => (await _encodeSnapshotAsync(snapshot(), background: true)).json;
 
   // ---- WebDAV ----
 
@@ -550,28 +562,28 @@ class Sync {
   }
 }
 
-void _invalidateSynced(void Function(NotifierProvider<dynamic, dynamic> provider) invalidate) {
-  invalidate(libraryProvider);
-  invalidate(shelfOptionsProvider);
-  invalidate(updateProvider);
-  invalidate(avatarProvider);
-  invalidate(readerBgImageProvider);
-  invalidate(appPrefsProvider);
-  invalidate(readerPrefsProvider);
-  invalidate(swipePrefsProvider);
-  invalidate(themeModeProvider);
-  invalidate(paletteProvider);
-  invalidate(incognitoProvider);
-}
+void refreshAllSyncedProviders(Object ref, {Set<String>? domains}) {
+  void refresh(void Function(NotifierProvider<dynamic, dynamic>) invalidate, UpdateController Function() updates) {
+    bool changed(String domain) => domains == null || domains.contains(domain);
+    if (changed('lib')) invalidate(libraryProvider);
+    if (changed('shelfOpts') || changed('shelfOrder') || changed('shelfTabOrder')) invalidate(shelfOptionsProvider);
+    if (changed('updates')) updates().refreshDisplay();
+    if (changed('avatar')) invalidate(avatarProvider);
+    if (domains == null) invalidate(readerBgImageProvider);
+    if (changed('p')) invalidate(appPrefsProvider);
+    if (changed('r')) invalidate(readerPrefsProvider);
+    if (domains == null) invalidate(swipePrefsProvider);
+    if (changed('themeMode')) invalidate(themeModeProvider);
+    if (changed('palette')) invalidate(paletteProvider);
+    if (domains == null) invalidate(incognitoProvider);
+  }
 
-/// 同步或 JSON 备份恢复后统一刷新全部关联 Provider；支持传入 [Ref]、[WidgetRef] 或 [ProviderContainer]。
-void refreshAllSyncedProviders(Object ref) {
   if (ref is Ref) {
-    _invalidateSynced(ref.invalidate);
+    refresh(ref.invalidate, () => ref.read(updateProvider.notifier));
   } else if (ref is WidgetRef) {
-    _invalidateSynced(ref.invalidate);
+    refresh(ref.invalidate, () => ref.read(updateProvider.notifier));
   } else if (ref is ProviderContainer) {
-    _invalidateSynced(ref.invalidate);
+    refresh(ref.invalidate, () => ref.read(updateProvider.notifier));
   } else {
     throw ArgumentError.value(ref, 'ref', 'Expected Ref, WidgetRef, or ProviderContainer');
   }
@@ -588,8 +600,6 @@ class SyncStatus {
 class SyncController extends Notifier<SyncStatus> {
   @override
   SyncStatus build() => const SyncStatus();
-
-  void refreshProviders() => refreshAllSyncedProviders(ref);
 
   Future<void> run() async {
     if (state.busy) return;

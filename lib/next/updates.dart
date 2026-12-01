@@ -100,6 +100,11 @@ class UpdateProgress {
 }
 
 class UpdateController extends Notifier<UpdateProgress> {
+  UpdateController({this.offline = isOffline});
+
+  final Future<bool> Function() offline;
+  void refreshDisplay() => ref.notifyListeners();
+
   static const _maxConsecutiveErrors = 3;
 
   CancelToken? _cancelToken;
@@ -166,21 +171,19 @@ class UpdateController extends Notifier<UpdateProgress> {
   /// 遇 Cloudflare 拦截或 HTTP 429 立即中止并上抛至错误状态；连续 3 次网络错误自动熔断；支持 [cancel] 手动取消。
   Future<void> refresh({bool force = true, Set<String>? only}) async {
     if (state.running) return;
-    if (!force && !await _autoAllowed()) return;
-    if (!ref.mounted) return;
-    if (!kIsWeb && await isOffline()) {
-      if (!ref.mounted) return;
-      if (force) state = const UpdateProgress(error: '当前处于离线状态，无法检查更新');
-      return;
-    }
-    if (!ref.mounted || state.running) return;
-    final api = ref.read(apiProvider);
     final cancelToken = _cancelToken = CancelToken();
     _cancelled = false;
     var done = 0;
     var total = 0;
     state = const UpdateProgress(running: true);
     try {
+      if (!force && !await _autoAllowed()) return;
+      if (!ref.mounted || cancelToken.isCancelled) return;
+      if (!kIsWeb && await offline()) {
+        if (ref.mounted && force) state = const UpdateProgress(error: '当前处于离线状态，无法检查更新');
+        return;
+      }
+      if (!ref.mounted || cancelToken.isCancelled) return;
       final all = ref.read(libraryProvider).books.values.toList();
       final known = UpdateStore.knownCounts();
       final firstRun = UpdateStore.lastCheck == 0; // 第一次要查全部的书，中途关掉下次接着查
@@ -188,8 +191,15 @@ class UpdateController extends Notifier<UpdateProgress> {
         for (final b in all)
           if ((only == null ? _catOk(b) && !(firstRun && known.containsKey(b.aid)) : only.contains(b.aid)) && _wanted(b, known)) b.aid: (title: b.title, img: b.img),
       };
-      final feed = UpdateStore.feed().map((e) => {'aid': e.aid, 'title': e.title, 'img': e.img, 'chapter': e.chapter, 'cid': e.cid, 'time': e.time.millisecondsSinceEpoch}).toList();
-      final recorded = {for (final e in feed) (e['aid'], e['cid'])};
+      final recorded = {for (final e in UpdateStore._rows) (e['aid'], e['cid'])};
+      final checked = <String, ({int? before, int after})>{};
+      Map<String, int> mergedKnown() {
+        final latest = UpdateStore.knownCounts();
+        for (final e in checked.entries) {
+          if (latest[e.key] == e.value.before) latest[e.key] = e.value.after;
+        }
+        return latest..removeWhere((aid, _) => !LibraryStore.contains(aid));
+      }
       final at = <String, int>{};
       final fresh = <Map>[];
       var succeeded = 0;
@@ -204,14 +214,24 @@ class UpdateController extends Notifier<UpdateProgress> {
         if (!ref.mounted) return;
         if (_cancelled || cancelToken.isCancelled) break;
         try {
+          if (!LibraryStore.contains(e.key)) {
+            done++;
+            continue;
+          }
+          final before = UpdateStore._known[e.key] as int?;
+          final api = ref.read(apiProvider);
           final cat = await runInBackground(() => api.catalogue(e.key, fresh: true, cancelToken: cancelToken));
           if (!ref.mounted) return;
+          if (cancelToken.isCancelled) break;
+          if (!LibraryStore.contains(e.key)) {
+            done++;
+            continue;
+          }
           await Volumes.saveCatalogue(e.key, cat);
           if (!ref.mounted) return;
           final chapters = cat.expand((v) => v.chapters).toList();
           consecutiveErrors = 0;
           succeeded++;
-          final before = known[e.key];
           if (before != null && chapters.length > before) {
             final now = DateTime.now().millisecondsSinceEpoch;
             for (final c in chapters.skip(before)) {
@@ -220,13 +240,13 @@ class UpdateController extends Notifier<UpdateProgress> {
               fresh.add({'aid': e.key, 'title': e.value.title, 'img': e.value.img, 'chapter': c.title, 'cid': c.cid, 'time': now});
             }
           }
-          known[e.key] = chapters.length;
+          checked[e.key] = (before: before, after: chapters.length);
         } catch (err) {
           if (!ref.mounted) return;
           if (_cancelled || (err is DioException && err.type == DioExceptionType.cancel)) break;
           if (_shouldAbortImmediately(err)) {
             if (firstRun && succeeded > 0) {
-              await UpdateStore.saveBaseline(known);
+              await UpdateStore.saveBaseline(mergedKnown());
               if (!ref.mounted) return;
             }
             rethrow;
@@ -241,7 +261,7 @@ class UpdateController extends Notifier<UpdateProgress> {
         }
         done++;
         if (firstRun && succeeded > 0 && (done % 4 == 0 || done == entries.length)) {
-          await UpdateStore.saveBaseline(known);
+          await UpdateStore.saveBaseline(mergedKnown());
           if (!ref.mounted) return;
         }
         state = UpdateProgress(running: true, done: done, total: total);
@@ -250,7 +270,7 @@ class UpdateController extends Notifier<UpdateProgress> {
       if (!ref.mounted) return;
       if (_cancelled || cancelToken.isCancelled) {
         if (firstRun && succeeded > 0) {
-          await UpdateStore.saveBaseline(known);
+          await UpdateStore.saveBaseline(mergedKnown());
           if (!ref.mounted) return;
         }
         state = UpdateProgress(done: done, total: total);
@@ -258,7 +278,7 @@ class UpdateController extends Notifier<UpdateProgress> {
       }
       if (circuitBroken) {
         if (firstRun && succeeded > 0) {
-          await UpdateStore.saveBaseline(known);
+          await UpdateStore.saveBaseline(mergedKnown());
           if (!ref.mounted) return;
         }
         state = UpdateProgress(done: done, total: total, error: '连续多次网络错误，已中止检查：${friendlyError(lastErr!)}', errorObject: lastErr);
@@ -268,16 +288,31 @@ class UpdateController extends Notifier<UpdateProgress> {
         state = UpdateProgress(done: done, total: total, error: '检查更新失败：${friendlyError(lastErr)}', errorObject: lastErr);
         return;
       }
-      final inLibrary = all.map((b) => b.aid).toSet();
-      known.removeWhere((aid, _) => !inLibrary.contains(aid)); // 被跳过的书留着基准，只去掉已不在书架的
-      await UpdateStore.save(known, [...fresh.reversed, ...feed], at: at);
+      fresh.removeWhere((e) => !LibraryStore.contains(e['aid'] as String));
+      at.removeWhere((aid, _) => !LibraryStore.contains(aid));
+      final latestFeed = UpdateStore._rows.toList();
+      final existing = {for (final row in latestFeed) (row['aid'], row['cid'])};
+      final rows = [
+        ...fresh.reversed.where((row) => !existing.contains((row['aid'], row['cid']))),
+        ...latestFeed,
+      ];
+      // 同毫秒发现的章节保持原目录倒序。
+      final order = {for (final (i, row) in rows.indexed) row: i};
+      rows.sort((a, b) {
+        final byTime = (b['time'] as int).compareTo(a['time'] as int);
+        return byTime != 0 ? byTime : order[a]!.compareTo(order[b]!);
+      });
+      await UpdateStore.save(mergedKnown(), rows, at: at);
       if (!ref.mounted) return;
       state = UpdateProgress(done: done, total: total);
     } catch (e) {
       if (!ref.mounted) return;
       state = UpdateProgress(done: done, total: total, error: friendlyError(e), errorObject: e);
     } finally {
-      if (identical(_cancelToken, cancelToken)) _cancelToken = null;
+      if (identical(_cancelToken, cancelToken)) {
+        _cancelToken = null;
+        if (ref.mounted && state.running) state = UpdateProgress(done: done, total: total);
+      }
     }
   }
 }

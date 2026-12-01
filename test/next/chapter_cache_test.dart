@@ -230,6 +230,71 @@ void main() {
     expect(await ChapterCache.put('5', 'b', Content(text: 'b', images: []), ticket: ChapterCache.ticket('5', 'b')), isTrue);
   });
 
+  test('索引写入失败回滚单章与批量覆盖，章数和热缓存保持一致', () async {
+    const aid = 'rollback';
+    addTearDown(() => ChapterCache.remove(aid));
+    await ChapterCache.put(aid, 'a', Content(text: '旧', images: []));
+    ChapterCache.indexWriter = (_, _) async => throw StateError('索引写入失败');
+    addTearDown(() => ChapterCache.indexWriter = null);
+    await expectLater(ChapterCache.put(aid, 'b', Content(text: '新', images: [])), throwsStateError);
+    await expectLater(ChapterCache.putBatch(aid, {
+      for (final cid in ['a', 'c']) cid: (length: 2, text: '覆盖', images: <String>[], gzipped: null),
+    }), throwsStateError);
+    expect(ChapterCache.count(aid), 1);
+    expect(ChapterCache.length(aid, 'a'), 1);
+    expect((await ChapterCache.get(aid, 'a'))?.text, '旧');
+    ChapterCache.evictMemory();
+    expect((await ChapterCache.get(aid, 'a'))?.text, '旧');
+    expect(await ChapterCache.get(aid, 'b'), isNull);
+    expect(await ChapterCache.get(aid, 'c'), isNull);
+  });
+
+  test('解除固定后批量淘汰 520 页中最早的页面', () async {
+    final pages = await ChapterCache.ensurePagesReady();
+    final idx = Hive.box('chapter_index');
+    final session = Hive.box('session');
+    final keys = [for (var i = 0; i < 520; i++) 'https://example.invalid/reader.php?aid=$i'];
+    await session.put('lib:books', {for (var i = 0; i < keys.length; i++) '$i': {}});
+    await pages.putAll({for (final key in keys) key: '旧页面'});
+    await idx.putAll({for (var i = 0; i < keys.length; i++) 'pt|${keys[i]}': i + 1});
+    await session.delete('lib:books');
+    PageStore.invalidateLooseCount();
+    await PageStore.put('trigger', '新页面');
+    expect(pages.length, 400);
+    expect(keys.where(pages.containsKey), keys.skip(121));
+    expect(idx.containsKey('pt|${keys[120]}'), isFalse);
+  });
+
+  test('旧下载未返回时删除并重下，仅新请求的正文和状态生效', () async {
+    final started = Completer<void>();
+    final finish = Completer<void>();
+    var calls = 0;
+    final c = ProviderContainer(overrides: [
+      apiProvider.overrideWithValue(_FakeApi((_, _) async {
+        if (++calls == 1) {
+          started.complete();
+          await finish.future;
+          return Content(text: '旧', images: []);
+        }
+        return Content(text: '新', images: []);
+      })),
+      imageStoreProvider.overrideWithValue(_FakeImages()),
+    ]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(downloadProvider.notifier);
+    final chapters = [CatChapter(title: '一', cid: '1')];
+    addTearDown(() => ChapterCache.remove('again'));
+    final old = ctrl.start('again', '书', chapters);
+    await started.future;
+    ctrl.forget('again');
+    await ChapterCache.remove('again');
+    final fresh = ctrl.start('again', '书', chapters);
+    finish.complete();
+    await Future.wait([old, fresh]);
+    expect((await ChapterCache.get('again', '1'))?.text, '新');
+    expect(c.read(downloadProvider)['again']?.done, 1);
+  });
+
   test('存坏了解压不了的章节当作没缓存，不会一直读失败', () async {
     await Hive.lazyBox('chapters').put('5:x', {'z': [1, 2, 3], 'i': <String>[]});
     expect(await ChapterCache.get('5', 'x'), isNull);
