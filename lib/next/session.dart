@@ -87,15 +87,14 @@ class SessionStore {
     }
   }
 
-  /// 启动恢复时清理已过期的 `cf_clearance`（超过 [maxAge] 或旧版本无时间戳记录），避免冷启动反复发送失效放行 cookie。
-  Future<int> pruneExpiredCfCookies({Duration maxAge = cfClearanceMaxAge, int? nowMs, bool Function()? active}) async {
+  /// 清理指定站点已过期的 `cf_clearance`（超过 [maxAge]），旧版本无时间戳的记录补记当前时间，避免冷启动反复发送失效放行 cookie。
+  Future<int> pruneExpiredCfCookies({Duration maxAge = cfClearanceMaxAge, int? nowMs, bool Function()? active, Iterable<String>? hosts}) async {
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final cutoff = now - maxAge.inMilliseconds;
     var removed = 0;
-    for (final k in _box.keys.whereType<String>().toList()) {
-      if (active?.call() == false) break;
-      if (!k.startsWith('cf:') || k.startsWith('cf:ts:')) continue;
-      final host = k.substring(3);
+    for (final host in hosts ?? _cfHosts()) {
+      if (!_box.isOpen || active?.call() == false) break;
+      final k = 'cf:$host';
       final ts = cfCookieTimestamp(host);
       if (ts != null && ts < cutoff) {
         await setCfCookie(host, null);
@@ -106,6 +105,17 @@ class SessionStore {
       }
     }
     return removed;
+  }
+
+  List<String> _cfHosts() => [for (final k in _box.keys.whereType<String>()) if (k.startsWith('cf:') && !k.startsWith('cf:ts:')) k.substring(3)];
+
+  Future<void> pruneHistoricalCfCookies() async {
+    if (!_box.isOpen) return;
+    final historical = _cfHosts()..removeWhere((host) => SessionController._nodeHosts.any((n) => n.node == host));
+    for (var i = 0; i < historical.length && _box.isOpen; i += 32) {
+      await pruneExpiredCfCookies(hosts: historical.skip(i).take(32));
+      if (i + 32 < historical.length) await Future<void>.delayed(Duration.zero);
+    }
   }
 
   /// WebView 的真实浏览器标识。Dio 用同一个，Cloudflare 才认得放行 cookie。
@@ -583,7 +593,6 @@ class SessionController extends Notifier<SessionState> {
   int _cookieSwaps = 0;
   CancelToken? _restoreCancel;
   Future<void> _cookieOp = Future<void>.value();
-  bool _prunedCf = false;
 
   static final _titleRe = RegExp(r'<title[^>]*>(.*?)</title>', caseSensitive: false, dotAll: true);
   static final _wsRe = RegExp(r'\s+');
@@ -675,11 +684,8 @@ class SessionController extends Notifier<SessionState> {
   Future<void> _restoreCookies(int epoch, CancelToken cancel) async {
     bool active() => ref.mounted && epoch == _restoreEpoch && !cancel.isCancelled;
     if (!active() || isWebPreview) return;
-    if (!_prunedCf) {
-      await _store.pruneExpiredCfCookies(active: active);
-      if (!active()) return;
-      _prunedCf = true;
-    }
+    await _store.pruneExpiredCfCookies(active: active, hosts: _nodeHosts.map((node) => node.node));
+    if (!active()) return;
     await _serializeCookies(() async {
       for (final n in _nodeHosts) {
         if (!active()) return;

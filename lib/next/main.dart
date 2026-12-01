@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show LicenseEntryWithLineBreaks, LicenseRegistry, PlatformDispatcher, TargetPlatform, debugPrint, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart' hide Text;
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData, rootBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -84,8 +85,6 @@ Future<void> _bootstrap() async {
     // SessionStore.open(openMetaCache: false) 严格在所有 Hive.openBox 之前执行 Backup.apply，并打开核心 session Box；
     // 随后并发初始化可再生缓存与离线章节索引，缩短冷启动磁盘 I/O 等待。
     store = await SessionStore.open(openMetaCache: false);
-    // 字体在后台按需加载（仅 r.font == 2 时读盘，见 FontStore.loadSaved）
-    FontStore.loadSaved().ignore();
     await Future.wait<Object?>([MetaCache.open(), ChapterCache.open()]);
   } catch (e, st) {
     // 本地数据库打不开（文件损坏、磁盘满）：以前只会停在启动图，现在把原因显示出来并提供安全自愈
@@ -112,6 +111,10 @@ Future<void> _bootstrap() async {
     ));
     return;
   }
+  FontStore.scheduleLoadSaved();
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    SchedulerBinding.instance.scheduleTask(store.pruneHistoricalCfCookies, Priority.idle).ignore();
+  });
   applyOrientation(OrientationController.saved);
   // 不用 Riverpod 默认的自动重试：失败的请求自己重复十次只会加快被 Cloudflare 限流
   runApp(ProviderScope(retry: (_, _) => null, overrides: [sessionStoreProvider.overrideWithValue(store)], child: const NextApp()));

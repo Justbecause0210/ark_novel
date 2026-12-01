@@ -3,7 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb, listEquals;
 import 'package:flutter/material.dart' hide Text;
-import 'package:flutter/rendering.dart' show RenderProxyBox, ScrollCacheExtent;
+import 'package:flutter/rendering.dart' show RenderProxyBox, ScrollCacheExtent, ScrollDirection;
 import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -44,6 +44,30 @@ import '../text.dart';
 part 'bookshelf/shelf_options.dart';
 part 'bookshelf/resume_bar.dart';
 part 'bookshelf/shelf_grid.dart';
+
+/// 各标签分别计数，同一本书可以同时属于连载、完结和多个自建分类。
+Map<String, int> shelfTabCounts(LibraryState lib, Iterable<LibCategory> tabs) {
+  final counts = {for (final tab in tabs) tab.id: 0};
+  final done = {for (final cat in lib.cats) if (cat.name == '完结') cat.id};
+  final ongoing = {for (final cat in lib.cats) if (cat.name == '连载') cat.id};
+  var doneCount = 0;
+  var ongoingCount = 0;
+  for (final book in lib.books.values) {
+    var taggedDone = false;
+    var taggedOngoing = false;
+    for (final id in book.cats.toSet()) {
+      taggedDone |= done.contains(id);
+      taggedOngoing |= ongoing.contains(id);
+      if (counts.containsKey(id)) counts[id] = counts[id]! + 1;
+    }
+    if (book.done || taggedDone) doneCount++;
+    if ((!book.done && !taggedDone) || taggedOngoing) ongoingCount++;
+  }
+  if (counts.containsKey('')) counts[''] = lib.books.length;
+  if (counts.containsKey(doneShelfTab)) counts[doneShelfTab] = doneCount;
+  if (counts.containsKey(ongoingShelfTab)) counts[ongoingShelfTab] = ongoingCount;
+  return counts;
+}
 
 /// 书架：本地书库，分类是本地的（Mihon 那样），网站书架只在下拉刷新、打开 App 时同步一次。
 /// 长按多选后可批量设置分类、移出书架。
@@ -490,12 +514,9 @@ class _ShelfTabStrip extends ConsumerWidget {
       }
     }
     final showCounts = counts || query.isNotEmpty;
-    final tabNums = {
-      for (final c in tabs)
-        c.id: query.isNotEmpty
-            ? _countMatching(shelfBooksIn(lib, c.id), shelfOptionsFor(opts, c.id), query)
-            : (counts ? shelfBooksIn(lib, c.id).length : null),
-    };
+    final tabNums = query.isNotEmpty
+        ? {for (final c in tabs) c.id: _countMatching(shelfBooksIn(lib, c.id), shelfOptionsFor(opts, c.id), query)}
+        : counts ? shelfTabCounts(lib, tabs) : const <String, int>{};
     final scheme = Theme.of(context).colorScheme;
     final anim = tc.animation!;
 

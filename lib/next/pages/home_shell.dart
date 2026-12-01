@@ -231,7 +231,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
     if (online && ref.read(libraryProvider).books.isNotEmpty) await ref.read(updateProvider.notifier).refresh(force: false); // 按设置里的间隔和网络限制
   }
 
-  /// 按顺序来：书架 → 目录（检查更新）→ 卷封面 → 详情。第一次打开要取的东西很多，看得见的先取，详情最后。
+  /// 按顺序来：书架 → 目录（检查更新）→ 详情。第一次打开要取的东西很多，看得见的先取，详情最后。
   Future<void>? _syncRun;
   bool _syncAgain = false;
 
@@ -256,8 +256,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
     await library.sync(details: false);
     await _checkUpdates();
     if (!mounted) return;
-    if (!isWebPreview) await ref.read(volumeCoverQueueProvider).prefetchAll(ref.read(libraryProvider).books.keys);
-    if (mounted) await library.prefetchDetails();
+    await library.prefetchDetails();
   }
 
   // 最后一项是主题导航图标的序号（图标按含义编号：0 发现 1 书架 2 更新 3 我的）
@@ -565,7 +564,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
           const _SourceSection('资料库'),
           for (final (ic, label, route) in _library) _SourceItem(label: label, selected: libRoute == route, icon: Icon(ic), onTap: () => shellLibraryPage.value = route),
           const Spacer(),
-          if (size.height >= 680) const _SidebarResume(),
+          if (size.height >= 680) const SidebarResume(),
           _SidebarAccount(settingsSelected: cur == 4, onSettings: () => _go(4)),
           const SizedBox(height: 10),
         ],
@@ -858,14 +857,14 @@ class _SourceUnreadBadge extends StatelessWidget {
 }
 
 /// 宽侧栏底部的「继续阅读」小卡：最近读的一本，点了直接进阅读器，长按进详情。
-class _SidebarResume extends ConsumerWidget {
-  const _SidebarResume();
+class SidebarResume extends ConsumerWidget {
+  const SidebarResume({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) => ValueListenableBuilder(
     valueListenable: Hive.box('session').listenable(keys: ['history2']),
     builder: (context, _, _) {
-      final h = ReadingHistory.all().firstOrNull;
+      final h = ReadingHistory.latest(limit: 1).firstOrNull;
       if (h == null) return const SizedBox.shrink();
       return Consumer(
         builder: (context, ref, _) {

@@ -24,7 +24,6 @@ class _ShelfState extends ConsumerState<_Shelf> {
   (Map<String, LibBook>, ShelfOptions, String, String, bool, int, int)? _arrangeKey;
   List<LibBook> _arrangedBooks = const [];
   int _arrangeEpoch = 0;
-  bool _arrangeDirty = false;
   bool _lastHasSelected = false;
   (Size, double)? _spineWindow;
   double _spineHeight = 0;
@@ -41,7 +40,52 @@ class _ShelfState extends ConsumerState<_Shelf> {
     }
     return _spineHeight;
   }
-  List<LibBook>? _lastWarmedBooks;
+  // 帧后只处理当前窗口收集的书格，磁盘预热每读下一本时重新检查代次。
+  int _warmGeneration = 0;
+  final _pendingWarm = <String, LibBook>{};
+  final _warmed = <String>{};
+
+  void _resetWarm() {
+    _warmGeneration++;
+    _pendingWarm.clear();
+    _warmed.clear();
+    _precachedUrls.clear();
+    _lastPrecacheSpan = null;
+  }
+
+  void _warmTile(LibBook book) {
+    if (isWebPreview || widget.activeTab.value != widget.catId || !_warmed.add(book.aid)) return;
+    if (_warmed.length > 128) _warmed.remove(_warmed.first);
+    final schedule = _pendingWarm.isEmpty;
+    _pendingWarm[book.aid] = book;
+    if (!schedule) return;
+    final generation = _warmGeneration;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _warmGeneration) return;
+      final batch = _pendingWarm.values.toList();
+      _pendingWarm.clear();
+      Iterable<String> urls() sync* {
+        for (final b in batch) {
+          if (!mounted || generation != _warmGeneration) return;
+          yield _cachedCover(b);
+        }
+      }
+      ref.read(imageStoreProvider).warm(urls(), thumbnail: true).ignore();
+    });
+  }
+
+  // sliver 只构建可见格。相邻一屏只读本地缩略图，不通过书格的 bookCover 补图。
+  LibBook _windowBook(BuildContext context, List<LibBook> books, int index) {
+    final position = Scrollable.of(context).position;
+    final rows = (position.viewportDimension / _layoutRowExtent).ceil();
+    final step = rows * _layoutCols;
+    final ahead = position.userScrollDirection == ScrollDirection.forward ? index - step : index + step;
+    _warmTile(books[index]);
+    if (ahead >= 0 && ahead < books.length) _warmTile(books[ahead]);
+    return books[index];
+  }
+
+  String _cachedCover(LibBook book) => ref.read(volumeCoverQueueProvider).cachedBookCover(book.aid, book.img);
 
   // 3D / 书脊模式焦点书号持久化防抖（400ms），避免快滑每划过一本就写 Hive
   Timer? _focusSaveTimer;
@@ -75,8 +119,9 @@ class _ShelfState extends ConsumerState<_Shelf> {
   }
 
   void _onActiveTabChanged() {
-    if (widget.activeTab.value == widget.catId && _arrangeDirty && mounted) {
-      setState(() => _arrangeDirty = false);
+    _resetWarm();
+    if (widget.activeTab.value == widget.catId && mounted) {
+      setState(() {});
     }
   }
 
@@ -111,10 +156,9 @@ class _ShelfState extends ConsumerState<_Shelf> {
     }
     // 后台非活跃保活 Tab 已有缓存结果时延迟到切回可见再重排，避免切标签或搜索时多页同时全量排序
     if (k != null && widget.activeTab.value != widget.catId) {
-      _arrangeDirty = true;
       return _arrangedBooks;
     }
-    _arrangeDirty = false;
+    _resetWarm();
     final list = _arrange(shelfBooksIn(lib, widget.catId), o, query, widget.catId);
     _arrangeKey = (lib.books, o, query, widget.catId, updateRunning, seed, _arrangeEpoch);
     _arrangedBooks = list;
@@ -134,7 +178,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
 
   /// 监听书架垂直滑动方向，在前进方向前方约 1 屏对主封面主动预解码（带节流与去重）。
   bool _onShelfScrollPrecache(ScrollNotification n) {
-    if (isWebPreview || n.metrics.axis != Axis.vertical || n is! ScrollUpdateNotification || n.metrics.outOfRange) return false;
+    if (widget.activeTab.value != widget.catId || isWebPreview || n.metrics.axis != Axis.vertical || n is! ScrollUpdateNotification || n.metrics.outOfRange) return false;
     final dy = n.scrollDelta ?? 0;
     if (dy == 0 || _layoutRowExtent <= 0 || _layoutCols <= 0 || _layoutCoverSize.isEmpty || _arrangedBooks.isEmpty) return false;
     final now = DateTime.now();
@@ -164,7 +208,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
     var queued = 0;
     if (forward) {
       for (var i = startIdx; i <= endIdx && queued < 12; i++) {
-        final url = _cover(_arrangedBooks[i]);
+        final url = _cachedCover(_arrangedBooks[i]);
         if (url.isNotEmpty && _precachedUrls.add(url)) {
           queued++;
           NetImage.precache(context, url, _layoutCoverSize, thumbnail: true, lowPriority: true).ignore();
@@ -172,7 +216,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       }
     } else {
       for (var i = endIdx; i >= startIdx && queued < 12; i--) {
-        final url = _cover(_arrangedBooks[i]);
+        final url = _cachedCover(_arrangedBooks[i]);
         if (url.isNotEmpty && _precachedUrls.add(url)) {
           queued++;
           NetImage.precache(context, url, _layoutCoverSize, thumbnail: true, lowPriority: true).ignore();
@@ -400,16 +444,6 @@ class _ShelfState extends ConsumerState<_Shelf> {
     final theme = Theme.of(context);
     final textScale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 1.5);
     final books = _getArranged(lib, o, query, updateRunning, seed);
-    if (!identical(_lastWarmedBooks, books)) {
-      _lastWarmedBooks = books;
-      _precachedUrls.clear();
-      _lastPrecacheSpan = null;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || isWebPreview) return;
-        // 按当前实际排序顺序预热缩略图到独立 16 MB 内存缓存
-        ref.read(imageStoreProvider).warm([for (final b in books) _cover(b)], thumbnail: true);
-      });
-    }
     final loggedIn = ref.watch(sessionProvider.select((s) => s is SessionLoggedIn));
     final cols = customCols == 0 ? null : customCols;
 
@@ -460,10 +494,11 @@ class _ShelfState extends ConsumerState<_Shelf> {
       if (o.display == 2) {
         _syncLayoutMetrics(cols: 1, rowExtent: 72, topPadding: inset, coverSize: const Size(40, 54));
         return ListView.builder(
+          scrollCacheExtent: const ScrollCacheExtent.pixels(0),
           key: PageStorageKey('shelf:${widget.catId}:${o.display}'),
           padding: EdgeInsets.fromLTRB(0, inset, 0, 24),
           itemCount: books.length,
-          itemBuilder: (context, i) => _listTile(books[i]),
+          itemBuilder: (context, i) => _listTile(_windowBook(context, books, i)),
         );
       }
       if (o.display == 4 || o.display == 5) {
@@ -527,12 +562,12 @@ class _ShelfState extends ConsumerState<_Shelf> {
             _syncLayoutMetrics(cols: n, rowExtent: mainExtent + 16, topPadding: topPad, coverSize: coverSize);
             return GridView.builder(
               key: PageStorageKey('shelf:${widget.catId}:${o.display}'),
-              scrollCacheExtent: const ScrollCacheExtent.viewport(0.4), // 上下适量多备，兼顾滑动顺滑与活跃纹理数
+              scrollCacheExtent: const ScrollCacheExtent.pixels(0),
               padding: EdgeInsets.fromLTRB(16, topPad, 16, 24),
               // 一格 = 封面（右边留出后面几卷的边）+ 下面两行字（随系统字号伸缩防溢出）
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: n, mainAxisSpacing: 16, crossAxisSpacing: 14, mainAxisExtent: mainExtent),
               itemCount: books.length,
-              itemBuilder: (context, i) => _stackTile(books[i], coverSize: coverSize),
+              itemBuilder: (context, i) => _stackTile(_windowBook(context, books, i), coverSize: coverSize),
             );
           },
         );
@@ -558,13 +593,13 @@ class _ShelfState extends ConsumerState<_Shelf> {
           _syncLayoutMetrics(cols: n, rowExtent: rowExtent, topPadding: topPad, coverSize: coverSize);
           return GridView.builder(
             key: PageStorageKey('shelf:${widget.catId}:${o.display}'),
-            scrollCacheExtent: const ScrollCacheExtent.viewport(0.4),
+            scrollCacheExtent: const ScrollCacheExtent.pixels(0),
             padding: EdgeInsets.fromLTRB(16, topPad, 16, 24),
             gridDelegate: compact
                 ? SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: n, mainAxisSpacing: 8, crossAxisSpacing: 8, childAspectRatio: 0.72)
                 : novelGridDelegate(c.maxWidth, columns: n, textScale: textScale),
             itemCount: books.length,
-            itemBuilder: (context, i) => _gridTile(books[i], compact: compact, coverSize: coverSize),
+            itemBuilder: (context, i) => _gridTile(_windowBook(context, books, i), compact: compact, coverSize: coverSize),
           );
         },
       );
@@ -714,7 +749,11 @@ class _ShelfState extends ConsumerState<_Shelf> {
     );
   }
 
-  String _cover(LibBook b) => ref.read(volumeCoverQueueProvider).bookCover(b.aid, b.img);
+  String _cover(LibBook b) {
+    _warmTile(b);
+    if (widget.activeTab.value != widget.catId) return _cachedCover(b);
+    return ref.read(volumeCoverQueueProvider).bookCover(b.aid, b.img);
+  }
 
   void _toggle(String aid) {
     // 第一本长按时重一点的震动，之后点选轻一点
@@ -836,7 +875,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
         child: NovelCard(
           title: b.shown,
           aid: b.aid,
-          cover: _ShelfBookCover(aid: b.aid, fallbackImg: b.img, decodeSize: coverSize),
+          cover: _ShelfBookCover(book: b, coverOf: _cover, decodeSize: coverSize),
           onTap: () => _tap(b),
           badge: badge,
           action: resume,
@@ -860,7 +899,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              _ShelfBookCover(aid: b.aid, fallbackImg: b.img, decodeSize: coverSize),
+              _ShelfBookCover(book: b, coverOf: _cover, decodeSize: coverSize),
               DecoratedBox(
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(10),
@@ -915,7 +954,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       onSecondaryTap: () => _toggle(b.aid),
       child: ListTile(
         selected: isSelected,
-        leading: SizedBox(width: 40, height: 54, child: _ShelfBookCover(aid: b.aid, fallbackImg: b.img, decodeSize: const Size(40, 54))),
+        leading: SizedBox(width: 40, height: 54, child: _ShelfBookCover(book: b, coverOf: _cover, decodeSize: const Size(40, 54))),
         title: Text(b.shown, maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text([if (n > 0) '未读 $n 章', if (cached > 0) '已缓存 $cached 章', if (b.done) '已完结', if (p == null) '还没读'].join(' · ')),
         trailing: AppIconSwap(
@@ -931,6 +970,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
 
   /// 自定义排序：列表形式，拖动右侧把手调整，每个分类单独记顺序。
   Widget _reorderable(List<LibBook> books, {required bool autoSwitched, required double topPadding}) => ReorderableListView.builder(
+    scrollCacheExtent: const ScrollCacheExtent.pixels(0),
     key: PageStorageKey('shelf:${widget.catId}:custom'),
     padding: EdgeInsets.fromLTRB(0, topPadding, 0, 24),
     header: autoSwitched ? const XNote('自定义排序下自动切换为列表视图，按住右侧把手可拖动调整顺序。') : null,
@@ -941,29 +981,31 @@ class _ShelfState extends ConsumerState<_Shelf> {
       Hive.box('session').put('shelfOrder:lib:${widget.catId}', [for (final b in list) b.aid]);
       setState(() => _arrangeEpoch++);
     },
-    itemBuilder: (context, i) => ListTile(
-      key: ValueKey(books[i].aid),
-      leading: SizedBox(width: 40, height: 54, child: _ShelfBookCover(aid: books[i].aid, fallbackImg: books[i].img, decodeSize: const Size(40, 54))),
-      title: Text(books[i].shown, maxLines: 2, overflow: TextOverflow.ellipsis),
-      trailing: ReorderableDragStartListener(index: i, child: const Icon(Icons.drag_handle)),
-      onTap: () => context.push(Routes.novel(books[i].aid)),
-    ),
+    itemBuilder: (context, i) {
+      final book = _windowBook(context, books, i);
+      return ListTile(
+        key: ValueKey(book.aid),
+        leading: SizedBox(width: 40, height: 54, child: _ShelfBookCover(book: book, coverOf: _cover, decodeSize: const Size(40, 54))),
+        title: Text(book.shown, maxLines: 2, overflow: TextOverflow.ellipsis),
+        trailing: ReorderableDragStartListener(index: i, child: const Icon(Icons.drag_handle)),
+        onTap: () => context.push(Routes.novel(book.aid)),
+      );
+    },
   );
 }
 
 /// 书架单本封面：按 `aid` 细粒度订阅卷封面变化，后台每抓完一本封面只刷新该书卡片。
 class _ShelfBookCover extends ConsumerWidget {
-  const _ShelfBookCover({required this.aid, required this.fallbackImg, this.decodeSize});
+  const _ShelfBookCover({required this.book, required this.coverOf, this.decodeSize});
 
-  final String aid;
-  final String fallbackImg;
+  final LibBook book;
+  final String Function(LibBook) coverOf;
   final Size? decodeSize;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    ref.watch(volumeChangeForProvider(aid));
-    final cover = ref.read(volumeCoverQueueProvider).bookCover(aid, fallbackImg);
-    return CoverImage(cover, aid: aid, thumbnail: true, decodeSize: decodeSize);
+    ref.watch(volumeChangeForProvider(book.aid));
+    return CoverImage(coverOf(book), aid: book.aid, thumbnail: true, decodeSize: decodeSize);
   }
 }
 
@@ -985,8 +1027,9 @@ class _ShelfStackTile extends ConsumerWidget {
     final doneMap = Volumes.done(book.aid);
     final allDone = vols.isNotEmpty && vols.every((v) => doneMap.containsKey(v.title));
     final queue = ref.read(volumeCoverQueueProvider);
-    final cover = queue.bookCover(book.aid, book.img);
-    final behind = [for (final v in vols.skip(1).take(stackEdges(vols.length))) queue.volCover(book.aid, v, book.img)];
+    final active = activeTab.value == catId;
+    final cover = active ? queue.bookCover(book.aid, book.img) : queue.cachedBookCover(book.aid, book.img);
+    final behind = [for (final v in vols.skip(1).take(stackEdges(vols.length))) active ? queue.volCover(book.aid, v, book.img) : cover];
     final theme = Theme.of(context);
     final w = coverSize.width;
     final h = coverSize.height;

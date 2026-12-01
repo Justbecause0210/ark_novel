@@ -35,7 +35,7 @@ class _PendingPruneStore extends Fake implements SessionStore {
   final pending = Completer<int>();
 
   @override
-  Future<int> pruneExpiredCfCookies({Duration maxAge = SessionStore.cfClearanceMaxAge, int? nowMs, bool Function()? active}) {
+  Future<int> pruneExpiredCfCookies({Duration maxAge = SessionStore.cfClearanceMaxAge, int? nowMs, bool Function()? active, Iterable<String>? hosts}) {
     if (!started.isCompleted) started.complete();
     return pending.future;
   }
@@ -307,6 +307,35 @@ void main() {
     expect(ccCookies['jieqiUserInfo'], 'keepme');
     final netCookies = await client.exportCookies('https://www.wenku8.net');
     expect(netCookies['jieqiUserInfo'], 'keepme');
+  });
+
+  test('首个校验请求前只检查两个恢复站点，旧站点在空闲清理', () async {
+    final store = await SessionStore.open();
+    await store.setCookie('jieqiUserInfo=x');
+    const main = 'https://www.wenku8.net';
+    const mirror = 'https://www.wenku8.cc';
+    const historical = 'https://history.example';
+    await store.setCfCookie(main, 'cf_clearance=expired', timestampMs: 1);
+    await store.setCfCookie(historical, 'cf_clearance=past', timestampMs: 1);
+    await store.setCfCookie(mirror, 'cf_clearance=fresh');
+    final headers = <String>[];
+    final client = Wenku8Client(
+      baseUrl: () => main, charset: () => CharsetType.gbk, headers: const {},
+      dio: Dio()..httpClientAdapter = _FnAdapter((o) {
+        headers.add(o.headers['cookie'].toString());
+        return ResponseBody.fromBytes(const GbkCodec(allowInvalid: true).encode(userPage), 200);
+      }),
+    );
+    final c = ProviderContainer(overrides: [sessionStoreProvider.overrideWithValue(store), wenku8ClientProvider.overrideWithValue(client)]);
+    addTearDown(c.dispose);
+    c.listen(sessionProvider, (_, _) {});
+    await settle(c, (_) => headers.isNotEmpty);
+    expect(headers.first, contains('jieqiUserInfo=x'));
+    expect(headers.first, isNot(contains('cf_clearance')));
+    expect((await client.exportCookies(mirror))['cf_clearance'], 'fresh');
+    expect(store.cfCookie(historical), isNotNull);
+    await store.pruneHistoricalCfCookies();
+    expect(store.cfCookie(historical), isNull);
   });
 
   test('pruneExpiredCfCookies 清理过期 cf_clearance，保留有效记录并为旧版无时间戳记录补打时间戳', () async {
