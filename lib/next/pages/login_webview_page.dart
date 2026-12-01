@@ -11,6 +11,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/wenku8/wenku8_client.dart';
 import '../../models/common/wenku8_node.dart';
+import '../image_cache.dart';
 import '../session.dart';
 import '../web_fetch.dart';
 import '../text.dart';
@@ -196,10 +197,7 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
     await applyWebViewProxy(ref.read(sessionStoreProvider).proxy);
     final webUri = WebUri(widget.url);
     if (widget.isLogin) {
-      // 只清掉旧的登录 cookie，保留 Cloudflare 的放行 cookie，免得又要验证一遍
-      for (final c in await _cookieManager.getCookies(url: webUri)) {
-        if (c.name.startsWith('jieqi')) await _cookieManager.deleteCookie(url: webUri, name: c.name);
-      }
+      await clearWebViewLoginCookies();
     } else {
       // 验证模式：清掉已失效的旧 cf_clearance，避免刚打开就误判已经通过验证；同时同步本地登录 cookie，避免主站把验证页踢去登录页
       for (final u in [webUri, WebUri('https://$_root/')]) {
@@ -254,10 +252,12 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
     _done = true;
     try {
       final effective = widget.isLogin ? uri : WebUri.uri(resolveVerifyTargetUri(_initialUri, uri));
+      if (widget.isLogin && !Wenku8Client.isTrustedLoginOrigin(effective)) throw const FormatException('登录来源不可信');
       _ua ??= await _readUserAgent(c);
       final cookies = await _cookiesOf(effective);
-      final origin = effective.host.isEmpty ? null : 'https://${effective.host}';
+      final origin = effective.origin;
       final result = WebSessionResult(cookies.map((e) => '${e.name}=${e.value}').join(';'), _ua, origin: origin);
+      if (!widget.isLogin && mounted) ref.read(imageStoreProvider).clearChallengeCooldown(origin);
       if (widget.onDone != null) {
         await widget.onDone!(result);
       } else if (mounted) {
@@ -333,7 +333,7 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
     _log('加载完成 ${uri.host}${uri.path}');
     _ua ??= await _readUserAgent(c);
     if (!mounted || navigation != _navigation) return;
-    if (!isTrustedLoginHost(uri.host, _host)) {
+    if (widget.isLogin ? !Wenku8Client.isTrustedLoginOrigin(uri) : !isTrustedLoginHost(uri.host, _host)) {
       if (mounted) {
         setState(() {
           _blocked = false;

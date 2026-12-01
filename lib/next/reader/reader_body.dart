@@ -32,6 +32,10 @@ part 'body/paged_body.dart';
 class Chapter {
   const Chapter({required this.text, required this.images, required this.marks, this.locked = false});
 
+  // 兼容 const Chapter；弱键不会延长章节的生命周期。
+  static final _bodyText = Expando<bool>();
+  bool get hasBodyText => _bodyText[this] ??= text.trim().isNotEmpty;
+
   final String text;
   final List<String> images;
   final List<Mark> marks;
@@ -66,7 +70,7 @@ class FlowPages {
   final String? cover;
   final double Function(double)? volumeProgress;
 
-  int get textPages => chapter.text.trim().isNotEmpty ? starts.length : 0;
+  int get textPages => chapter.hasBodyText ? starts.length : 0;
   int get total => textPages + chapter.images.length;
   int get covers => cover == null ? 0 : 1;
   int get count => covers + total;
@@ -107,6 +111,26 @@ StrutStyle readerStrut(TextStyle s) => StrutStyle.fromTextStyle(s, forceStrutHei
 
 /// 键盘（和其他外部操作）驱动翻页 / 滚动：正文组件把自己的动作挂到这里。
 class ReaderNav {
+  Object? _owner;
+
+  void bind(Object owner, {VoidCallback? next, VoidCallback? prev, void Function(double)? scrollBy,
+    bool? Function(double)? autoScrollStep, VoidCallback? reportAutoOffset, void Function(int)? toPage, void Function(double)? toFraction}) {
+    _owner = owner;
+    this.next = next;
+    this.prev = prev;
+    this.scrollBy = scrollBy;
+    this.autoScrollStep = autoScrollStep;
+    this.reportAutoOffset = reportAutoOffset;
+    this.toPage = toPage;
+    this.toFraction = toFraction;
+  }
+
+  void unbind(Object owner) {
+    if (!identical(_owner, owner)) return;
+    bind(owner);
+    _owner = null;
+  }
+
   VoidCallback? next;
   VoidCallback? prev;
 
@@ -489,13 +513,15 @@ int? _hitOffsetInKey(GlobalKey key, int base, Offset global) {
   final local = ro.globalToLocal(global);
   if (local.dx < -2 || local.dy < -2 || local.dx > ro.size.width + 2 || local.dy > ro.size.height + 2) return null;
   final pos = ro.getPositionForOffset(local).offset;
-  // 只认真正落在那个字上的点击，行尾空白处不算
-  final boxes = ro.getBoxesForSelection(TextSelection(baseOffset: pos, extentOffset: pos + 1));
-  if (!boxes.any((b) => b.toRect().inflate(2).contains(local))) return null;
-  return base + pos;
+  // Flutter 返回最近的插入位置，点在字的右半边可能得到下一个字符的起点。
+  for (final offset in [pos, if (pos > 0) pos - 1]) {
+    final boxes = ro.getBoxesForSelection(TextSelection(baseOffset: offset, extentOffset: offset + 1));
+    if (boxes.any((b) => b.toRect().contains(local))) return base + offset;
+  }
+  return null;
 }
 
-int? _hitOffsetInKeys(List<(int, GlobalKey)> keys, Offset global) {
+int? _hitOffsetInKeys(Iterable<(int, GlobalKey)> keys, Offset global) {
   for (final (base, key) in keys) {
     final hit = _hitOffsetInKey(key, base, global);
     if (hit != null) return hit;

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ark_novel/next/rules.dart';
+import 'package:ark_novel/next/hant.dart';
 import 'package:hive_ce/hive.dart';
 
 void main() {
@@ -65,6 +66,10 @@ void main() {
     await ReplaceRules.save(const [ReplaceRule(pattern: '旧词', replacement: '新词', id: 'r1')]);
     expect(ReplaceRules.changes.value, beforeVer + 1);
 
+    final hant = Hant.parse('旧\t舊\n词\t詞', '');
+    final converted = ReplaceRules.traditionalView(hant);
+    expect(ReplaceRules.traditionalView(hant), same(converted));
+    expect(ReplaceRules.apply('舊詞', converted), '新詞');
     final v1 = ReplaceRules.allView();
     final v2 = ReplaceRules.allView();
     expect(identical(v1, v2), isTrue);
@@ -82,6 +87,15 @@ void main() {
     ReplaceRules.notifyChanged();
     expect(ReplaceRules.changes.value, beforeVer + 2);
     expect(ReplaceRules.allView().single.pattern, '同步词');
+    final fresh = ReplaceRules.traditionalView(hant);
+    expect(fresh, isNot(same(converted)));
+    expect(fresh.single.pattern, '同步詞');
+    await ReplaceRules.save(const [ReplaceRule(pattern: '旧词', replacement: '', kind: RuleKind.highlight)]);
+    final highlights = ReplaceRules.traditionalView(hant);
+    for (var i = 0; i < 2; i++) {
+      expect(ReplaceRules.marks('舊詞', highlights, 'book').single.rule, same(highlights.single));
+      expect(ReplaceRules.marks('舊詞', null, 'book'), isEmpty);
+    }
 
     // 删除 rules 键（变为 null）后 notifyChanged 必须返回空列表，不能命中旧缓存
     await Hive.box('session').delete('rules');

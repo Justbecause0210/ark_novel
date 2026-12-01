@@ -1,12 +1,15 @@
 import 'package:flutter/material.dart' hide Text;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../session.dart';
 import '../text.dart';
 
 /// 启动页：短暂检查登录状态。
-class SplashPage extends StatelessWidget {
+class SplashPage extends ConsumerWidget {
   const SplashPage({super.key});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
 
     return Scaffold(
@@ -31,6 +34,8 @@ class SplashPage extends StatelessWidget {
                 Text('Ark Novel', style: theme.textTheme.headlineMedium),
                 const SizedBox(height: 32),
                 SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5, color: theme.colorScheme.primary)),
+                const SizedBox(height: 16),
+                TextButton(onPressed: () => ref.read(sessionProvider.notifier).enterLocalShelf(), child: const Text('先进入本地书架')),
               ],
             ),
           ),

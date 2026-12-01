@@ -196,6 +196,22 @@ class ReaderPaceSnapshot {
   }
 }
 
+/// 统计写入在切章时很频繁，最多每分钟重新采样一次。
+class ReaderPaceCache {
+  ReaderPaceSnapshot? _snapshot;
+  int? _version;
+  DateTime? _sampled;
+
+  ReaderPaceSnapshot read(int version, DateTime now) {
+    if (_snapshot == null || (_version != version && now.difference(_sampled!) >= const Duration(minutes: 1))) {
+      _snapshot = ReaderPaceSnapshot.capture();
+      _version = version;
+      _sampled = now;
+    }
+    return _snapshot!;
+  }
+}
+
 typedef _VolumeEtaTail = ({
   Object? rawVols,
   Object? rawRead,

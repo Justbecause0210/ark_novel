@@ -12,6 +12,7 @@ import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/data.dart';
 import 'package:ark_novel/next/read_state.dart';
 import 'package:ark_novel/next/updates.dart';
+import 'package:ark_novel/next/sync.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -114,6 +115,72 @@ void main() {
     expect(box.get('updates'), hasLength(3));
     expect(UpdateStore.feed().first.time.millisecondsSinceEpoch, 3000);
     expect(UpdateStore.updatedAt('1'), 0);
+  });
+
+  test('连通性检查占用运行权，切换节点、移书和间隙基准写入均生效', () async {
+    await _seedLibrary([for (final aid in ['1', '2', '3', '4']) (aid: aid, title: aid, done: false, cats: const [])]);
+    final online = Completer<bool>();
+    final started = Completer<void>();
+    final finish = Completer<void>();
+    final first = _FakeApi((_, _) async {
+      started.complete();
+      await finish.future;
+      return _cat(3);
+    });
+    final next = _FakeApi((_, _) async => _cat(2));
+    var api = first;
+    var probes = 0;
+    final c = ProviderContainer(overrides: [
+      apiProvider.overrideWith((_) => api),
+      updateProvider.overrideWith(() => UpdateController(offline: () { probes++; return online.future; })),
+    ]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(updateProvider.notifier);
+    final running = ctrl.refresh(only: {'1', '2', '3'});
+    await ctrl.refresh();
+    expect(probes, 1);
+    online.complete(false);
+    await started.future;
+    await _seedLibrary([for (final aid in ['2', '4']) (aid: aid, title: aid, done: false, cats: const [])]);
+    await UpdateStore.noteKnownCount('4', 7);
+    api = next;
+    c.invalidate(apiProvider);
+    finish.complete();
+    await running;
+    expect(first.requested, ['1']);
+    expect(next.requested, ['2']);
+    expect(UpdateStore.knownCounts(), {'2': 2, '4': 7});
+  });
+
+  test('同步头像与进度不会取消正在检查的请求，提交时保留同步 feed', () async {
+    await _seedLibrary([(aid: '1', title: 'A', done: false, cats: [])]);
+    final started = Completer<void>();
+    final finish = Completer<void>();
+    final api = _FakeApi((_, token) async {
+      started.complete();
+      await finish.future;
+      expect(token!.isCancelled, isFalse);
+      return _cat(3);
+    });
+    final c = ProviderContainer(overrides: [apiProvider.overrideWithValue(api)]);
+    addTearDown(c.dispose);
+    void refresh() => refreshAllSyncedProviders(c, domains: Sync.changedDomains);
+    Sync.changes.addListener(refresh);
+    addTearDown(() => Sync.changes.removeListener(refresh));
+    final running = c.read(updateProvider.notifier).refresh();
+    await started.future;
+    await Sync.merge({'device': 'other', 'v': 1, 'avatar': {'ts': 3}});
+    expect(c.read(updateProvider).running, isTrue);
+    await Sync.merge({'device': 'other', 'v': 1, 'progress': {'2': ['3', 5, 1]}});
+    expect(Sync.changedDomains, contains('progress'));
+    expect(c.read(updateProvider).running, isTrue);
+    final row = {'aid': '2', 'cid': '3', 'title': 'B', 'chapter': '三', 'img': '', 'time': 1};
+    await Hive.box('session').put('updates', [row]);
+    refreshAllSyncedProviders(c, domains: {'updates'});
+    finish.complete();
+    await running;
+    expect(c.read(updateProvider).error, isNull);
+    expect(UpdateStore.feed().single.aid, '2');
   });
 
   test('首次检查记录基准不产生更新，二次检查发现新章节写入 feed', () async {

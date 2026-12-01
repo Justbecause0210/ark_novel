@@ -86,9 +86,9 @@ jobs:
           cache: true
       - run: flutter pub get
       - name: Analyze
-        run: flutter analyze
+        run: flutter analyze --no-pub
       - name: Test
-        run: flutter test
+        run: flutter test --no-pub
 
   build:
     name: build (${{ matrix.platform }})
@@ -144,7 +144,7 @@ jobs:
             macos/Pods
             ~/.cocoapods
             ~/Library/Caches/CocoaPods
-          key: ${{ runner.os }}-pods-${{ hashFiles('macos/Podfile.lock', 'pubspec.lock') }}
+          key: ${{ runner.os }}-pods-${{ hashFiles('macos/Podfile', 'macos/Podfile.lock', 'pubspec.lock') }}
           restore-keys: |
             ${{ runner.os }}-pods-
 
@@ -162,18 +162,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pods-build-${{ steps.xcode.outputs.hash }}-
 
-      - name: Cache NuGet / WebView2
+      # 插件用 -ExcludeVersion 解包不同版本的 CppWinRT，构建目录每次重新生成。
+      - name: Cache NuGet downloads
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         if: matrix.platform == 'windows' && contains(needs.preflight.outputs.platforms, matrix.platform)
         with:
           path: |
             ~/.nuget/packages
             ~/AppData/Local/NuGet/v3-cache
-            build/windows/x64/packages
-            build/windows/x64/include
-          key: ${{ runner.os }}-nuget-${{ hashFiles('pubspec.lock', 'windows/CMakeLists.txt') }}
+          key: ${{ runner.os }}-nuget-downloads-${{ hashFiles('pubspec.lock', 'windows/CMakeLists.txt') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-nuget-downloads-
 
       - name: Build
         if: matrix.platform != 'android' && contains(needs.preflight.outputs.platforms, matrix.platform)

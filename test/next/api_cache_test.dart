@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:enough_convert/enough_convert.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ark_novel/data/wenku8/wenku8_client.dart';
 import 'package:ark_novel/data/wenku8/wenku8_exceptions.dart';
@@ -11,6 +12,8 @@ import 'package:ark_novel/models/common/charset_type.dart';
 import 'package:ark_novel/models/custom_exception.dart';
 import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/data.dart';
+import 'package:ark_novel/next/pages/novel_page.dart' show readerNovelProvider;
+import 'package:ark_novel/next/volumes.dart';
 import 'package:hive_ce/hive.dart';
 
 /// 按顺序返回预设响应的假适配器（状态码 + 页面）。
@@ -68,6 +71,38 @@ void main() {
     expect(again.map((v) => v.title), good.map((v) => v.title));
   });
 
+  test('HTTP 200 空目录与仅卷头页面保留离线目录原文', () async {
+    final saved = fixture('catalogue.html');
+    final url = Wenku8Urls('https://www.wenku8.net', CharsetType.gbk).catalogue('1010');
+    adapter.responses.add((200, saved));
+    await api.catalogue('1010');
+    for (final rows in ['', '<tr><td class="vcss">第一卷</td></tr>']) {
+      adapter.responses.add((200, '<table class="css">$rows</table>'));
+      await expectLater(api.catalogue('1010', fresh: true), throwsA(isA<Wenku8UnexpectedPageException>()));
+      expect(await PageStore.get(url), saved);
+    }
+    adapter.responses.add((522, 'offline'));
+    expect((await api.catalogue('1010')).expand((v) => v.chapters).map((c) => c.cid), ['100', '101', '200']);
+  });
+
+  test('阅读器首次加载详情遇到无效在线目录，保留已有 Volumes 和 PageStore', () async {
+    const aid = '1011';
+    final url = Wenku8Urls('https://www.wenku8.net', CharsetType.gbk).catalogue(aid);
+    final good = fixture('catalogue.html');
+    await Hive.openBox('session');
+    adapter.responses.add((200, good));
+    await Volumes.saveCatalogue(aid, await api.catalogue(aid));
+    adapter.responses.addAll([(200, fixture('novel_detail.html')), (200, '<table class="css"></table>')]);
+    // 只观察这次在线刷新的结果；Riverpod 自动重试时已能读取本地详情。
+    final container = ProviderContainer(retry: (_, _) => null, overrides: [apiProvider.overrideWithValue(api)]);
+    addTearDown(container.dispose);
+    final reader = container.listen(readerNovelProvider(aid), (_, _) {});
+    addTearDown(reader.close);
+    await expectLater(container.read(readerNovelProvider(aid).future), throwsA(isA<Wenku8UnexpectedPageException>()));
+    expect(Volumes.of(aid).expand((v) => v.cids), ['100', '101', '200']);
+    expect(await PageStore.get(url), good);
+  });
+
   test('没有备份时，5xx 直接报网络问题', () async {
     adapter.responses.add((503, 'maintenance'));
     await expectLater(api.catalogue('1003'), throwsA(isA<Wenku8HttpException>()));
@@ -82,6 +117,33 @@ void main() {
     adapter.responses.addAll([(200, fixture('error.html')), (200, fixture('error.html'))]);
     await expectLater(api.removeFromBookshelf('1'), throwsA(isA<Wenku8ActionRejectedException>()));
     await expectLater(api.addToBookshelf('1'), throwsA(isA<Wenku8ActionRejectedException>()));
+  });
+
+  test('书架写请求只在收到成功提示后确认，维护中时保留待核对状态', () async {
+    adapter.responses.addAll([(200, '<div id="content">维护中</div>'), (200, '<div class="blockcontent">书签添加成功</div>')]);
+    await expectLater(api.removeFromBookshelf('1'), throwsA(isA<Wenku8UnexpectedPageException>()));
+    await api.addToBookshelf('1');
+  });
+
+  test('写书架和投票遇到挑战或 429，每次操作只发送一次', () async {
+    const base = 'https://www.wenku8.net';
+    final urls = Wenku8Urls(base, CharsetType.gbk);
+    final browser = <String>[];
+    final client = Wenku8Client(baseUrl: () => base, charset: () => CharsetType.gbk, headers: const {},
+      dio: Dio()..httpClientAdapter = adapter, rateLimitPause: Duration.zero,
+      challengeFallback: (url, {referer}) async {
+        browser.add(url);
+        return fixture('bookshelf.html');
+      });
+    final api = Api(client, urls, base, 'account');
+    for (final action in [() => api.addToBookshelf('77'), () => api.vote('77')]) {
+      adapter.responses.add((403, 'cf'));
+      await expectLater(action(), throwsA(isA<Cloudflare403Exception>()));
+      adapter.responses.add((429, 'rate limit'));
+      await expectLater(action(), throwsA(isA<Wenku8HttpException>().having((e) => e.status, 'status', 429)));
+    }
+    expect(browser, isEmpty);
+    expect(adapter.responses, isEmpty);
   });
 
   test('直接返回登录表单：提交和移出书架都不能当成功', () async {

@@ -21,8 +21,8 @@ class VolumeCoverQueue {
   VolumeCoverQueue(this._ref);
 
   final Ref _ref;
-  final _queue = <(String, String)>[];
-  final _bg = <(String, String)>[]; // 后台慢慢取的，排在眼前要看的后面
+  final _queue = <(String, String)>{};
+  final _bg = <(String, String)>{}; // 后台慢慢取的，排在眼前要看的后面
   Future<void>? _pumping;
   static const _maxFailures = 3;
   static const _failureGap = Duration(milliseconds: 1500);
@@ -180,6 +180,19 @@ class VolumeCoverQueue {
     return null;
   }
 
+  /// 缩略图预热只需第一卷的名字，无需复制章节列表或启动补图任务。
+  String cachedBookCover(String aid, String fallback) {
+    if (!LibraryStore.contains(aid)) return fallback;
+    final box = Hive.box('session');
+    final rows = box.get('vols:$aid');
+    final first = rows is List ? rows.firstOrNull : null;
+    final title = first is Map ? first['t'] : null;
+    final covers = box.get('vcover2:$aid');
+    final url = covers is Map ? covers[title] : null;
+    if (url is String && url.isNotEmpty && !_failedUrls.contains(splitCrop(url).url)) return url;
+    return _tempCovers[(aid, title is String ? title : '')] ?? fallback;
+  }
+
   /// 书的封面：第一卷的卷封面（高清）；没有卷信息、还没取到、没插图时用 [fallback]（网站的小封面），文库被拦时临时用 Bangumi 兜底。
   String bookCover(String aid, String fallback) {
     final vols = Volumes.of(aid);
@@ -220,7 +233,10 @@ class VolumeCoverQueue {
 
     while (_queue.isNotEmpty || _bg.isNotEmpty) {
       if (_queue.isEmpty && _bgPauseCount > 0) break;
-      final (aid, title) = _queue.isNotEmpty ? _queue.removeLast() : _bg.removeAt(0);
+      final pending = _queue.isNotEmpty ? _queue : _bg;
+      final key = _queue.isNotEmpty ? pending.last : pending.first;
+      pending.remove(key);
+      final (aid, title) = key;
       final v = Volumes.of(aid).where((v) => v.title == title).firstOrNull;
       final existing = Volumes.cover(aid, title);
       if (v == null || (existing != null && (existing.isNotEmpty || v.illus == null))) continue;

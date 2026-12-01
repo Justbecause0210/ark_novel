@@ -80,7 +80,7 @@ class _SyncPageState extends ConsumerState<SyncPage> {
   /// 导出：把本机同步快照存成一个 JSON 交给系统分享（发给自己、存到文件都行）。
   Future<void> _export() async {
     final file = File('${(await getTemporaryDirectory()).path}/ark_novel_sync_snapshot.json');
-    await file.writeAsString(jsonEncode(Sync.snapshot()));
+    await file.writeAsString(await Sync.exportJson());
     await SharePlus.instance.share(ShareParams(files: [XFile(file.path)]));
   }
 

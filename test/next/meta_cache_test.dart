@@ -50,6 +50,17 @@ void main() {
     expect(savedCoverColor('https://example.com/a.jpg')?.toARGB32(), 0xFF112233);
   });
 
+  test('打开色表不阻塞首屏，并发提取保留新值和旧表未修改的值', () async {
+    final disk = await Hive.openLazyBox(MetaCache.boxName);
+    await disk.put('ccolor', {'old': 1, 'shared': 1});
+    await disk.close();
+    final cache = await MetaCache.open();
+    expect(MetaCache.peekCoverColor('old'), isNull);
+    await Future.wait([MetaCache.putCoverColors({'shared': 2}), MetaCache.putCoverColors({'fresh': 3})]);
+    expect(MetaCache.peekCoverColor('shared'), 2);
+    expect(await cache.get('ccolor'), {'old': 1, 'shared': 2, 'fresh': 3});
+  });
+
   test('MetaCache hot LRU caps at 12 entries and evictMemory preserves LazyBox disk & cover colors', () async {
     final cache = await MetaCache.open();
     await MetaCache.putCoverColors({'https://example.com/cover.jpg': 0xFFABCDEF});

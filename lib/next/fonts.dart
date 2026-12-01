@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/services.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -21,6 +22,12 @@ class FontStore {
   static String? _loadedFamily;
   static String? _loadedPath;
   static Future<void>? _loading;
+
+  static void scheduleLoadSaved() {
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      SchedulerBinding.instance.scheduleTask(loadSaved, Priority.idle).ignore();
+    });
+  }
 
   /// 启动时仅在当前阅读字体就是自选字体（`r.font == 2`）时才读取并加载字体文件；
   /// 否则跳过磁盘读取直接置 [ready] 为 true，避免启动空读十几 MB 字体文件。

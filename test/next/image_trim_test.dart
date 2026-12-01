@@ -50,6 +50,80 @@ class _FakeAdapter implements HttpClientAdapter {
 }
 
 void main() {
+  test('缩略图排队期间不请求原图，取消后同地址重新排队只读取一次', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final dir = await Directory.systemTemp.createTemp('thumb_slots');
+    addTearDown(() => dir.delete(recursive: true));
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
+    final bothStarted = Completer<void>(), release = Completer<void>();
+    var started = 0;
+    final net = _FakeAdapter((o) async {
+      if (++started == 2) bothStarted.complete();
+      await release.future;
+      return ResponseBody.fromBytes(_jpeg(1), 200);
+    });
+    final c = ProviderContainer(overrides: [imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net)]);
+    addTearDown(c.dispose);
+    final store = c.read(imageStoreProvider);
+    const base = 'https://img.example/';
+    final first = store.loadThumb('${base}1'), second = store.loadThumb('${base}2');
+    await bothStarted.future;
+    final stale = expectLater(store.loadThumb('${base}3'), throwsA(isA<ImageCancelled>()));
+    store.cancelThumb('${base}3');
+    final retry = store.loadThumb('${base}3');
+    final dropped = expectLater(store.loadThumb('${base}4'), throwsA(isA<ImageCancelled>()));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    store.cancelThumb('${base}4');
+    expect(net.urls.length, 2);
+    release.complete();
+    await Future.wait([first, second, retry]);
+    await stale;
+    await dropped;
+    expect(net.urls.skip(2), ['${base}3']);
+  });
+
+  test('原图压缩最多同时解码两张，失败后归还槽位', () async {
+    final release = Completer<ui.Size>();
+    var started = 0;
+    final tasks = [for (var i = 0; i < 5; i++) shrinkImage(Uint8List(160 << 10), sizeOf: (_) {
+      started++;
+      return release.future;
+    })];
+    await Future<void>.delayed(Duration.zero);
+    expect(started, 2);
+    release.completeError(StateError('invalid'));
+    await Future.wait(tasks);
+    expect(started, 5);
+  });
+
+  test('404 和 410 只重建状态码，负缓存丢弃响应与大字节体', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final dir = await Directory.systemTemp.createTemp('image_negative');
+    addTearDown(() => dir.delete(recursive: true));
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
+    final net = _FakeAdapter((o) async => ResponseBody.fromBytes(Uint8List(1 << 20), int.parse(o.uri.pathSegments.last)));
+    final c = ProviderContainer(overrides: [imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net)]);
+    addTearDown(c.dispose);
+    for (final status in [404, 410]) {
+      final url = 'https://img.example/$status';
+      Future<Response?> response() async {
+        try {
+          await c.read(imageStoreProvider).load(url);
+          fail('expected HTTP failure');
+        } on DioException catch (e) {
+          return e.response;
+        }
+      }
+      final original = await response();
+      final cached = await response();
+      expect(original!.data, hasLength(1 << 20));
+      expect(cached, isNot(same(original)));
+      expect(cached!.statusCode, status);
+      expect(cached.data, isNull);
+    }
+    expect(net.urls.length, 2);
+  });
+
   test('trimDir 超限时删最旧的，未超限不动', () async {
     final dir = await Directory.systemTemp.createTemp('trim');
     addTearDown(() => dir.delete(recursive: true));
@@ -165,9 +239,16 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
 
     var cleared = false;
+    final bothBlocked = Completer<void>();
+    final challengeStarted = Completer<void>();
+    final blocked = <String>{};
     final challengeCalls = <String>[];
     final net = _FakeAdapter((o) async {
-      if (!cleared) return ResponseBody.fromBytes(const [], 403);
+      if (!cleared) {
+        blocked.add(o.uri.path);
+        if (blocked.length == 2 && !bothBlocked.isCompleted) bothBlocked.complete();
+        return ResponseBody.fromBytes(const [], 403);
+      }
       return ResponseBody.fromBytes(_jpeg(o.uri.path.endsWith('1.jpg') ? 1 : 2), 200);
     });
     final gate = Completer<void>();
@@ -176,6 +257,7 @@ void main() {
         imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net),
         imageChallengeProvider.overrideWithValue((url) async {
           challengeCalls.add(url);
+          if (!challengeStarted.isCompleted) challengeStarted.complete();
           await gate.future;
           cleared = true;
           return Uint8List.fromList(_jpeg(url.endsWith('1.jpg') ? 1 : 2));
@@ -187,12 +269,13 @@ void main() {
 
     final f1 = store.load('https://pic.wenku8.com/pictures/1/1/1.jpg');
     final f2 = store.load('https://pic.wenku8.com/pictures/1/1/2.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await Future.wait([challengeStarted.future, bothBlocked.future]);
     expect(challengeCalls, hasLength(1));
     gate.complete();
 
     expect(await f1, _jpeg(1));
     expect(await f2, _jpeg(2));
+    expect(net.urls, hasLength(3));
     expect(challengeCalls, hasLength(1));
   });
 
@@ -271,6 +354,46 @@ void main() {
     expect(await store.cached('https://pic.wenku8.com/pictures/1/1/bad.jpg'), isNull);
   });
 
+  test('十个同域请求完成验证后仍共用六个下载槽，取消等待者不会重试', () async {
+    final dir = await Directory.systemTemp.createTemp('imgstore_slots');
+    addTearDown(() => dir.delete(recursive: true));
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
+    final verify = Completer<void>();
+    final allBlocked = Completer<void>();
+    var blocked = 0;
+    var active = 0;
+    var peak = 0;
+    var retries = 0;
+    final net = _FakeAdapter((o) async {
+      if (!verify.isCompleted) {
+        if (++blocked == 11) allBlocked.complete();
+        return ResponseBody.fromBytes([], 403);
+      }
+      retries++;
+      active++;
+      if (active > peak) peak = active;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      active--;
+      return ResponseBody.fromBytes(_jpeg(1), 200);
+    });
+    final c = ProviderContainer(overrides: [
+      imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net),
+      imageChallengeProvider.overrideWithValue((url) async { await verify.future; return null; }),
+    ]);
+    addTearDown(c.dispose);
+    final store = c.read(imageStoreProvider);
+    final urls = List.generate(11, (i) => 'https://images.example.org/$i.jpg');
+    final jobs = urls.map(store.load).toList();
+    await allBlocked.future;
+    final cancelled = expectLater(jobs.last, throwsA(isA<ImageCancelled>()));
+    store.cancel(urls.last);
+    await cancelled;
+    verify.complete();
+    await Future.wait(jobs.take(10));
+    expect(retries, 10);
+    expect(peak, inInclusiveRange(1, 6));
+  });
+
   test('图床 challenge 失败后进入冷却窗口，冷却期内同域名不重复拉起过盾', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_cooldown');
@@ -294,6 +417,9 @@ void main() {
     await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/a.jpg'), throwsA(isA<CloudflareChallengeException>()));
     await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/b.jpg'), throwsA(isA<CloudflareChallengeException>()));
     expect(challengeCalls, 1);
+    store.clearChallengeCooldown('https://pic.wenku8.com');
+    await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/b.jpg'), throwsA(isA<CloudflareChallengeException>()));
+    expect(challengeCalls, 2);
   });
 
   test('后台 prefetch 撞 403 不拉起无头 WebView 过盾，前景 load 仍正常触发过盾', () async {
@@ -494,17 +620,14 @@ void main() {
     await allSlotsStarted.future.timeout(const Duration(seconds: 5));
     started.clear();
 
-    // 高优按 h1 → h2 → h3 依次入队，低优按 l1 → l2 依次入队（间隔避开异步 File.exists 线程池乱序）
-    final h1 = store.load('https://img.example/h1.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-    final h2 = store.load('https://img.example/h2.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-    final h3 = store.load('https://img.example/h3.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-    final l1 = store.loadWithPriority('https://img.example/l1.jpg', lowPriority: true);
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-    final l2 = store.loadWithPriority('https://img.example/l2.jpg', lowPriority: true);
-    await Future<void>.delayed(const Duration(milliseconds: 25));
+    final queuedJobs = <Future<Uint8List>>[];
+    for (final name in ['h1', 'h2', 'h3', 'l1', 'l2']) {
+      final queued = Completer<String>();
+      store.onDownloadQueued = queued.complete;
+      final url = 'https://img.example/$name.jpg';
+      queuedJobs.add(store.loadWithPriority(url, lowPriority: name.startsWith('l')));
+      expect(await queued.future, url);
+    }
 
     // 逐个释放槽位并等待下一条确定唤醒，验证高优按 LIFO（h3, h2, h1）唤醒，随后低优按 FIFO（l1, l2）唤醒
     for (var i = 1; i <= 5; i++) {
@@ -513,7 +636,7 @@ void main() {
       await nextStart.future.timeout(const Duration(seconds: 5));
     }
     gates['s6.jpg']!.complete();
-    await Future.wait([...slotFutures, h1, h2, h3, l1, l2]);
+    await Future.wait([...slotFutures, ...queuedJobs]);
 
     expect(started, ['h3.jpg', 'h2.jpg', 'h1.jpg', 'l1.jpg', 'l2.jpg']);
   });
@@ -527,9 +650,13 @@ void main() {
     final cancelledUrls = <String>[];
     final gates = <String, Completer<void>>{};
     final started = <String>[];
+    final sharedStarted = Completer<CancelToken>();
+    final blockersStarted = Completer<void>();
     final net = _FakeAdapter(null, (o, cancelFuture) async {
       final name = o.uri.pathSegments.last;
       started.add(name);
+      if (name == 'shared.jpg') sharedStarted.complete(o.cancelToken!);
+      if (started.length == ImageStore.maxNet && !blockersStarted.isCompleted) blockersStarted.complete();
       final gate = gates[name];
       if (gate != null) {
         var wasCancelled = false;
@@ -553,11 +680,11 @@ void main() {
     gates['shared.jpg'] = Completer<void>();
     final fA = store.load('https://img.example/shared.jpg');
     final fB = store.load('https://img.example/shared.jpg#crop=0,0,0.5,1');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final transportToken = await sharedStarted.future;
     expect(started, ['shared.jpg']);
 
     store.cancel('https://img.example/shared.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(transportToken.isCancelled, isFalse);
     expect(cancelledUrls, isEmpty);
 
     final expectA = expectLater(fA, throwsA(isA<ImageCancelled>()));
@@ -573,9 +700,12 @@ void main() {
       gates['b$i.jpg'] = Completer<void>();
     }
     final blockers = [for (var i = 1; i <= ImageStore.maxNet; i++) store.load('https://img.example/b$i.jpg')];
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-    final waiter = store.load('https://img.example/waiter.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await blockersStarted.future;
+    const waiterUrl = 'https://img.example/waiter.jpg';
+    final queued = Completer<String>();
+    store.onDownloadQueued = queued.complete;
+    final waiter = store.load(waiterUrl);
+    expect(await queued.future, waiterUrl);
     expect(started, isNot(contains('waiter.jpg')));
 
     final expectB1Cancelled = expectLater(blockers.first, throwsA(isA<ImageCancelled>()));

@@ -85,7 +85,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
         ),
       );
       if (result == null) return;
-      await ref.read(sessionProvider.notifier).loginWithCookie(result.cookies, userAgent: result.userAgent);
+      await ref.read(sessionProvider.notifier).loginWithCookie(result.cookies, userAgent: result.userAgent, origin: result.origin);
     }
     await store.saveLogin(_remember ? username : null, _remember ? _password.text : null);
     // 从详情、搜索等子页面点进来登录时返回原页面；否则回书架

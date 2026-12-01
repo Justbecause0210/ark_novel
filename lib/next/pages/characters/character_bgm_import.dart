@@ -152,13 +152,13 @@ class _BgmImportSheetState extends ConsumerState<_BgmImportSheet> {
       final mainNeedCn = chosen.where((c) => CharacterRole.fromBgmRelation(c.relation) == CharacterRole.main && MoegirlApi.needsCnSummary(c.summary, '')).take(6).toList();
       if (mainNeedCn.isNotEmpty) {
         if (mounted) setState(() => _importStatus = '正在为主角获取中文简介…');
-        final api = ref.read(moegirlApiProvider);
+        final service = ref.listenManual(moegirlApiProvider, (_, _) {});
         await Future.wait(mainNeedCn.map((c) async {
           try {
-            final intro = await api.fetchIntro(c.displayName).timeout(const Duration(seconds: 5));
+            final intro = await service.read().fetchIntro(c.displayName, cancelToken: _cancel, timeout: const Duration(seconds: 5));
             if (intro != null && intro.isNotEmpty) cnIntroById[c.id] = intro;
           } catch (_) {}
-        }));
+        })).whenComplete(service.close);
       }
       if (!mounted || _cancel.isCancelled) return;
 

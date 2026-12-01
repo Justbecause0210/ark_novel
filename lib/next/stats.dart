@@ -69,9 +69,27 @@ class ReadingStats {
 
   /// 删掉一本书的阅读记录，同步时其他设备也删。若删完后已无任何书籍记录，同步清零本地残留章数。
   static Future<void> deleteBook(String aid) async {
-    await purgeLocal(aid);
-    await Sync.forgetBookStats(aid);
-    if (perBook().isEmpty) await _box.delete('stats:chapters');
+    final pending = _deleteIntents()[aid];
+    final at = pending ?? DateTime.now().millisecondsSinceEpoch;
+    if (pending == null) await purgeLocal(aid, localDeleteAt: at);
+    await _finishBookDeletion(aid, at);
+  }
+
+  // 标记只在本机统计已清理后可见，并随同一份日志恢复；后续重试不会再清本机新读的内容。
+  static const _intentsKey = 'stats:deleteIntents';
+
+  static Map<String, int> _deleteIntents() => Map<String, int>.from((_box.get(_intentsKey) as Map?) ?? const {});
+
+  static Future<void> _finishBookDeletion(String aid, int at) async {
+    await Sync.forgetBookStats(aid, at);
+    final intents = _deleteIntents();
+    if (intents[aid] != at) return;
+    intents.remove(aid);
+    if (intents.isEmpty) {
+      await _box.delete(_intentsKey);
+    } else {
+      await _box.put(_intentsKey, intents);
+    }
     changes.value++;
   }
 
@@ -122,7 +140,7 @@ class ReadingStats {
   }
 
   /// 删掉本机记的这本书在 [before] 之前的记录（null 时全删），见 [stripBook]。
-  static Future<void> purgeLocal(String aid, {int? before}) async {
+  static Future<void> purgeLocal(String aid, {int? before, int? localDeleteAt}) async {
     final s = <String, dynamic>{
       'day': _map('stats:day'),
       'book': _map('stats:book'),
@@ -133,39 +151,88 @@ class ReadingStats {
     };
     stripBook(s, aid, before: before);
     Map<String, int> ints(Object? m) => ((m as Map?) ?? const {}).map((k, v) => MapEntry('$k', (v as num).toInt()));
-    await _box.putAll({'stats:day': ints(s['day']), 'stats:book': ints(s['book']), 'stats:meta': s['meta'], 'stats:last': ints(s['last'])});
-    final days = (s['days'] as Map)[aid] as List?;
-    final ch = (s['ch'] as Map)[aid] as Map?;
-    if (days == null || days.isEmpty) {
-      await _box.delete('stats:days:$aid');
-    } else {
-      await _box.put('stats:days:$aid', days.cast<String>());
-    }
-    if (ch == null || ch.isEmpty) {
-      await _box.delete('stats:ch:$aid');
-    } else {
-      await _box.put('stats:ch:$aid', ch);
-    }
+    // Hive 的一次 putAll 会写多个独立帧。若进程只写完前几帧，启动时按绝对目标回放，不能重新做减法。
+    final writes = <String, Object?>{
+      'stats:day': ints(s['day']),
+      'stats:book': ints(s['book']),
+      'stats:meta': s['meta'],
+      'stats:last': ints(s['last']),
+      'stats:days:$aid': (s['days'] as Map)[aid] ?? <String>[],
+      'stats:ch:$aid': (s['ch'] as Map)[aid] ?? <String, Object?>{},
+      if (localDeleteAt != null) ...{
+        if (perBook().keys.every((book) => book == aid)) 'stats:chapters': 0,
+        _intentsKey: _deleteIntents()..[aid] = localDeleteAt,
+      },
+    };
+    final seq = ((_box.get('stats:purgeSerial') as int?) ?? 0) + 1;
+    final journal = {'seq': seq, 'aid': aid, 'writes': writes};
+    await _box.putAll({'stats:pendingPurge': journal, ...writes, 'stats:purgeSerial': seq});
+    if (identical(_box.get('stats:pendingPurge'), journal)) await _finishPurge(aid);
     changes.value++;
   }
 
-  static Future<void> addSeconds(String aid, int seconds, {String? cid}) async {
+  /// 必须在允许阅读计时前执行，避免待恢复的旧汇总覆盖新写入。
+  static Future<void> recoverPendingPurge() async {
+    final journal = _box.get('stats:pendingPurge');
+    if (journal != null) await _recoverPurgeJournal(journal);
+    for (final entry in _deleteIntents().entries) {
+      await _finishBookDeletion(entry.key, entry.value);
+    }
+    // 远端墓碑已经写入、其他来源未清理完成时，按同一时间继续。
+    final tomb = (_box.get('sync:tomb') as Map?) ?? const {};
+    final purged = (_box.get('stats:purged') as Map?) ?? const {};
+    for (final key in tomb.keys.whereType<String>().where((k) => k.startsWith('stats:'))) {
+      final aid = key.substring(6);
+      final at = tomb[key] as int;
+      if (at <= ((purged[aid] as int?) ?? 0)) continue;
+      await purgeLocal(aid, before: at);
+      await Sync.forgetBookStats(aid, at);
+    }
+  }
+
+  static Future<void> _recoverPurgeJournal(Object journal) async {
+    if (journal is! Map || journal['aid'] is! String || journal['seq'] is! int || journal['writes'] is! Map) {
+      throw const FormatException('阅读统计恢复记录无效');
+    }
+    if (_box.get('stats:purgeSerial') != journal['seq']) {
+      final aid = journal['aid'] as String;
+      final writes = journal['writes'] as Map;
+      final required = {'stats:day', 'stats:book', 'stats:meta', 'stats:last', 'stats:days:$aid', 'stats:ch:$aid'};
+      if (!required.every(writes.containsKey)) throw const FormatException('阅读统计恢复记录不完整');
+      await _box.putAll({
+        for (final k in required) k: writes[k],
+        if (writes[_intentsKey] case final Map intents) _intentsKey: Map<String, int>.from(intents),
+        if (writes['stats:chapters'] == 0) 'stats:chapters': 0,
+        'stats:purgeSerial': journal['seq'],
+      });
+    }
+    await _finishPurge(journal['aid'] as String);
+  }
+
+  static Future<void> _finishPurge(String aid) => _box.deleteAll([
+    'stats:pendingPurge',
+    if ((_box.get('stats:days:$aid') as List?)?.isEmpty == true) 'stats:days:$aid',
+    if ((_box.get('stats:ch:$aid') as Map?)?.isEmpty == true) 'stats:ch:$aid',
+  ]);
+
+  static Future<void> addSeconds(String aid, int seconds, {String? cid, DateTime? at}) async {
     if (seconds <= 0 || Incognito.on) return;
-    final now = DateTime.now();
+    final now = at ?? DateTime.now();
     final secToday = now.hour * 3600 + now.minute * 60 + now.second;
     // 横跨午夜 0 点时（例如 23:59 开始读、00:00 后刷新），将午夜前的秒数归入昨天，避免前一天断签
     final slices = seconds > secToday && secToday >= 0 && seconds <= 7200
         ? [(dayKey(now.subtract(const Duration(days: 1))), seconds - secToday), if (secToday > 0) (dayKey(now), secToday)]
         : [(dayKey(now), seconds)];
-    final ch = cid != null ? _localChapterSeconds(aid) : null;
+    final ch = cid == null ? null : Map<String, dynamic>.from((_box.get('stats:ch:$aid') as Map?) ?? const {});
+    final cDays = ch == null ? null : Map<String, int>.from((ch[cid] as Map?) ?? const {});
+    if (ch != null) ch[cid!] = cDays;
     final days = ((_box.get('stats:days:$aid') as List?) ?? const []).cast<String>().toList();
     var daysAdded = false;
     final day = _map('stats:day'); // 只累加本机自己的，别的设备的统计单独存放
     final book = _map('stats:book');
     for (final (dKey, sec) in slices) {
       if (sec <= 0) continue;
-      if (ch != null && cid != null) {
-        final cDays = ch[cid] ??= {};
+      if (cDays != null) {
         cDays[dKey] = (cDays[dKey] ?? 0) + sec;
       }
       if (!days.contains(dKey)) {

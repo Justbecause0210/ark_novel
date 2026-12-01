@@ -21,6 +21,8 @@ import 'package:ark_novel/next/reader/reader_body.dart';
 import 'package:ark_novel/next/reader/reader_page.dart';
 import 'package:ark_novel/next/reader/reader_sheets.dart';
 import 'package:ark_novel/next/reader/reader_tts.dart';
+import 'package:ark_novel/next/reader/tts_notice.dart';
+import 'package:ark_novel/next/reader/reader_chrome.dart';
 import 'package:ark_novel/next/routes.dart';
 import 'package:ark_novel/next/session.dart';
 import 'package:ark_novel/next/text.dart';
@@ -40,7 +42,15 @@ class _DeniedChapterClient extends Fake implements Wenku8Client {
   int requests = 0;
 
   @override
-  Future<String> getPage(String url, {bool charsetParam = true, String? referer, CancelToken? cancelToken, bool retryTransient = true, bool allowChallengeFallback = true}) {
+  Future<String> getPage(
+    String url, {
+    bool charsetParam = true,
+    String? referer,
+    CancelToken? cancelToken,
+    bool retryTransient = true,
+    bool allowChallengeFallback = true,
+    bool deduplicate = true,
+  }) {
     requests++;
     if (!started.isCompleted) started.complete();
     return response.future;
@@ -99,6 +109,18 @@ class _NoopTtsEngine implements TtsEngine {
   Future<List<TtsVoice>> zhVoices() async => const [];
 }
 
+class _SlowStop extends _NoopTtsEngine {
+  final stopped = Completer<void>();
+
+  @override
+  Future<void> stop() => stopped.future;
+}
+
+class _FailStart extends _NoopTtsEngine {
+  @override
+  Future<void> setLanguage(String language) async => throw StateError('启动失败');
+}
+
 class _NoopNotice implements TtsNoticePort {
   @override
   void clearCallbacks() {}
@@ -129,6 +151,79 @@ class _StubNode extends NodeController {
 }
 
 void main() {
+  test('朗读停止后同步释放正文及句表', () async {
+    final tts = ReaderTtsController(engine: _NoopTtsEngine(), notice: _NoopNotice(), requestNotificationPermission: () {});
+    addTearDown(tts.dispose);
+    await tts.start('测试一句。第二句。');
+    tts.pause();
+    expect(tts.sentenceCount, greaterThan(0));
+    final stopped = tts.stop();
+    expect(tts.text, isEmpty);
+    expect(tts.sentenceCount, 0);
+    expect(tts.sentenceIndex, 0);
+    await stopped;
+  });
+  test('启动异常释放正文和句表', () async {
+    final tts = ReaderTtsController(engine: _FailStart(), notice: _NoopNotice(), requestNotificationPermission: () {});
+    addTearDown(tts.dispose);
+    await expectLater(tts.start('测试正文。'), throwsStateError);
+    expect(tts.text, isEmpty);
+    expect(tts.sentenceCount, 0);
+    expect(tts.isSpeaking, isFalse);
+  });
+
+  testWidgets('通知初始化完成前退出，不重新绑定旧按钮', (t) async {
+    final ready = Completer<TtsNotice?>();
+    final handler = TtsNotice();
+    var requested = false;
+    final tts = ReaderTtsController(
+      engine: _NoopTtsEngine(),
+      notice: SystemTtsNoticePort(initialize: () { requested = true; return ready.future; }),
+      resolveNoticeMeta: () async => (book: '书', chapter: '章', cover: null),
+      requestNotificationPermission: () {},
+    );
+    await tts.start('一句。');
+    expect(requested, isTrue);
+    tts.dispose();
+    ready.complete(handler);
+    await t.pump();
+    expect(handler.onPlay, isNull);
+    expect(handler.mediaItem.value, isNull);
+    expect(tts.text, isEmpty);
+  });
+
+  testWidgets('旧停止异步收尾期间新会话继续接收通知按钮', (t) async {
+    final handler = TtsNotice();
+    final slow = _SlowStop();
+    ReaderTtsController controller(String title, TtsEngine engine) => ReaderTtsController(
+      engine: engine,
+      notice: SystemTtsNoticePort(initialize: () async => handler),
+      resolveNoticeMeta: () async => (book: '书', chapter: title, cover: null),
+      requestNotificationPermission: () {},
+    );
+    final first = controller('旧章', slow), second = controller('新章', _NoopTtsEngine());
+    await first.start('第一章正文。');
+    final stopping = first.stop();
+    await second.start('第二章正文。');
+    slow.stopped.complete();
+    first.dispose();
+    await t.pump(const Duration(milliseconds: 350));
+    await stopping;
+    expect(handler.mediaItem.value?.title, '新章');
+    await handler.pause();
+    expect(second.isPaused, isTrue);
+    second.dispose();
+    await t.pump(const Duration(milliseconds: 350));
+  });
+
+  testWidgets('全库阅读速度快照在统计未改动时复用，统计写入合并采样', (t) async {
+    final cache = ReaderPaceCache();
+    final now = DateTime(2026);
+    final first = cache.read(1, now);
+    expect(cache.read(1, now.add(const Duration(hours: 1))), same(first));
+    expect(cache.read(2, now.add(const Duration(seconds: 30))), same(first));
+    expect(cache.read(2, now.add(const Duration(minutes: 2))), isNot(same(first)));
+  });
   late Directory tempDir;
 
   setUpAll(() async {
@@ -380,6 +475,9 @@ void main() {
   });
 
   group('ReaderPage 加载态返回、canPop 兜底与深浅主题同步', () {
+    // 实际计时跨过一秒时，退出阅读页会异步写 Hive。界面测试用无痕模式，避免磁盘操作悬在已结束测试的 fakeAsync zone 中。
+    setUp(() => Hive.box('session').put('incognito', true));
+
     testWidgets('无返回栈冷启动在加载态可点返回直达书架，不抛 GoError，且可轻触唤出顶栏', (t) async {
       final pending = Completer<Chapter>();
       final router = GoRouter(

@@ -55,6 +55,20 @@ void main() {
     expect(adapter.requested.first.query, '&charset=gbk');
   });
 
+  for (final invalid in ['https://example.org/private', 'https://sub.wenku8.cc/private', 'https://www.wenku8.cc:9443/private']) {
+    test('第二次跳转离开可信认证来源时终止：$invalid', () async {
+      final adapter = _FakeAdapter({
+        '/start': () => _redirect('https://www.wenku8.cc/mirror'),
+        '/mirror': () => ResponseBody.fromBytes(const [], 302, headers: {'location': [invalid], 'set-cookie': ['jieqiUserInfo=renewed; Path=/; Secure']}),
+      });
+      final client = _client(adapter);
+      await expectLater(client.getPage('https://www.wenku8.net/start'), throwsFormatException);
+      expect((await client.exportCookies('https://www.wenku8.cc'))['jieqiUserInfo'], 'renewed');
+      if (Uri.parse(invalid).host != 'www.wenku8.cc') expect(await client.exportCookies(invalid), isEmpty);
+      expect(adapter.requested.map((r) => r.host), ['www.wenku8.net', 'www.wenku8.cc']);
+    });
+  }
+
   test('POST 跳到登录页（包括间接跳转）不能报告提交成功，也不重发请求体', () async {
     final adapter = _FakeAdapter({
       '/submit.php': () => _redirect('/result.php'),

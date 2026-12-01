@@ -121,16 +121,60 @@ Future<void> _encodeToFileInIsolate(
   );
 }
 
-Future<void> _copyFileStreamed(String srcPath, String destPath) async {
-  final sink = File(destPath).openWrite();
+/// 只在完整写入并关闭临时文件后替换目标。
+Future<void> saveExportStream(Stream<List<int>> source, Uri destination) async {
+  if (!destination.isScheme('file')) throw const FormatException('无法写入这个位置，请选择本机文件夹');
+  final target = File.fromUri(destination);
+  final temp = File(p.join(target.parent.path, '.ark-export-${DateTime.now().microsecondsSinceEpoch}-${math.Random.secure().nextInt(1 << 30)}'));
+  await temp.create(exclusive: true);
   try {
-    await File(srcPath).openRead().pipe(sink);
-  } catch (_) {
+    final writer = await temp.open(mode: FileMode.write);
     try {
-      await sink.close();
-    } catch (_) {}
-    rethrow;
+      await for (final chunk in source) {
+        await writer.writeFrom(chunk);
+      }
+      await writer.flush();
+    } finally {
+      await writer.close();
+    }
+    await temp.rename(target.path);
+  } finally {
+    await _deleteQuietly(temp.path);
   }
+}
+
+Future<Uri?> _pickExportTarget(BuildContext context, String suggested) async {
+  final folder = await FilePicker.getDirectoryPath(dialogTitle: hz(context, '选择导出文件夹'));
+  if (folder == null || !context.mounted) return null;
+  final uri = Uri.tryParse(folder);
+  if (!p.isAbsolute(folder) && uri?.hasScheme == true && !uri!.isScheme('file')) {
+    throw const FormatException('无法写入这个位置，请选择本机文件夹');
+  }
+  final directory = uri?.isScheme('file') == true ? uri!.toFilePath() : folder;
+  var name = suggested;
+  final chosen = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
+    title: const Text('另存为'),
+    content: TextFormField(initialValue: suggested, onChanged: (v) => name = v, decoration: const InputDecoration(labelText: '文件名')),
+    actions: [
+      TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+      FilledButton(onPressed: () => Navigator.pop(ctx, name == suggested ? suggested : ExportBook.sanitizeFileName(name, fallback: suggested)), child: const Text('保存')),
+    ],
+  ));
+  if (chosen == null) return null;
+  final target = File(p.join(directory, chosen));
+  if (await target.exists()) {
+    if (!context.mounted) return null;
+    final replace = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('替换已有文件？'),
+      content: Text(target.path),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('替换')),
+      ],
+    ));
+    if (replace != true) return null;
+  }
+  return target.uri;
 }
 
 Future<void> _deleteQuietly(String path) async {
@@ -664,41 +708,26 @@ Future<void> showExportBookDialog(
   try {
     final desktop = !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
     if (desktop) {
-      Uri? uri;
-      var dialogSucceeded = false;
+      Uri? target;
       try {
-        uri = await FilePicker.saveFile(
-          dialogTitle: hz(context, '另存为'),
-          fileName: built.fileName,
-          bytes: Uint8List(0),
-          mimeType: built.mimeType,
-          type: FileType.custom,
-          allowedExtensions: [format == ExportFormat.epub ? 'epub' : 'txt'],
-        );
-        dialogSucceeded = true;
+        target = await _pickExportTarget(context, built.fileName);
+      } on FormatException {
+        rethrow;
       } catch (_) {
-        // 桌面端另存为对话框拉起失败时回退到系统分享
-      }
-      if (dialogSucceeded) {
-        if (uri == null) {
-          await _deleteQuietly(built.filePath);
-          return; // 用户取消保存
-        }
-        if (uri.scheme == 'file') {
-          final destPath = uri.toFilePath();
-          if (p.canonicalize(destPath) != p.canonicalize(built.filePath)) {
-            await _copyFileStreamed(built.filePath, destPath);
-            await _deleteQuietly(built.filePath);
-          }
-          if (!context.mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已导出 ${built.chapterCount} 章到 $destPath')));
-          return;
-        }
-        await _deleteQuietly(built.filePath);
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已导出 ${built.chapterCount} 章到 $uri')));
+        await SharePlus.instance.share(ShareParams(files: [XFile(built.filePath, mimeType: built.mimeType)], title: built.fileName));
         return;
       }
+      if (target == null) {
+        await _deleteQuietly(built.filePath);
+        return;
+      }
+      final path = target.toFilePath();
+      if (!p.equals(path, built.filePath)) {
+        await saveExportStream(File(built.filePath).openRead(), target);
+        await _deleteQuietly(built.filePath);
+      }
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已导出 ${built.chapterCount} 章到 $path')));
+      return;
     }
     await SharePlus.instance.share(ShareParams(files: [XFile(built.filePath, mimeType: built.mimeType)], title: built.fileName));
   } catch (e) {

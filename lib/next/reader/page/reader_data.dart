@@ -115,6 +115,11 @@ class ScrollWheelTurnFilter {
   }
 }
 
+Future<Content> parseReaderChapter(String html) async {
+  if (!kIsWeb && html.length >= 32 * 1024) return compute(Wenku8Parser.chapterContent, html);
+  return Wenku8Parser.chapterContent(html);
+}
+
 /// 联网取单章原文（支持 [CancelToken] 在切章/退出阅读器时立即取消在途或排队请求）。
 Future<Content> _fetchChapterRaw(
   Wenku8Client client,
@@ -135,9 +140,11 @@ Future<Content> _fetchChapterRaw(
       cancelToken: cancelToken,
       allowChallengeFallback: allowChallengeFallback,
     );
-    final content = Wenku8Parser.chapterContent(html);
+    if (cancelToken?.cancelError case final error?) throw error;
+    final content = await parseReaderChapter(html);
+    if (cancelToken?.cancelError case final error?) throw error;
     if (!isLockedContent(content) || !unlock.enabled) return content;
-    return await unlock.chapter(aid, cid, () => catalogue(cancelToken));
+    return await unlock.chapter(aid, cid, catalogue, cancelToken: cancelToken);
   } catch (e) {
     if (needsHumanVerification(e)) onCloudflare?.call();
     rethrow;
@@ -266,7 +273,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
   }
   // 繁体：先转正文，规则也转成繁体再套，简体、繁体下做的替换和高亮都能匹配上
   final hant = hantOn ? await Hant.load() : null;
-  final rules = hant == null ? null : [for (final r in ReplaceRules.allView()) r.copyWith(pattern: hant.convert(r.pattern), replacement: hant.convert(r.replacement))];
+  final rules = hant == null ? null : ReplaceRules.traditionalView(hant);
   final text = formatChapter(ReplaceRules.apply(hant?.convert(raw.text) ?? raw.text, rules));
   return Chapter(text: text, images: raw.images, marks: ReplaceRules.marks(text, rules, key.$1));
 });
@@ -275,34 +282,44 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
 /// 返回 (第几屏从 1 起, 共几屏)；滚动模式、没缓存过的章节返回 null（不为了算页码去联网）。
 ///
 /// 同样的书签和版面返回同一个 Future：书签列表在可拖动的弹窗里，拖动时每帧都重建，不能每帧都重新整章排版。
-Future<(int, int)?> bookmarkPage(WidgetRef ref, BuildContext context, String aid, String cid, String title, int offset) {
+Future<(int, int)?> bookmarkPage(WidgetRef ref, BuildContext context, String aid, String cid, String title, int offset, {Object? panel, bool Function()? panelActive}) {
   final prefs = ref.read(readerPrefsProvider);
   final len = ChapterCache.length(aid, cid);
   if (prefs.mode == 0 || len == null) return Future.value();
   final size = MediaQuery.sizeOf(context);
   final view = MediaQuery.viewPaddingOf(context);
-  final key = (aid, cid, title, offset, prefs, size, view, PagedBody.lastLayout, len);
-  final hit = _bookmarkPages.remove(key);
-  final future = hit ?? _bookmarkPage(ref, aid, cid, title, offset, prefs, size, view);
-  _bookmarkPages[key] = future;
-  if (_bookmarkPages.length > 32) _bookmarkPages.remove(_bookmarkPages.keys.first);
+  final chapter = ref.read(chapterProvider((aid, cid)).future);
+  final layout = PagedBody.lastLayout;
+  final pages = _bookmarkPages[context] ??= {};
+  // 版本令牌不强引用 Future 已完成的章节正文。
+  final version = _chapterVersions[chapter] ??= Object();
+  final key = (version, title, offset, prefs, size, view, layout, panel);
+  final hit = pages.remove(key);
+  final host = ref.context;
+  bool active() => context.mounted && host.mounted && (panelActive?.call() ?? true);
+  final future = hit ?? _bookmarkPage(ref, chapter, aid, cid, title, offset, prefs, size, view, layout, active);
+  pages[key] = future;
+  if (pages.length > 32) pages.remove(pages.keys.first);
   return future;
 }
 
-final _bookmarkPages = <Object, Future<(int, int)?>>{};
+final _chapterVersions = Expando<Object>();
+var _bookmarkPages = Expando<Map<Object, Future<(int, int)?>>>();
+final _bookmarkJobs = <Object, ({Future<List<int>> result, List<bool Function()> waiters})>{};
 Future<void> _bookmarkPaginateQueue = Future<void>.value();
 int _bookmarkQueueDepth = 0;
 
 /// 内存压力告警时清空书签页码、共享分页、纹理与章节保活缓存，释放非活跃章节内存。
 void clearReaderBookmarkCaches() {
-  _bookmarkPages.clear();
+  _bookmarkPages = Expando();
   PaginateCache.clear();
   ReaderBackground.evictTextureCache();
   clearVolumeEtaCache();
   trimReaderChapterCache(clearAll: true);
 }
 
-Future<List<int>> _enqueueBookmarkPaginate({
+Future<List<int>> paginateReaderBookmarks({
+  required bool Function() active,
   required String text,
   required TextStyle style,
   required Size box,
@@ -318,12 +335,24 @@ Future<List<int>> _enqueueBookmarkPaginate({
   );
   if (cached != null) return Future<List<int>>.value(cached);
 
+  final key = (text, PaginateCache.normalizeStyle(style), box, title, paragraphSpacing);
+  final pending = _bookmarkJobs[key];
+  if (pending != null) {
+    pending.waiters.add(active);
+    return pending.result;
+  }
   final completer = Completer<List<int>>();
+  final waiters = [active];
+  _bookmarkJobs[key] = (result: completer.future, waiters: waiters);
   final shouldYield = _bookmarkQueueDepth > 0;
   _bookmarkQueueDepth++;
   _bookmarkPaginateQueue = _bookmarkPaginateQueue.then((_) async {
     if (shouldYield) await Future<void>.delayed(Duration.zero);
     try {
+      if (!waiters.any((check) => check())) {
+        completer.complete(const []);
+        return;
+      }
       final head = PaginateCache.headingHeightCached(title, style, box.width);
       final starts = PaginateCache.paginateCached(
         text: text,
@@ -338,29 +367,34 @@ Future<List<int>> _enqueueBookmarkPaginate({
     } catch (e, st) {
       completer.completeError(e, st);
     } finally {
+      _bookmarkJobs.remove(key);
       _bookmarkQueueDepth--;
     }
   });
   return completer.future;
 }
 
-Future<(int, int)?> _bookmarkPage(WidgetRef ref, String aid, String cid, String title, int offset, ReaderPrefs prefs, Size size, EdgeInsets view) async {
-  final c = await ref.read(chapterProvider((aid, cid)).future);
+Future<(int, int)?> _bookmarkPage(WidgetRef ref, Future<Chapter> chapter, String aid, String cid, String title, int offset,
+    ReaderPrefs prefs, Size size, EdgeInsets view, (Size, int)? layout, bool Function() active) async {
+  final c = await chapter;
+  if (!active()) return null;
   final f = FontStore.resolve(prefs.font);
   final style = readerStyle(prefs, const Color(0xFF000000), family: f.family, fallback: f.fallback);
   // 这次运行里排过版就直接用正文实际的版面（弹窗里的边距和阅读页不一样，不能自己算）；
   // 否则照 PagedBody 的算法：上下各留出标题 / 页脚的位置，宽屏开双页时一屏两页
   final fallbackCols = prefs.dual && size.width >= 900 ? 2 : 1;
-  final (box, cols) = PagedBody.lastLayout ?? (Size(size.width / fallbackCols - prefs.margin * 2, size.height - view.top - view.bottom - 72), fallbackCols);
-  final starts = c.text.trim().isEmpty
+  final (box, cols) = layout ?? (Size(size.width / fallbackCols - prefs.margin * 2, size.height - view.top - view.bottom - 72), fallbackCols);
+  final starts = !c.hasBodyText
       ? const <int>[]
-      : await _enqueueBookmarkPaginate(
+      : await paginateReaderBookmarks(
+          active: active,
           text: c.text,
           style: style,
           box: box,
           title: title,
           paragraphSpacing: prefs.paragraphSpacing,
         );
+  if (!active()) return null;
   final total = starts.length + c.images.length;
   if (total == 0) return null;
   final page = offset > c.text.length ? math.min(starts.length + offset - c.text.length - 1, total - 1) : (starts.isEmpty ? 0 : pageOfOffset(starts, offset));

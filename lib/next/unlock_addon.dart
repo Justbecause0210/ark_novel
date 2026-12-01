@@ -378,7 +378,8 @@ class UnlockAddonCodec {
     if (trimmed.isEmpty) {
       throw const FormatException('内容为空');
     }
-    if (trimmed.toLowerCase().startsWith(tokenPrefix)) {
+    if (trimmed.length >= tokenPrefix.length && trimmed.substring(0, tokenPrefix.length).toLowerCase() == tokenPrefix) {
+      if (trimmed.length - tokenPrefix.length > ((maxBytes + 2) ~/ 3) * 4) throw const FormatException('口令内容超出长度限制');
       final body = trimmed.substring(tokenPrefix.length).replaceAll(RegExp(r'\s+'), '');
       if (body.isEmpty) {
         throw const FormatException('口令内容为空');
@@ -394,16 +395,8 @@ class UnlockAddonCodec {
           throw const FormatException('口令格式损坏（Base64 解码失败）');
         }
       }
-      final List<int> plainBytes;
-      try {
-        plainBytes = GZipDecoder().decodeBytes(compressed);
-      } catch (_) {
-        throw const FormatException('口令格式损坏（解压失败）');
-      }
-      if (plainBytes.length > maxBytes * 4) {
-        throw const FormatException('口令解压后体积超出限制');
-      }
-      return _parseJsonText(utf8.decode(plainBytes));
+      if (compressed.length > maxBytes) throw const FormatException('口令内容超出长度限制');
+      return _parseJsonText(_inflate(compressed));
     }
     if (trimmed.length > maxBytes * 4) {
       throw const FormatException('配置内容超出长度限制');
@@ -419,18 +412,21 @@ class UnlockAddonCodec {
       throw const FormatException('文件过大（超过 2 MB）');
     }
     if (bytes.length >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B) {
-      final List<int> plainBytes;
-      try {
-        plainBytes = GZipDecoder().decodeBytes(bytes);
-      } catch (_) {
-        throw const FormatException('文件解压失败');
-      }
-      if (plainBytes.length > maxBytes * 4) {
-        throw const FormatException('文件解压后体积超出限制');
-      }
-      return decodeText(utf8.decode(plainBytes));
+      return decodeText(_inflate(bytes));
     }
     return decodeText(utf8.decode(bytes));
+  }
+
+  static String _inflate(List<int> bytes) {
+    final output = OutputMemoryStream();
+    try {
+      if (!GZipDecoder().decodeStream(InputMemoryStream(bytes), output, maxOutputSize: maxBytes * 4)) {
+        throw const FormatException('文件解压失败');
+      }
+      return utf8.decode(output.getBytes());
+    } on ArchiveException {
+      throw const FormatException('解压后体积超出限制或文件损坏');
+    }
   }
 
   static UnlockAddonConfig _parseJsonText(String text) {

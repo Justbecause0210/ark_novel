@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -10,6 +12,7 @@ import 'package:ark_novel/data/wenku8/wenku8_urls.dart';
 import 'package:ark_novel/models/bookshelf.dart';
 import 'package:ark_novel/models/common/charset_type.dart';
 import 'package:ark_novel/next/data.dart';
+import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/session.dart';
 
@@ -29,9 +32,21 @@ class _Api extends Api {
   final shelves = <int>[];
   List<BookshelfNovelInfo> books = [];
   final otherShelves = <int, List<BookshelfNovelInfo>>{};
+  Future<void> Function(String)? onAdd;
   Exception? addError;
   Exception? removeError;
   Future<void> Function()? onShelf;
+
+  final detailReads = <String>[];
+
+  @override
+  bool hasDetail(String aid) => false;
+
+  @override
+  Future<Wenku8NovelDetail> detail(String aid, {CancelToken? cancelToken}) async {
+    detailReads.add(aid);
+    return Wenku8Parser.novelDetail(File('test/data/wenku8/fixtures/novel_detail.html').readAsStringSync());
+  }
 
   @override
   Future<Bookshelf> bookshelf(int classId, {bool fresh = false}) async {
@@ -43,6 +58,7 @@ class _Api extends Api {
   @override
   Future<void> addToBookshelf(String aid) async {
     adds.add(aid);
+    await onAdd?.call(aid);
     if (addError != null) throw addError!;
   }
 
@@ -81,6 +97,38 @@ void main() {
   void login() => (container.read(sessionProvider.notifier) as _Session).set(loggedIn);
   BookshelfNovelInfo remote(String aid, String bid) => BookshelfNovelInfo(aid: aid, bid: bid, url: '', title: aid, img: '');
 
+  test('恢复 A 书架到 B：清掉两边旧操作，首次对账前移除只使用 B 返回的 bid', () async {
+    await box.putAll({
+      'lib:imported': 'A', 'lib:opsFor': 'A',
+      'lib:books': {for (final id in ['1', '2']) id: LibBook(aid: id, title: id, img: '', bid: 'A-$id').toMap()},
+      'lib:ops': {'1': {'op': 'remove', 'bid': 'A-1'}},
+    });
+    final support = await Directory('${tmp.path}/support').create();
+    final zip = '${tmp.path}/source.zip';
+    await Backup.pack(zip, Backup.make(), support.path);
+    await box.putAll({
+      'lib:imported': loggedIn.user.uid, 'lib:opsFor': loggedIn.user.uid,
+      'lib:sync': DateTime.now().millisecondsSinceEpoch,
+      'lib:ops': {'2': {'op': 'remove', 'bid': 'B-2'}},
+    });
+    await box.close();
+    await Backup.unpack(zip, support.path);
+    await Backup.apply(support.path);
+    box = await Hive.openBox('session');
+    expect(box.get('lib:ops'), isNull);
+    expect(box.get('lib:opsFor'), isNull);
+    expect(box.get('lib:imported'), isNull);
+    login();
+    api.books = [remote('1', 'B-1'), remote('2', 'B-2')];
+    expect(library().state.books['1']!.bid, isNull);
+    await library().remove(['1']);
+    expect(api.removes, isEmpty);
+    expect(await library().sync(details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.removes, ['B-1']);
+    expect(library().state.books['2']!.bid, 'B-2');
+    expect(box.get('lib:imported'), loggedIn.user.uid);
+  });
+
   test('同时移出和加入：新书、队列和墓碑都保留', () async {
     await box.put('lib:books', {'1': const LibBook(aid: '1', title: 'one', img: '').toMap()});
     final controller = library();
@@ -90,7 +138,7 @@ void main() {
     ]);
     expect(controller.state.books.keys, ['2']);
     expect((box.get('lib:books') as Map).keys, ['2']);
-    expect((box.get('lib:ops') as Map)['2'], {'op': 'add'});
+    expect((box.get('lib:ops') as Map)['2'], {'op': 'add', 'phase': 'queued'});
     expect((box.get('sync:tomb') as Map).containsKey('lib:1'), isTrue);
   });
 
@@ -114,6 +162,15 @@ void main() {
     expect(box.get('lib:ops'), isEmpty);
   });
 
+  test('加回再撤销保留原来结果未知的移出意图', () async {
+    await box.put('lib:ops', {'1': {'op': 'remove', 'bid': 'old'}});
+    await library().restore([const LibBook(aid: '1', title: 'one', img: '')]);
+    await library().remove(['1']);
+    final op = (box.get('lib:ops') as Map)['1'];
+    expect(op['op'], 'remove');
+    expect(op['phase'], 'verify');
+  });
+
   test('删除分类期间新增分类和改名：都保留，不写回旧书籍状态', () async {
     await box.putAll({
       'lib:books': {
@@ -128,7 +185,7 @@ void main() {
     expect(controller.state.books['1']!.cats, isEmpty);
     expect(controller.state.books['1']!.name, 'renamed');
     expect(controller.state.cats.single.name, 'new');
-    expect(((box.get('lib:books') as Map)['1'] as Map)['name'], 'renamed');
+    expect(LibraryStore.get('1')!['name'], 'renamed');
   });
 
   test('换账号：忽略旧对账时间，保留本地书，旧 bid 和旧队列不发给新账号', () async {
@@ -185,6 +242,101 @@ void main() {
     login();
     await library().remove(['1']);
     expect(api.removes, isEmpty);
+  });
+
+  test('B 首次同步前加入的书不会在切回 A 后发给 A', () async {
+    final a = loggedIn.user.uid;
+    final html = File('test/data/wenku8/fixtures/user_info.html').readAsStringSync().replaceFirst('>$a<', '>999999<');
+    await box.put('lib:imported', a);
+    (container.read(sessionProvider.notifier) as _Session).set(SessionLoggedIn(Wenku8Parser.userInfo(html)));
+    await library().add('77', 'B 的书', '');
+    expect(box.get('lib:opsFor'), '999999');
+    login();
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.adds, isEmpty);
+    expect(box.get('lib:opsFor'), a);
+  });
+
+  test('加入响应丢失，重启后用户反向移出：对账采用网站 bid 完成删除', () async {
+    login();
+    final uid = loggedIn.user.uid;
+    await box.putAll({'lib:imported': uid, 'lib:opsFor': uid,
+      'lib:books': {'77': const LibBook(aid: '77', title: 'x', img: '').toMap()},
+      'lib:ops': {'77': {'op': 'add', 'phase': 'queued'}}});
+    api.onAdd = (aid) async => api.books = [remote(aid, 'server-bid')];
+    api.addError = const SocketException('response lost');
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), contains('response lost'));
+    expect((box.get('lib:ops') as Map)['77']['phase'], 'sent');
+    await box.close();
+    box = await Hive.openBox('session');
+    container.invalidate(libraryProvider);
+    await library().remove(['77']);
+    expect((box.get('lib:ops') as Map)['77']['phase'], 'verify');
+    await Future<void>.delayed(Duration.zero); // 等移出后触发的后台推送释放互斥锁。
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.removes, ['server-bid']);
+    expect(box.get('lib:ops'), isEmpty);
+    expect(library().state.books, isEmpty);
+  });
+
+  test('推送上一操作时用户撤销还未发送的下一操作，旧队列快照不产生网络写入', () async {
+    login();
+    final uid = loggedIn.user.uid;
+    await box.putAll({'lib:imported': uid, 'lib:opsFor': uid,
+      'lib:books': {for (final id in ['1', '2']) id: LibBook(aid: id, title: id, img: '').toMap()},
+      'lib:ops': {for (final id in ['1', '2']) id: {'op': 'add', 'phase': 'queued'}}});
+    final started = Completer<void>(), resume = Completer<void>();
+    api.onAdd = (aid) async {
+      if (aid != '1') return;
+      started.complete();
+      await resume.future;
+    };
+    final syncing = library().sync(force: true, details: false, shelfDelay: Duration.zero);
+    await started.future;
+    await library().remove(['2']);
+    resume.complete();
+    expect(await syncing, isNull);
+    expect(api.adds, ['1']);
+    expect(box.get('lib:ops'), isEmpty);
+  });
+
+  test('单书改名只写该书，重启、备份及整库合并均读到最新值', () async {
+    final books = {for (final id in ['1', '2']) id: LibBook(aid: id, title: id, img: '').toMap()};
+    await box.put('lib:books', books);
+    final base = box.get('lib:books');
+    await library().rename('1', 'renamed');
+    expect(identical(base, box.get('lib:books')), isTrue);
+    final backup = Backup.makeData()['box'] as Map;
+    expect(backup['lib:books']['1']['name'], 'renamed');
+    expect(backup.keys.whereType<String>().any(LibraryStore.isBookPatch), isFalse);
+    await box.close();
+    box = await Hive.openBox('session');
+    container.invalidate(libraryProvider);
+    expect(library().state.books['1']!.name, 'renamed');
+    final patchKey = box.keys.whereType<String>().singleWhere(LibraryStore.isBookPatch);
+    final oldPatch = box.get(patchKey);
+    await LibraryStore.putMerged({'lib:books': books});
+    expect(box.keys.whereType<String>().any(LibraryStore.isBookPatch), isFalse);
+    // 模拟进程在新基线写入磁盘后、删除旧补丁前被强杀。
+    await box.put(patchKey, oldPatch);
+    await box.close();
+    box = await Hive.openBox('session');
+    expect(LibraryStore.get('1')!['name'], isNull);
+    expect(LibraryStore.snapshot()['1'], books['1']);
+  });
+
+  test('预取超过两批详情只落盘改动的书，各批更新不覆盖用户改名', () async {
+    login();
+    await box.put('lib:books', {for (var i = 0; i < 17; i++) '$i': LibBook(aid: '$i', title: '旧标题', img: '').toMap()});
+    final base = box.get('lib:books');
+    final pending = library().prefetchDetails();
+    await library().rename('3', '自定名');
+    await pending;
+    expect(identical(base, box.get('lib:books')), isTrue);
+    expect(api.detailReads.length, 17);
+    expect(box.keys.whereType<String>().where(LibraryStore.isBookPatch).length, 17);
+    expect(LibraryStore.get('3')!['name'], '自定名');
+    expect(LibraryStore.get('16')!['title'], isNot('旧标题'));
   });
 
   test('换号后、首次对账前排的操作：属于新账号，对账时照常推送', () async {

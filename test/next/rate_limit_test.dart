@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:ark_novel/data/wenku8/wenku8_client.dart';
@@ -8,7 +9,10 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// 按顺序返回预设状态码，记下每次请求真正发出的路径和时间，以及同时在途的最大数量。
 class _Seq implements HttpClientAdapter {
-  _Seq(this.statuses);
+  _Seq(this.statuses, this.dispatchTime);
+
+  final DateTime Function() dispatchTime;
+  final firstSent = Completer<void>();
 
   final List<int> statuses;
   final paths = <String>[];
@@ -18,7 +22,8 @@ class _Seq implements HttpClientAdapter {
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
     paths.add(options.path);
-    sent.add(DateTime.now());
+    sent.add(dispatchTime());
+    if (!firstSent.isCompleted) firstSent.complete();
     if (++_active > maxActive) maxActive = _active;
     await Future<void>.delayed(const Duration(milliseconds: 20));
     _active--;
@@ -33,11 +38,10 @@ void main() {
   const pause = Duration(milliseconds: 500);
 
   (Wenku8Client, _Seq) make(List<int> statuses) {
-    final adapter = _Seq(statuses);
-    return (
-      Wenku8Client(baseUrl: () => 'https://x', charset: () => CharsetType.gbk, headers: const {}, dio: Dio()..httpClientAdapter = adapter, rateLimitPause: pause),
-      adapter,
-    );
+    late final Wenku8Client client;
+    final adapter = _Seq(statuses, () => client.throttleTiming.lastDispatch);
+    client = Wenku8Client(baseUrl: () => 'https://x', charset: () => CharsetType.gbk, headers: const {}, dio: Dio()..httpClientAdapter = adapter, rateLimitPause: pause);
+    return (client, adapter);
   }
 
   test('429：所有请求暂停，读页面的自动重试', () async {
@@ -55,21 +59,22 @@ void main() {
 
   test('其他错误不暂停也不重试', () async {
     final (client, adapter) = make([500, 200]);
+    final before = client.throttleTiming.pausedUntil;
     await expectLater(client.getPage('https://x/a'), throwsA(isA<Wenku8HttpException>()));
     expect(adapter.sent.length, 1);
+    expect(client.throttleTiming.pausedUntil, before);
     await client.getPage('https://x/b');
-    expect(adapter.sent[1].difference(adapter.sent[0]), lessThan(pause));
+    expect(adapter.sent.length, 2);
   });
 
   test('一次只发一个，后台间隔 1 秒，前台插队', () async {
     final (client, adapter) = make([200, 200, 200, 200]);
     final jobs = [for (final p in ['a', 'b', 'c']) runInBackground(() => client.getPage('https://x/$p'))];
-    await Future<void>.delayed(const Duration(milliseconds: 100)); // a 已发出，b、c 在排队
+    await adapter.firstSent.future;
     jobs.add(client.getPage('https://x/front'));
     await Future.wait(jobs);
     expect(adapter.paths.map((p) => p.split('/').last.split('?').first), ['a', 'front', 'b', 'c']);
     expect(adapter.maxActive, 1);
-    // 限速器从派发时（_last）算间隔，这里量的是请求到达适配器的时间，中间有几微秒的抖动，所以留 5 毫秒误差
-    expect(adapter.sent[3].difference(adapter.sent[2]), greaterThanOrEqualTo(const Duration(seconds: 1) - const Duration(milliseconds: 5)));
+    expect(adapter.sent[3].difference(adapter.sent[2]), greaterThanOrEqualTo(const Duration(seconds: 1)));
   });
 }

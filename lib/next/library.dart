@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show ValueNotifier;
+import 'package:flutter/foundation.dart' show ValueNotifier, mapEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
@@ -142,14 +142,51 @@ class LibraryStore {
 
   static bool contains(String aid) => _raw.containsKey(aid);
 
-  static Map? get(String aid) => _raw[aid] as Map?;
+  static const _patchPrefix = 'lib:bookPatch:';
+  static int _patchRevision = 0;
+  static bool isBookPatch(String key) => key.startsWith(_patchPrefix);
+
+  static const _revisionField = '_localBookRevision';
+
+  static Map? get(String aid) {
+    final base = _raw[aid] as Map?;
+    if (base == null) return null;
+    final patch = _box.get('$_patchPrefix$aid') as Map?;
+    if (patch != null && patch['base'] == base[_revisionField]) return patch['book'] as Map;
+    if (!base.containsKey(_revisionField)) return base;
+    return Map.of(base)..remove(_revisionField);
+  }
+
+  /// 备份和跨设备快照保持原有完整书架格式。热路径单书查询走 get。
+  static Map<String, Map> snapshot() => {for (final aid in aids()) aid: get(aid)!};
+
+  /// 基线内的版本和书籍属于同一个 Hive 帧。进程在写入新基线后、清理旧补丁前退出，旧补丁也不会遮住新基线。
+  static Future<void> putMerged(Map<String, Object?> values) async {
+    final books = values['lib:books'] as Map?;
+    if (books == null) return _box.putAll(values);
+    final consumed = <String, Map>{};
+    for (final aid in {...aids(), ...books.keys.cast<String>()}) {
+      final patch = _box.get('$_patchPrefix$aid') as Map?;
+      if (patch != null) consumed[aid] = patch;
+    }
+    if (consumed.isEmpty) return _box.putAll(values);
+    final versioned = Map.of(books);
+    for (final e in consumed.entries) {
+      final book = books[e.key] as Map?;
+      if (book != null) versioned[e.key] = {...book, _revisionField: ((e.value['base'] as int?) ?? 0) + 1};
+    }
+    await _box.putAll({...values, 'lib:books': versioned});
+    // 落盘过程中可能再次改名，只有同一份旧补丁可以回收。
+    final obsolete = [for (final e in consumed.entries) if (identical(_box.get('$_patchPrefix${e.key}'), e.value)) '$_patchPrefix${e.key}'];
+    if (obsolete.isNotEmpty) await _box.deleteAll(obsolete);
+  }
 
   /// 书架上这本书的显示名称：自己改过名就是改的名字，否则 [fallback]（不在书架上也是 [fallback]）
   static String shown(String aid, String fallback) => (get(aid)?['name'] as String?) ?? fallback;
 
   static Iterable<String> aids() => _raw.keys.cast<String>();
 
-  static Iterable<String> covers() => _raw.values.map((m) => ((m as Map)['img'] as String?) ?? '').where((e) => e.isNotEmpty);
+  static Iterable<String> covers() => aids().map((id) => (get(id)?['img'] as String?) ?? '').where((e) => e.isNotEmpty);
 
   /// 同步时被移出书架（别的设备删了、网站书架上没了），但本机在那之后还读过的书。主界面看到就提示一下，可以一键加回（[LibraryController.restore]）。
   static final removedElsewhere = ValueNotifier<List<LibBook>>(const []);
@@ -177,7 +214,6 @@ class LibraryState {
 class LibraryController extends Notifier<LibraryState> {
   // 同步合并完会重建这个 provider：放在实例上的话，新实例不知道旧实例还在推送，会同时推一遍
   static bool _syncing = false;
-  static String? _flushingAid;
   static int _bgPauseCount = 0;
   static Completer<void>? _bgResumeCompleter;
 
@@ -204,21 +240,54 @@ class LibraryController extends Notifier<LibraryState> {
   @override
   LibraryState build() => _load();
 
-  LibraryState _load() => LibraryState(
-    {for (final e in ((_box.get('lib:books') as Map?) ?? const {}).entries) e.key as String: LibBook.fromMap(e.value as Map)},
-    [for (final m in ((_box.get('lib:cats') as List?) ?? const []).cast<Map>()) LibCategory(m['id'] as String, m['name'] as String, (m['ts'] as int?) ?? 0)],
-  );
+  Object? _baseBooks, _baseCats;
+  int _seenRevision = -1;
 
-  // WebDAV 已写入 Hive、但还没通知重建 provider 时，本地修改也必须基于最新数据。
-  void _refresh() => state = _load();
+  void _rememberBase() {
+    _baseBooks = _box.get('lib:books');
+    _baseCats = _box.get('lib:cats');
+    _seenRevision = LibraryStore._patchRevision;
+  }
+
+  LibraryState _load() {
+    _rememberBase();
+    return LibraryState(
+      {for (final id in LibraryStore.aids()) id: LibBook.fromMap(LibraryStore.get(id)!)},
+      [for (final m in ((_baseCats as List?) ?? const []).cast<Map>()) LibCategory(m['id'] as String, m['name'] as String, (m['ts'] as int?) ?? 0)],
+    );
+  }
+
+  void _refresh() {
+    if (!identical(_baseBooks, _box.get('lib:books')) || !identical(_baseCats, _box.get('lib:cats')) || _seenRevision != LibraryStore._patchRevision) {
+      state = _load();
+    }
+  }
 
   Future<void> _save(Map<String, LibBook> books, [List<LibCategory>? cats]) async {
+    final booksChanged = !identical(books, state.books);
     state = LibraryState(books, cats ?? state.cats);
-    // Hive 在返回 Future 前就更新内存；书籍和分类一起提交，中间不 await，避免其他操作读到半份状态。
-    await _box.putAll({
-      'lib:books': {for (final b in books.values) b.aid: b.toMap()},
+    final saving = LibraryStore.putMerged({
+      if (booksChanged) 'lib:books': {for (final b in books.values) b.aid: b.toMap()},
       if (cats != null) 'lib:cats': [for (final c in cats) {'id': c.id, 'name': c.name, 'ts': c.ts}],
     });
+    _rememberBase();
+    await saving;
+  }
+
+  Future<void> _patch(Map<String, LibBook> changes) async {
+    if (changes.isEmpty) return;
+    state = LibraryState({...state.books, ...changes}, state.cats);
+    _seenRevision = ++LibraryStore._patchRevision;
+    try {
+      await _box.putAll({
+        for (final b in changes.values)
+          '${LibraryStore._patchPrefix}${b.aid}': {'base': (LibraryStore._raw[b.aid] as Map)[LibraryStore._revisionField], 'book': b.toMap()},
+      });
+    } catch (_) {
+      LibraryStore._patchRevision++;
+      if (ref.mounted) _refresh();
+      rethrow;
+    }
   }
 
   Map<String, Map> _ops() => ((_box.get('lib:ops') as Map?) ?? const {}).map((k, v) => MapEntry(k as String, Map.from(v as Map)));
@@ -228,8 +297,10 @@ class LibraryController extends Notifier<LibraryState> {
   /// Hive 在返回前就更新了内存，调用后可以直接读 [_ops]。
   Future<void> _claimOps(String? uid) {
     if (uid == null || _box.get('lib:opsFor') == uid) return Future<void>.value();
-    final owner = _box.get('lib:imported');
-    return Future.wait([if (owner != null && owner != uid) _box.delete('lib:ops'), _box.put('lib:opsFor', uid)]);
+    // 老版本无 opsFor 时队列跟随上次导入账号；两者皆空才是首次登录的游客队列。
+    final owner = _box.get('lib:opsFor') ?? _box.get('lib:imported');
+    // Hive 可在两个帧之间中断：先清旧队列，再交接归属。
+    return _box.putAll({if (owner != null && owner != uid) 'lib:ops': <String, Map>{}, 'lib:opsFor': uid});
   }
 
   String? get _uid => switch (ref.read(sessionProvider)) {
@@ -241,11 +312,12 @@ class LibraryController extends Notifier<LibraryState> {
   /// 移出又加回时返回原来的 bid（书还用它），否则返回 null。
   String? _enqueue(Map<String, Map> ops, String aid, Map op) {
     final prev = ops.remove(aid);
-    if (_flushingAid == aid || prev == null || prev['op'] == op['op']) {
-      ops[aid] = op;
-      return null;
+    // 没有 phase 的旧操作也可能已经发出；只有明确还没发过的一对相反操作才抵消。
+    if (prev != null && prev['op'] != op['op'] && prev['phase'] == 'queued') {
+      return prev['op'] == 'remove' ? prev['bid'] as String? : null;
     }
-    return prev['op'] == 'remove' && op['op'] == 'add' ? prev['bid'] as String? : null;
+    ops[aid] = {...op, 'phase': prev == null || prev['phase'] == 'queued' ? 'queued' : 'verify'};
+    return null;
   }
 
   Future<void> _queue(String aid, Map op) async {
@@ -295,10 +367,14 @@ class LibraryController extends Notifier<LibraryState> {
     if (back.isEmpty) return;
     // 不走 [_queue]：同步排的「移出」要直接换成「加入」，不能当成本机加了又移、互相抵消（网站上可能早就移出了）
     final claiming = _claimOps(_uid);
+    final ops = _ops();
+    for (final b in back) {
+      ops[b.aid] = {'op': 'add', 'phase': ops.containsKey(b.aid) ? 'verify' : 'queued'};
+    }
     await Future.wait([
       claiming,
       _save({...state.books, for (final b in back) b.aid: b}),
-      _box.put('lib:ops', {..._ops(), for (final b in back) b.aid: {'op': 'add'}}),
+      _box.put('lib:ops', ops),
     ]);
     unawaited(_push());
   }
@@ -310,7 +386,7 @@ class LibraryController extends Notifier<LibraryState> {
     if (b == null) return;
     final n = name?.trim();
     final now = DateTime.now().millisecondsSinceEpoch;
-    await _save({...state.books, aid: b.withName(n == null || n.isEmpty || n == b.title ? null : n, ts: now)});
+    await _patch({aid: b.withName(n == null || n.isEmpty || n == b.title ? null : n, ts: now)});
   }
 
   Future<void> setCats(Iterable<String> aids, List<String> cats) {
@@ -325,7 +401,7 @@ class LibraryController extends Notifier<LibraryState> {
     final b = state.books[aid];
     if (b == null) return;
     final next = b.copyWith(title: title, img: img.isEmpty ? null : img, done: status.contains('完'));
-    if (next.title != b.title || next.img != b.img || next.done != b.done) await _save({...state.books, aid: next});
+    if (next.title != b.title || next.img != b.img || next.done != b.done) await _patch({aid: next});
   }
 
   Future<void> addCategory(String name) {
@@ -378,7 +454,7 @@ class LibraryController extends Notifier<LibraryState> {
     if (!ref.mounted || !_online || _syncing) return;
     final uid = (ref.read(sessionProvider) as SessionLoggedIn).user.uid;
     // 新账号先拉书架建立自己的绑定，不能把旧账号的队列和 bid 发给它。
-    if (_box.get('lib:imported') != uid) return;
+    if (_box.get('lib:imported') != uid || _box.get('lib:opsFor') != uid) return;
     _syncing = true;
     try {
       await _flush(ref.read(apiProvider), null, uid);
@@ -390,50 +466,53 @@ class LibraryController extends Notifier<LibraryState> {
   /// 推送排队的操作。[remote] 不为空时据此跳过网站上已经是那样的、补上缺的 bid，并把结果写回 [remote]。
   /// 加入被网站明确拒绝（例如书架满了）：书只留在本地；删除失败、登录失效或网络问题：保留操作，下次重试。
   Future<String?> _flush(Api api, Map<String, RemoteBook>? remote, String uid, {bool complete = true}) async {
-    final done = <String, Object?>{}; // 处理完的 aid → 当时的操作
-    String? error;
-    try {
-      for (final MapEntry(key: aid, value: op) in _ops().entries) {
-        if (!_sameAccount(uid)) return null;
-        _flushingAid = aid;
-        try {
-          if (op['op'] == 'add') {
-            if (remote == null || !remote.containsKey(aid)) await api.addToBookshelf(aid);
-          } else {
-            if (!complete && remote != null && !remote.containsKey(aid)) continue; // 增量拉取不能确认这本书已经删除
-            final bid = remote?[aid]?.bid ?? op['bid'] as String?;
-            if (bid == null) {
-              if (remote == null) continue; // 不知道 bid：等下次拉到网站书架再说
-            } else if (remote == null || remote.containsKey(aid)) {
-              await api.removeFromBookshelf(bid);
+    bool ownsQueue() => _sameAccount(uid) && _box.get('lib:opsFor') == uid;
+    Map? currentOp(String aid) => (_box.get('lib:ops') as Map?)?[aid] as Map?;
+    for (final aid in _ops().keys) {
+      if (!ownsQueue()) return null;
+      var op = currentOp(aid);
+      if (op == null) continue; // 处理前面的请求时，用户可能已撤销这一步。
+      final adding = op['op'] == 'add';
+      final seen = remote?.containsKey(aid) ?? false;
+      final bid = remote?[aid]?.bid ?? op['bid'] as String?;
+      if (remote == null && op['phase'] != 'queued') continue; // 上次结果未知，等拉到网站当前状态再决定。
+      if (remote == null && !adding && bid == null) continue;
+      if (remote != null && !complete && !seen && (!adding || op['phase'] != 'queued')) continue;
+      final send = remote == null || adding != seen;
+      try {
+        if (send) {
+          if (op['phase'] == 'queued') {
+            op = {...op, 'phase': 'sent'};
+            await _box.put('lib:ops', {..._ops(), aid: op});
+            if (!ownsQueue()) return null;
+            if (!mapEquals(op, currentOp(aid))) continue;
+          }
+          if (adding) {
+            await api.addToBookshelf(aid);
+            if (ownsQueue() && mapEquals(op, currentOp(aid))) {
+              // 此次创建尚未取得新 bid。否则整库对账可能把上次删除遗留的旧绑定当成刚被移除。
+              _refresh();
+              final book = state.books[aid];
+              if (book?.bid != null) await _patch({aid: book!.withoutBid()});
             }
+          } else {
+            await api.removeFromBookshelf(bid!);
             remote?.remove(aid);
           }
-          if (!_sameAccount(uid)) return null;
-          done[aid] = op['op'];
-        } on Wenku8ActionRejectedException catch (e) {
-          if (op['op'] == 'add') {
-            done[aid] = op['op'];
-            LibraryStore.syncNotice.value = '网站书架已满或拒绝添加（${e.message}），新加的书已保存在本机书架';
-          } else {
-            error = e.toString();
-            break;
-          }
-        } catch (e) {
-          error = e.toString();
-          break;
         }
+      } on Wenku8ActionRejectedException catch (e) {
+        if (!adding || !_shelfFull.hasMatch(e.message)) return e.toString();
+        if (ownsQueue() && mapEquals(op, currentOp(aid))) LibraryStore.syncNotice.value = '网站书架已满（${e.message}），新加的书已保存在本机书架';
+      } catch (e) {
+        return e.toString();
       }
-    } finally {
-      _flushingAid = null;
+      if (!ownsQueue()) return null;
+      if (mapEquals(op, currentOp(aid))) await _box.put('lib:ops', _ops()..remove(aid));
     }
-    // 推送期间用户可能又加 / 移了书：重新读一遍，只去掉处理过且没变的
-    if (!_sameAccount(uid)) return null;
-    final ops = _ops()..removeWhere((aid, op) => done.containsKey(aid) && done[aid] == op['op']);
-    await _box.put('lib:ops', ops);
-    return error;
+    return null;
   }
 
+  static final _shelfFull = RegExp(r'(书架|書架|藏书|藏書)(已经|已經|已)?[满滿]|(藏书|藏書|收藏)(数[量目]?|數[量目]?)[已經经]*(达到|達到|超过|超過)(了)?(上限|限制)');
   static const _allShelves = [0, 1, 2, 3, 4, 5];
 
   List<int> _shelvesForSync(String uid, {required bool fullScan}) {
@@ -482,8 +561,8 @@ class LibraryController extends Notifier<LibraryState> {
         }
         if (i + 1 == shelvesToScan.length && shelvesToScan.length < _allShelves.length) {
           final missingBook = state.books.values.any((book) => book.bid != null && !remote.containsKey(book.aid));
-          final missingRemoval = _ops().entries.any((entry) => entry.value['op'] == 'remove' && !remote.containsKey(entry.key));
-          if (missingBook || missingRemoval) shelvesToScan.addAll(_allShelves.where((id) => !shelvesToScan.contains(id)));
+          final missingOperation = _ops().entries.any((entry) => !remote.containsKey(entry.key) && (entry.value['op'] == 'remove' || entry.value['phase'] != 'queued'));
+          if (missingBook || missingOperation) shelvesToScan.addAll(_allShelves.where((id) => !shelvesToScan.contains(id)));
         }
       }
       final complete = shelvesToScan.length == _allShelves.length;
@@ -531,19 +610,17 @@ class LibraryController extends Notifier<LibraryState> {
     Future<void> flushPending() async {
       if (pending.isEmpty || !ref.mounted) return;
       _refresh();
-      final next = {...state.books};
-      var changed = false;
+      final changed = <String, LibBook>{};
       for (final MapEntry(key: aid, value: d) in pending.entries) {
-        final b = next[aid];
+        final b = state.books[aid];
         if (b == null) continue;
         final u = b.copyWith(title: d.title, img: d.img.isEmpty ? null : d.img, done: d.status.contains('完'));
         if (u.title != b.title || u.img != b.img || u.done != b.done) {
-          next[aid] = u;
-          changed = true;
+          changed[aid] = u;
         }
       }
       pending.clear();
-      if (changed) await _save(next);
+      await _patch(changed);
     }
 
     try {

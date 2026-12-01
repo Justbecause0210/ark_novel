@@ -22,7 +22,7 @@ import '../theme.dart';
 import '../volume_covers.dart';
 import '../volumes.dart' show Vol, Volumes, volumeMetaChangesProvider;
 import '../widgets.dart';
-import 'stats_page.dart' show charsPerMinute;
+import 'stats_page.dart' show ReadingSpeed;
 
 const _gold = Color(0xFFFFC53D);
 
@@ -136,36 +136,37 @@ class YearlySummary {
     final stats = ReadingStatsView();
     final perDay = stats.perDay();
     final perBook = stats.perBook();
-    final chapterBooks = stats.chapterBooks().toList();
-    final chapterSecondsByBook = <String, Map<String, Map<String, int>>>{
-      for (final aid in chapterBooks) aid: stats.chapterSeconds(aid),
-    };
-    final allAids = {...perBook.keys, ...chapterBooks};
-    final fallbackBookDays = <String, List<String>>{
-      for (final aid in allAids) aid: stats.bookDays(aid),
-    };
-    final doneVolumes = <(String, int, String, int)>[
-      for (final e in Volumes.allDone()) (e.$1, e.$2, e.$3.title, e.$4),
-    ];
+    final allAids = perBook.keys.toSet();
+    final totals = _AnnualBooks(year);
+    final speed = ReadingSpeed();
     final hasCache = Hive.isBoxOpen('chapter_index');
-    final cpm = charsPerMinute([
-      for (final aid in chapterBooks)
-        for (final e in chapterSecondsByBook[aid]!.entries)
-          if (ReadState.isRead(aid, e.key))
-            if ((hasCache ? ChapterCache.length(aid, e.key) : null) case final n?)
-              (n, e.value.values.fold(0, (a, b) => a + b)),
-    ]);
-    return buildYearlySummary(
+    for (final aid in stats.chapterBooks()) {
+      allAids.add(aid);
+      final chapters = stats.chapterSeconds(aid);
+      totals.add(aid, chapters);
+      if (!hasCache) continue;
+      final read = ReadState.readView(aid);
+      for (final e in chapters.entries) {
+        if (!read.contains(e.key)) continue;
+        final n = ChapterCache.length(aid, e.key);
+        if (n != null) speed.add(n, e.value.values.fold(0, (a, b) => a + b));
+      }
+    }
+    final doneVolumes = [
+      for (final e in Volumes.allDone())
+        if (DateTime.fromMillisecondsSinceEpoch(e.$4).year == year) (e.$1, e.$2, e.$3.title, e.$4),
+    ];
+    return _buildYearlySummary(
       year: year,
       perDay: perDay,
-      chapterSecondsByBook: chapterSecondsByBook,
+      totals: totals,
       doneVolumes: doneVolumes,
       bookInfoOf: stats.info,
       bookRatingOf: ReadState.rating,
       volumeRatingOf: Volumes.rating,
       fallbackPerBook: perBook,
-      fallbackBookDays: fallbackBookDays,
-      charsPerMinute: cpm,
+      fallbackBookDays: allAids.map((aid) => MapEntry(aid, stats.bookDays(aid))),
+      charsPerMinute: speed.value,
     );
   }
 }
@@ -211,6 +212,53 @@ YearlySummary buildYearlySummary({
   required int Function(String aid, String volTitle) volumeRatingOf,
   Map<String, int> fallbackPerBook = const {},
   Map<String, List<String>> fallbackBookDays = const {},
+  int? charsPerMinute,
+}) {
+  final totals = _AnnualBooks(year);
+  for (final book in chapterSecondsByBook.entries) {
+    totals.add(book.key, book.value);
+  }
+  return _buildYearlySummary(
+    year: year,
+    perDay: perDay,
+    totals: totals,
+    doneVolumes: doneVolumes,
+    bookInfoOf: bookInfoOf,
+    bookRatingOf: bookRatingOf,
+    volumeRatingOf: volumeRatingOf,
+    fallbackPerBook: fallbackPerBook,
+    fallbackBookDays: fallbackBookDays.entries,
+    charsPerMinute: charsPerMinute,
+  );
+}
+
+class _AnnualBooks {
+  _AnnualBooks(int year) : prefix = '$year-';
+  final String prefix;
+  final seconds = <String, int>{};
+  final days = <String, Set<String>>{};
+
+  void add(String aid, Map<String, Map<String, int>> chapters) {
+    for (final dates in chapters.values) {
+      for (final e in dates.entries) {
+        if (!e.key.startsWith(prefix) || e.value <= 0) continue;
+        seconds[aid] = (seconds[aid] ?? 0) + e.value;
+        (days[aid] ??= {}).add(e.key);
+      }
+    }
+  }
+}
+
+YearlySummary _buildYearlySummary({
+  required int year,
+  required Map<String, int> perDay,
+  required _AnnualBooks totals,
+  required List<(String aid, int volIndex, String volTitle, int doneAtMs)> doneVolumes,
+  required ({String title, String author, String img}) Function(String aid) bookInfoOf,
+  required int Function(String aid) bookRatingOf,
+  required int Function(String aid, String volTitle) volumeRatingOf,
+  Map<String, int> fallbackPerBook = const {},
+  required Iterable<MapEntry<String, List<String>>> fallbackBookDays,
   int? charsPerMinute,
 }) {
   final prefix = '$year-';
@@ -261,27 +309,12 @@ YearlySummary buildYearlySummary({
   final yearDone = doneVolumes.where((e) => DateTime.fromMillisecondsSinceEpoch(e.$4).year == year).toList();
 
   // 按章节秒数汇总当年每本书的阅读时长与天数
-  final bookSec = <String, int>{};
-  final bookDays = <String, Set<String>>{};
-  for (final be in chapterSecondsByBook.entries) {
-    var sec = 0;
-    final days = <String>{};
-    for (final ch in be.value.values) {
-      for (final de in ch.entries) {
-        if (!de.key.startsWith(prefix) || de.value <= 0) continue;
-        sec += de.value;
-        days.add(de.key);
-      }
-    }
-    if (sec > 0) {
-      bookSec[be.key] = sec;
-      bookDays[be.key] = days;
-    }
-  }
+  final bookSec = totals.seconds;
+  final bookDays = totals.days;
 
   // 老数据回退：按章记时上线之前只有 bookDays 与 perBook，按该年天数占比估算
   final touchedAids = <String>{...bookSec.keys, for (final v in yearDone) v.$1};
-  for (final e in fallbackBookDays.entries) {
+  for (final e in fallbackBookDays) {
     final allDays = e.value;
     final inYear = allDays.where((d) => d.startsWith(prefix)).toSet();
     if (inYear.isEmpty) continue;
@@ -477,6 +510,16 @@ YearlySummary buildYearlySummary({
 }
 
 /// 年度阅读总结页（Wrapped）：杂志风长图视觉，支持切换年份与保存长图分享。
+double yearlyReportPixelRatio(Size size) {
+  const budget = 6 << 20;
+  final ratio = math.min(2.0, math.sqrt(budget / size.width / size.height));
+  final width = math.max(1, (size.width * ratio).ceil());
+  final height = math.max(1, (size.height * ratio).ceil());
+  if (width * height <= budget) return ratio;
+  if (width <= height && width <= budget) return (budget ~/ width) / size.height;
+  return (budget ~/ height) / size.width;
+}
+
 class YearlyReportPage extends ConsumerStatefulWidget {
   const YearlyReportPage({super.key, this.year});
 
@@ -534,11 +577,12 @@ class _YearlyReportPageState extends ConsumerState<YearlyReportPage> {
   }
 
   Future<void> _share(int year) async {
+    if (_capturing) return;
     try {
       setState(() => _capturing = true);
       await WidgetsBinding.instance.endOfFrame;
       final boundary = _shot.currentContext!.findRenderObject() as RenderRepaintBoundary;
-      final image = await boundary.toImage(pixelRatio: 2.0);
+      final image = await boundary.toImage(pixelRatio: yearlyReportPixelRatio(boundary.size));
       final Uint8List bytes;
       try {
         bytes = (await image.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
@@ -962,6 +1006,7 @@ class _YearlyReportPageState extends ConsumerState<YearlyReportPage> {
           title: years.length > 1
               ? PopupMenuButton<int>(
                   tooltip: hz(context, '切换年份'),
+                  enabled: !_capturing,
                   initialValue: _year,
                   onSelected: (y) => setState(() => _year = y),
                   itemBuilder: (_) => [for (final y in years) PopupMenuItem(value: y, child: Text('$y 年'))],
@@ -978,7 +1023,7 @@ class _YearlyReportPageState extends ConsumerState<YearlyReportPage> {
             IconButton(
               tooltip: hz(context, '保存为图片并分享'),
               icon: const Icon(Icons.ios_share),
-              onPressed: () => _share(_year),
+              onPressed: _capturing ? null : () => _share(_year),
             ),
           ],
         ),

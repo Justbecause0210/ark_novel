@@ -97,7 +97,7 @@ class _CacheBookPageState extends ConsumerState<CacheBookPage> {
                       const SizedBox(height: 12),
                       AppProgressBar(value: all.isEmpty ? 0 : cached / all.length, minHeight: 4, borderRadius: 2),
                       const SizedBox(height: 6),
-                      Text('已缓存 $cached/${all.length} 章 · ${ChapterCache.sizeLabel(widget.aid)}${running ? ' · 下载中' : ''}${task?.error != null ? ' · ${task!.error}' : ''}', style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+                      Text('已缓存正文 $cached/${all.length} 章 · ${ChapterCache.sizeLabel(widget.aid)}${running ? ' · 下载中' : ''}${task?.error != null ? ' · ${task!.error}' : ''}', style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
                     ],
                   ),
                 ),

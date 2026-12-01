@@ -6,18 +6,46 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import '../common/cancel_listener.dart';
+import '../data/wenku8/wenku8_client.dart';
+import '../models/common/wenku8_node.dart';
 import '../models/custom_exception.dart';
 
-Future<void> _tail = Future.value();
+int _loginCookieEpoch = 0;
+Future<void> _cookieWrites = Future.value();
 
-/// 相邻两次加载至少隔这么久：网页一页带出好几个请求，连着开会被 Cloudflare 限流成 Access denied
-const _gap = Duration(seconds: 1);
-
-Future<T> _enqueue<T>(Future<T> Function() run) {
-  final result = _tail.then((_) => run());
-  _tail = result.then<void>((_) {}, onError: (_) {}).then((_) => Future<void>.delayed(_gap));
+Future<void> _serializeWebLoginCookies(Future<void> Function() action) {
+  final result = _cookieWrites.then((_) => action());
+  _cookieWrites = result.then<void>((_) {}, onError: (_) {});
   return result;
 }
+
+class WebFetchQueue {
+  WebFetchQueue({this.gap = const Duration(seconds: 1), this.pluginTimeout = const Duration(seconds: 8)});
+  final Duration gap;
+  final Duration pluginTimeout;
+  Future<void> _tail = Future.value();
+
+  Future<T> enqueue<T>(Future<void> Function() prepare, Future<T> Function() load, CancelToken? token) {
+    var started = false;
+    final result = _tail.then((_) async {
+      if (token?.cancelError case final error?) throw error;
+      final ready = prepare().timeout(pluginTimeout);
+      await (token == null ? ready : waitWithCancel(ready, token));
+      if (token?.cancelError case final error?) throw error;
+      started = true;
+      return load();
+    });
+    _tail = result.then<void>((_) {}, onError: (_) {}).then((_) async {
+      if (started) await Future<void>.delayed(gap);
+    });
+    return token == null ? result : waitWithCancel(result, token);
+  }
+
+  Future<void> disposeView(Future<void> Function() dispose) => dispose().timeout(pluginTimeout);
+}
+
+final _queue = WebFetchQueue();
 
 /// App 自己的请求被 Cloudflare 拦下时，改用不显示的网页加载同一地址并取整页 HTML。
 /// 网页是真浏览器，Cloudflare 通常直接放行；请求前会把本地登录 cookie（`jieqi*`）同步进 WebView，避免切换节点或开 VPN 走兜底时丢登录态。
@@ -27,16 +55,29 @@ Future<String> webFetch(
   String? referer,
   String proxy = '',
   String? loginCookies,
+  CancelToken? cancelToken,
   Future<void> Function(String cookies, String? userAgent, String origin)? onSession,
-}) => _enqueue(() => _load(url, referer, proxy, loginCookies, onSession));
+}) {
+  final epoch = _loginCookieEpoch;
+  final token = cancelToken ?? challengeCancelToken;
+  return _queue.enqueue(() async {
+    if (!Wenku8Client.isTrustedLoginOrigin(Uri.parse(url))) throw const FormatException('登录来源不可信');
+    await applyWebViewProxy(proxy).timeout(_queue.pluginTimeout);
+    if (token?.cancelError case final error?) throw error;
+    if (epoch == _loginCookieEpoch) await syncWebViewLoginCookies(loginCookies, Wenku8Node.values.map((n) => n.node));
+  }, () => _load(url, referer, token, onSession), token);
+}
 
 /// 图片请求被 Cloudflare 拦下时，用不显示的网页过一次盾并取回图片字节；同时通过 [onSession] 把该图床的 `cf_clearance` 和 UA 带回给 Dio 并发下载。
-Future<Uint8List> webFetchImage(String url, {String? referer, String proxy = '', Future<void> Function(String cookies, String? userAgent, String origin)? onSession}) =>
-    _enqueue(() => _loadImage(url, referer, proxy, onSession));
+Future<Uint8List> webFetchImage(String url, {String? referer, String proxy = '', CancelToken? cancelToken,
+    Future<void> Function(String cookies, String? userAgent, String origin)? onSession}) {
+  final token = cancelToken ?? challengeCancelToken;
+  return _queue.enqueue(() => applyWebViewProxy(proxy), () => _loadImage(url, referer, token, onSession), token);
+}
 
 /// 将本地保存的登录 cookie（仅 `jieqi*`）同步写入系统 WebView 的 [CookieManager]，
 /// 避免用户只在一个线路登录过、切到另一线路或开 VPN 触发 WebView 兜底时因缺登录态被站点踢去 `login.php`。
-Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> origins) async {
+Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> origins, {CookieManager? manager}) => _serializeWebLoginCookies(() async {
   if (cookieHeader == null || cookieHeader.isEmpty || cookieHeader == 'preview') return;
   final pairs = <(String, String)>[];
   for (final raw in cookieHeader.split(';')) {
@@ -48,20 +89,39 @@ Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> orig
     pairs.add((name, trimmed.substring(eq + 1)));
   }
   if (pairs.isEmpty) return;
-  final cm = CookieManager.instance();
   final seen = <String>{};
   for (final origin in origins) {
     final uri = Uri.tryParse(origin);
-    if (uri == null || uri.host.isEmpty) continue;
-    final norm = 'https://${uri.host}/';
+    if (uri == null || !Wenku8Client.isTrustedLoginOrigin(uri)) continue;
+    final norm = '${uri.origin}/';
     if (!seen.add(norm)) continue;
     final webUri = WebUri(norm);
     for (final (name, value) in pairs) {
       try {
-        await cm.setCookie(url: webUri, name: name, value: value, path: '/', isSecure: true);
+        await (manager ?? CookieManager.instance()).setCookie(url: webUri, name: name, value: value, path: '/', isSecure: true).timeout(_queue.pluginTimeout);
+      } on TimeoutException {
+        rethrow;
       } catch (_) {}
     }
   }
+});
+
+Future<void> clearWebViewLoginCookies({CookieManager? manager}) {
+  ++_loginCookieEpoch;
+  return _serializeWebLoginCookies(() async {
+    final cm = manager ?? CookieManager.instance();
+    for (final node in Wenku8Node.values) {
+      final url = WebUri('${node.node}/');
+      for (final cookie in await cm.getCookies(url: url)) {
+        if (!cookie.name.startsWith('jieqi')) continue;
+        // Android 只返回名称和值，还要覆盖主域签发的登录字段。
+        final domains = cookie.domain == null ? <String?>{null, '.${url.host.substring(4)}'} : {cookie.domain};
+        for (final domain in domains) {
+          await cm.deleteCookie(url: url, name: cookie.name, path: cookie.path ?? '/', domain: domain);
+        }
+      }
+    }
+  });
 }
 
 /// WebView 的代理是整个进程共用的，跟着设置走：请求页面和网页的出口才一致，清空设置后也不会留着旧代理（只有 Android 支持）。
@@ -104,14 +164,12 @@ bool isEmptyShellHtml(String html) {
 Future<String> _load(
   String url,
   String? referer,
-  String proxy,
-  String? loginCookies,
+  CancelToken? token,
   Future<void> Function(String cookies, String? userAgent, String origin)? onSession,
 ) async {
-  await applyWebViewProxy(proxy);
-  final reqOrigin = _originOf(url, null);
-  await syncWebViewLoginCookies(loginCookies, [reqOrigin, 'https://www.wenku8.net', 'https://www.wenku8.cc']);
   final done = Completer<String>();
+  done.future.ignore(); // 插件可能在 run 返回前回报错误。
+  var active = true;
   var sawChallenge = false;
   var upgradingToHttps = false;
 
@@ -120,9 +178,14 @@ Future<String> _load(
     // 只要 HTML，不下图片，少发请求；拦截主站明文 HTTP 跳转并升级为 HTTPS，避免 Android ERR_CLEARTEXT_NOT_PERMITTED
     initialSettings: InAppWebViewSettings(blockNetworkImage: true, useShouldOverrideUrlLoading: true),
     shouldOverrideUrlLoading: (c, action) async {
+      if (!active || token?.isCancelled == true) return NavigationActionPolicy.CANCEL;
       final target = action.request.url;
       if (target == null || action.isForMainFrame == false) return NavigationActionPolicy.ALLOW;
       final upgraded = _upgradeMainSiteHttp(target);
+      if (!Wenku8Client.isTrustedLoginOrigin(upgraded ?? target)) {
+        if (!done.isCompleted) done.completeError(const FormatException('已拦截指向非可信站点的跳转'));
+        return NavigationActionPolicy.CANCEL;
+      }
       if (upgraded != null) {
         upgradingToHttps = true;
         await c.loadUrl(urlRequest: URLRequest(url: WebUri.uri(upgraded)));
@@ -132,11 +195,12 @@ Future<String> _load(
     },
     onLoadStop: (c, loadedUri) async {
       try {
-        if (loadedUri == null || loadedUri.toString() == 'about:blank') return;
+        if (!active || token?.isCancelled == true || loadedUri == null || loadedUri.toString() == 'about:blank') return;
         if (upgradingToHttps) {
           if (loadedUri.scheme == 'http') return;
           upgradingToHttps = false;
         }
+        if (!Wenku8Client.isTrustedLoginOrigin(loadedUri)) throw const FormatException('登录来源不可信');
         final title = await c.getTitle() ?? '';
         if (_isBlockedTitle(title)) {
           if (!done.isCompleted) done.completeError(Cloudflare403Exception(requestOptions: RequestOptions(path: url)));
@@ -146,17 +210,17 @@ Future<String> _load(
         sawChallenge = _isChallengeTitle(title) || await c.evaluateJavascript(source: _challengeDomQuery) == true;
         if (sawChallenge) return;
         final html = await c.evaluateJavascript(source: 'document.documentElement.outerHTML');
-        if (done.isCompleted) return;
+        if (!active || done.isCompleted) return;
         if (html is String) {
           // 取消旧跳转或首帧空白壳（<html><head></head><body></body></html>）不能当有效页面返回，否则调用方会静默解析出空列表
           if (isEmptyShellHtml(html)) return;
           if (onSession != null) {
             try {
-              final origin = _originOf(url, loadedUri);
+              final origin = loadedUri.origin;
               final list = await CookieManager.instance().getCookies(url: WebUri(origin));
               final cookies = list.map((e) => '${e.name}=${e.value}').join('; ');
               final ua = await c.evaluateJavascript(source: 'navigator.userAgent');
-              if (cookies.isNotEmpty) await onSession(cookies, ua is String ? ua : null, origin);
+              if (active && cookies.isNotEmpty && token?.isCancelled != true) await onSession(cookies, ua is String ? ua : null, origin);
             } catch (_) {}
           }
           if (!done.isCompleted) done.complete(html);
@@ -174,24 +238,28 @@ Future<String> _load(
   );
   try {
     await view.run().timeout(const Duration(seconds: 10));
-    return await done.future.timeout(const Duration(seconds: 20), onTimeout: () {
+    final loaded = done.future.timeout(const Duration(seconds: 20), onTimeout: () {
       if (sawChallenge) throw CloudflareChallengeException(requestOptions: RequestOptions(path: url));
       throw TimeoutException('网页加载超时');
     });
+    return await (token == null ? loaded : waitWithCancel(loaded, token));
   } finally {
-    await view.dispose();
+    active = false;
+    await _queue.disposeView(view.dispose);
   }
 }
 
-Future<Uint8List> _loadImage(String url, String? referer, String proxy, Future<void> Function(String cookies, String? userAgent, String origin)? onSession) async {
-  await applyWebViewProxy(proxy);
+Future<Uint8List> _loadImage(String url, String? referer, CancelToken? token, Future<void> Function(String cookies, String? userAgent, String origin)? onSession) async {
   final done = Completer<Uint8List>();
+  done.future.ignore(); // 插件可能在 run 返回前回报错误。
+  var active = true;
   var sawChallenge = false;
 
   final view = HeadlessInAppWebView(
     initialUrlRequest: URLRequest(url: WebUri(url), headers: referer == null ? null : {'Referer': referer}),
     onLoadStop: (c, loadedUri) async {
       try {
+        if (!active || token?.isCancelled == true) return;
         final title = await c.getTitle() ?? '';
         if (_isBlockedTitle(title)) {
           if (!done.isCompleted) done.completeError(Cloudflare403Exception(requestOptions: RequestOptions(path: url)));
@@ -216,13 +284,13 @@ Future<Uint8List> _loadImage(String url, String? referer, String proxy, Future<v
             return { b64: btoa(bin) };
           ''',
         );
-        if (done.isCompleted) return;
+        if (!active || done.isCompleted) return;
         if (onSession != null) {
           try {
             final list = await CookieManager.instance().getCookies(url: WebUri(origin));
             final cookies = list.map((e) => '${e.name}=${e.value}').join('; ');
             final ua = await c.evaluateJavascript(source: 'navigator.userAgent');
-            if (cookies.isNotEmpty) await onSession(cookies, ua is String ? ua : null, origin);
+            if (active && cookies.isNotEmpty && token?.isCancelled != true) await onSession(cookies, ua is String ? ua : null, origin);
           } catch (_) {}
         }
         final map = res?.value is Map ? Map<String, dynamic>.from(res!.value as Map) : null;
@@ -243,11 +311,13 @@ Future<Uint8List> _loadImage(String url, String? referer, String proxy, Future<v
   );
   try {
     await view.run().timeout(const Duration(seconds: 10));
-    return await done.future.timeout(const Duration(seconds: 20), onTimeout: () {
+    final loaded = done.future.timeout(const Duration(seconds: 20), onTimeout: () {
       if (sawChallenge) throw CloudflareChallengeException(requestOptions: RequestOptions(path: url));
       throw TimeoutException('网页加载超时');
     });
+    return await (token == null ? loaded : waitWithCancel(loaded, token));
   } finally {
-    await view.dispose();
+    active = false;
+    await _queue.disposeView(view.dispose);
   }
 }

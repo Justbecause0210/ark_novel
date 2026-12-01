@@ -136,15 +136,18 @@ void main() {
     for (var i = 0; i < 10; i++) {
       nav.autoScrollStep!(1);
     }
+    await t.pump();
     expect(offsets, [saved]);
     nav.autoScrollStep!(245);
     await t.pump();
     auto.pause();
+    await t.pump();
     expect(offsets, [saved, saved + 1]);
     auto.resume();
     nav.autoScrollStep!(245);
     await t.pump();
     auto.stop();
+    await t.pump();
     expect(offsets, [saved, saved + 1, saved + 2]);
     await t.drag(find.byType(CustomScrollView), const Offset(0, -300));
     await t.pumpAndSettle();

@@ -3,7 +3,7 @@ import 'dart:math' as math;
 
 import 'package:battery_plus/battery_plus.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show ValueListenable, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart' show ValueListenable, compute, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerPanZoomUpdateEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
@@ -31,7 +31,7 @@ import '../fonts.dart';
 import '../hant.dart';
 import '../highlights.dart';
 import '../history.dart';
-import '../image_cache.dart' show ImageStore, imageStoreProvider;
+import '../image_cache.dart' show ImageStore, imageStoreProvider, splitCrop;
 import '../incognito.dart';
 import '../library.dart' show LibraryController, LibraryStore;
 import '../main.dart' show enterCompactImageCache, evictInactiveImageCache, exitCompactImageCache;
@@ -65,6 +65,24 @@ import 'volume_done.dart';
 
 part 'page/reader_data.dart';
 part 'page/reader_overlays.dart';
+
+/// 仅记录当前窗口的需求。真正的活跃请求由 ImageStore 持有，在预取完成时自动摘除。
+class ReaderImageWindow {
+  (List<String>, List<String>?, List<String>?)? _chapters;
+  Set<String> _urls = {};
+
+  void update(ImageStore store, List<String> current, List<String>? prev, List<String>? next) {
+    final chapters = (current, prev, next);
+    if (chapters == _chapters) return;
+    _chapters = chapters;
+    final urls = {for (final raw in [...current, ...?next, ...?prev]) if (raw.isNotEmpty) splitCrop(raw).url.replaceFirst('http://', 'https://')};
+    final removed = _urls.difference(urls);
+    final added = urls.difference(_urls);
+    _urls = urls;
+    if (removed.isNotEmpty) store.cancelPrefetch(removed);
+    if (added.isNotEmpty) store.prefetch(added);
+  }
+}
 
 /// 阅读器：负责章节调度、进度、书签、键鼠与生命周期；
 /// 排版在 `paginator.dart`，正文显示在 `reader_body.dart`，仿真翻页在 `page_curl.dart`，
@@ -144,7 +162,26 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   final _nav = ReaderNav();
   late final ReaderTtsController _tts;
   late final ReaderAutoScrollController _autoScroll;
-  ReaderPaceSnapshot? _pace;
+  final _pace = ReaderPaceCache();
+  int _bookmarkPanel = 0;
+  List<CatVolume>? _catalogue;
+  List<CatChapter> _chapters = const [];
+  Map<String, int> _chapterIndex = const {};
+
+  void _useCatalogue(List<CatVolume>? catalogue) {
+    if (identical(_catalogue, catalogue)) return;
+    _catalogue = catalogue;
+    _chapters = catalogue?.expand((v) => v.chapters).toList() ?? const [];
+    _chapterIndex = {};
+    for (final (i, chapter) in _chapters.indexed) {
+      _chapterIndex.putIfAbsent(chapter.cid, () => i);
+    }
+  }
+
+  CatChapter? _chapterById(String cid) {
+    final index = _chapterIndex[cid];
+    return index == null ? null : _chapters[index];
+  }
   int _settingsTab = 0;
   ({String cid, int start, int end})? _searchFlash;
   Timer? _searchFlashTimer;
@@ -153,8 +190,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   final _preloadCancel = CancelToken();
   final _preloaded = <String>{};
   final _inFlightPrefetch = <String>{};
-  final _imagesQueued = <String>{}; // 已经把插图排进下载队列的章节
-  final _queuedImageUrls = <String>{}; // 退出阅读器时取消仍未开始的插图预取
+  final _imageWindow = ReaderImageWindow();
   ImageStore? _imageStore;
   VolumeCoverQueue? _coverQueue;
   bool _srPaused = false;
@@ -379,7 +415,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   Future<({String book, String chapter, String? cover})?> _resolveNoticeMeta() async {
     if (!mounted) return null;
     final novel = ref.read(readerNovelProvider(widget.aid)).value;
-    final chapter = novel?.catalogue.expand((v) => v.chapters).where((c) => c.cid == _cid).firstOrNull?.title ?? _chapterTitle;
+    final chapter = _chapterById(_cid)?.title ?? _chapterTitle;
     final img = novel?.detail.imgUrl ?? '';
     String? cover;
     try {
@@ -392,8 +428,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   Future<String?> _advanceTtsChapter() async {
     if (!mounted) return null;
     final prefs = ref.read(readerPrefsProvider);
-    final chapters = ref.read(readerNovelProvider(widget.aid)).value?.catalogue.expand((v) => v.chapters).toList() ?? const <CatChapter>[];
-    final next = _nextIn(chapters, chapters.indexWhere((c) => c.cid == _cid), prefs);
+    _useCatalogue(ref.read(readerNovelProvider(widget.aid)).value?.catalogue);
+    final chapters = _chapters;
+    final next = _nextIn(chapters, _chapterIndex[_cid] ?? -1, prefs);
     if (next == null) return null;
     _nextChapter = next;
     _go(next.cid, keepTts: true);
@@ -439,11 +476,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     _routeAnim?.removeStatusListener(_onRouteStatus);
     _routeAnim = null;
     if (!_preloadCancel.isCancelled) _preloadCancel.cancel('reader disposed');
-    if (!isWebPreview && _queuedImageUrls.isNotEmpty) {
-      try {
-        _imageStore?.cancelPrefetch(_queuedImageUrls);
-      } catch (_) {}
-    }
+    if (_imageStore case final store?) _imageWindow.update(store, const [], null, null);
     if (_compactCacheEntered) {
       _compactCacheEntered = false;
       exitCompactImageCache();
@@ -581,11 +614,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   void _go(String cid, {int offset = 0, bool keepTts = false, bool keepAutoScroll = false, int lead = 0, bool seamless = false}) {
     if (cid == _cid && offset == _offset) return;
     if (cid != _cid && ref.read(readerPrefsProvider).chapterToast) {
-      final t = ref.read(readerNovelProvider(widget.aid)).value?.catalogue.expand((v) => v.chapters).where((c) => c.cid == cid).firstOrNull?.title;
+      final t = _chapterById(cid)?.title;
       if (t != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t), duration: const Duration(seconds: 2)));
     }
     _flushStats(); // 离开这章前把时间记到这章
-    _pace = null;
     clearVolumeEtaCache();
     if (!keepTts && _tts.isSpeaking) _tts.stop();
     if (keepAutoScroll || _autoScroll.isStepping) {
@@ -601,10 +633,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (forward && !leavingLocked) _markRead();
     ReadingProgress.save(widget.aid, cid, offset == kToEnd ? 0 : offset);
     ReadingProgress.flush();
-    final order = ref.read(readerNovelProvider(widget.aid)).value?.catalogue.expand((v) => v.chapters).map((c) => c.cid).toList() ?? const <String>[];
     if (finished != null) WidgetsBinding.instance.addPostFrameCallback((_) => _celebrate(finished, hasNext: true));
     setState(() {
-      if (cid != _cid) _dir = order.indexOf(cid) >= order.indexOf(_cid) ? 1 : -1;
+      if (cid != _cid) _dir = (_chapterIndex[cid] ?? -1) >= (_chapterIndex[_cid] ?? -1) ? 1 : -1;
       _lead = lead;
       _seamless = seamless;
       _offset = offset == kToEnd ? 0 : offset;
@@ -648,7 +679,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
         duration: _seamless ? Duration.zero : (prefs.mode == 0 ? AppMotion.fast : AppMotion.standard),
         switchInCurve: AppMotion.decelerate,
         switchOutCurve: AppMotion.exit,
-        layoutBuilder: (current, previous) => Stack(fit: StackFit.expand, children: [...previous, ?current]),
+        layoutBuilder: (current, previous) => Stack(fit: StackFit.expand, children: [?previous.lastOrNull, ?current]),
         transitionBuilder: (c, a) {
           if (prefs.mode == 0) return FadeTransition(opacity: a, child: c);
           final incoming = c.key == ValueKey(_cid);
@@ -959,17 +990,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     }
   }
 
-  void _queueImages(String cid, List<String> images) {
-    if (images.isEmpty || isWebPreview || !_imagesQueued.add(cid)) return;
-    _queuedImageUrls.addAll(images);
-    Future.microtask(() {
-      if (!mounted) return;
-      final ImageStore store = _imageStore ?? ref.read(imageStoreProvider);
-      _imageStore = store;
-      store.prefetch(images);
-    });
-  }
-
   Widget _floatingBackButton(ReaderPalette palette, {required bool visible}) => _ReaderFloatingBackButton(palette: palette, visible: visible, onPressed: _leaveReader);
 
   Widget _loadingState(ReaderPalette palette, String title) => _ReaderLoadingView(
@@ -997,15 +1017,28 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     _syncVolumeKeys(prefs.volumeKeys);
     _applyChrome(prefs);
     final novel = ref.watch(readerNovelProvider(widget.aid)).value;
-    final chapters = novel?.catalogue.expand((v) => v.chapters).toList() ?? const <CatChapter>[];
-    final index = chapters.indexWhere((c) => c.cid == _cid);
+    _useCatalogue(novel?.catalogue);
+    final chapters = _chapters;
+    final index = _chapterIndex[_cid] ?? -1;
     final prev = index > 0 ? chapters[index - 1] : null;
     final next = _nextIn(chapters, index, prefs);
     _nextChapter = next;
     final content = ref.watch(chapterProvider((widget.aid, _cid)));
     // 插图章：一加载好就把整章的图排进下载队列，翻页时不用一张一张现取（网页预览不走图片缓存）
     final images = content.value?.images ?? const <String>[];
-    if (images.isNotEmpty) _queueImages(_cid, images);
+    if (!isWebPreview) {
+      List<String>? adjacentImages(CatChapter? chapter) {
+        if (chapter == null) return null;
+        final provider = chapterProvider((widget.aid, chapter.cid));
+        return ref.exists(provider) ? ref.read(provider).value?.images : null;
+      }
+      final before = adjacentImages(prev), after = adjacentImages(next);
+      if (_imageStore != null || images.isNotEmpty || before?.isNotEmpty == true || after?.isNotEmpty == true) {
+        final ImageStore store = _imageStore ?? ref.read(imageStoreProvider);
+        _imageStore = store;
+        _imageWindow.update(store, images, before, after);
+      }
+    }
 
     final appTheme = Theme.of(context);
     final basePalette = readerPaletteOf(prefs, appTheme.colorScheme);
@@ -1082,7 +1115,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                 currentChapterChars: content.value?.text.length ?? 0,
                 chapterFraction: frac,
                 volumeProgress: _volumeProgress(frac),
-                pace: _pace ??= ReaderPaceSnapshot.capture(),
+                pace: _pace.read(ReadingStats.changes.value, DateTime.now()),
               )
           : null,
     );
@@ -1788,6 +1821,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   String _bodyTitle(String t) => ref.read(readerPrefsProvider).hant ? Hant.loaded?.convert(t) ?? t : t;
 
   void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent) {
+    final panel = ++_bookmarkPanel;
     showReaderCatalogueSheet(
       context,
       aid: widget.aid,
@@ -1796,7 +1830,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       currentCid: _cid,
       palette: palette,
       accent: accent,
-      resolveBookmarkPage: (ctx, b) => bookmarkPage(ref, ctx, b.aid, b.cid, b.chapter, b.offset),
+      resolveBookmarkPage: (ctx, b) => bookmarkPage(ref, ctx, b.aid, b.cid, b.chapter, b.offset, panel: panel, panelActive: () => mounted && panel == _bookmarkPanel),
       onSelectChapter: (cid) {
         if (cid == _cid) return;
         _markBack();
@@ -1819,7 +1853,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       onHighlightsChanged: () {
         if (mounted) setState(() {});
       },
-    );
+    ).whenComplete(() {
+      if (panel == _bookmarkPanel) _bookmarkPanel++;
+    });
   }
 
   /// 点击正文高亮词：若绑定了人物词典词条优先弹出「角色浮窗底栏」，否则走原备注编辑逻辑。
