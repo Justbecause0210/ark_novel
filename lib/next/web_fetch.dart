@@ -6,7 +6,18 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import '../data/wenku8/wenku8_client.dart';
+import '../models/common/wenku8_node.dart';
 import '../models/custom_exception.dart';
+
+int _loginCookieEpoch = 0;
+Future<void> _cookieWrites = Future.value();
+
+Future<void> _serializeWebLoginCookies(Future<void> Function() action) {
+  final result = _cookieWrites.then((_) => action());
+  _cookieWrites = result.then<void>((_) {}, onError: (_) {});
+  return result;
+}
 
 Future<void> _tail = Future.value();
 
@@ -28,7 +39,10 @@ Future<String> webFetch(
   String proxy = '',
   String? loginCookies,
   Future<void> Function(String cookies, String? userAgent, String origin)? onSession,
-}) => _enqueue(() => _load(url, referer, proxy, loginCookies, onSession));
+}) {
+  final epoch = _loginCookieEpoch;
+  return _enqueue(() => _load(url, referer, proxy, loginCookies, epoch, onSession));
+}
 
 /// 图片请求被 Cloudflare 拦下时，用不显示的网页过一次盾并取回图片字节；同时通过 [onSession] 把该图床的 `cf_clearance` 和 UA 带回给 Dio 并发下载。
 Future<Uint8List> webFetchImage(String url, {String? referer, String proxy = '', Future<void> Function(String cookies, String? userAgent, String origin)? onSession}) =>
@@ -36,7 +50,7 @@ Future<Uint8List> webFetchImage(String url, {String? referer, String proxy = '',
 
 /// 将本地保存的登录 cookie（仅 `jieqi*`）同步写入系统 WebView 的 [CookieManager]，
 /// 避免用户只在一个线路登录过、切到另一线路或开 VPN 触发 WebView 兜底时因缺登录态被站点踢去 `login.php`。
-Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> origins) async {
+Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> origins, {CookieManager? manager}) => _serializeWebLoginCookies(() async {
   if (cookieHeader == null || cookieHeader.isEmpty || cookieHeader == 'preview') return;
   final pairs = <(String, String)>[];
   for (final raw in cookieHeader.split(';')) {
@@ -48,20 +62,37 @@ Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> orig
     pairs.add((name, trimmed.substring(eq + 1)));
   }
   if (pairs.isEmpty) return;
-  final cm = CookieManager.instance();
   final seen = <String>{};
   for (final origin in origins) {
     final uri = Uri.tryParse(origin);
-    if (uri == null || uri.host.isEmpty) continue;
-    final norm = 'https://${uri.host}/';
+    if (uri == null || !Wenku8Client.isTrustedLoginOrigin(uri)) continue;
+    final norm = '${uri.origin}/';
     if (!seen.add(norm)) continue;
     final webUri = WebUri(norm);
     for (final (name, value) in pairs) {
       try {
-        await cm.setCookie(url: webUri, name: name, value: value, path: '/', isSecure: true);
+        await (manager ?? CookieManager.instance()).setCookie(url: webUri, name: name, value: value, path: '/', isSecure: true);
       } catch (_) {}
     }
   }
+});
+
+Future<void> clearWebViewLoginCookies({CookieManager? manager}) {
+  ++_loginCookieEpoch;
+  return _serializeWebLoginCookies(() async {
+    final cm = manager ?? CookieManager.instance();
+    for (final node in Wenku8Node.values) {
+      final url = WebUri('${node.node}/');
+      for (final cookie in await cm.getCookies(url: url)) {
+        if (!cookie.name.startsWith('jieqi')) continue;
+        // Android 只返回名称和值，还要覆盖主域签发的登录字段。
+        final domains = cookie.domain == null ? <String?>{null, '.${url.host.substring(4)}'} : {cookie.domain};
+        for (final domain in domains) {
+          await cm.deleteCookie(url: url, name: cookie.name, path: cookie.path ?? '/', domain: domain);
+        }
+      }
+    }
+  });
 }
 
 /// WebView 的代理是整个进程共用的，跟着设置走：请求页面和网页的出口才一致，清空设置后也不会留着旧代理（只有 Android 支持）。
@@ -106,11 +137,12 @@ Future<String> _load(
   String? referer,
   String proxy,
   String? loginCookies,
+  int epoch,
   Future<void> Function(String cookies, String? userAgent, String origin)? onSession,
 ) async {
+  if (!Wenku8Client.isTrustedLoginOrigin(Uri.parse(url))) throw const FormatException('登录来源不可信');
   await applyWebViewProxy(proxy);
-  final reqOrigin = _originOf(url, null);
-  await syncWebViewLoginCookies(loginCookies, [reqOrigin, 'https://www.wenku8.net', 'https://www.wenku8.cc']);
+  if (epoch == _loginCookieEpoch) await syncWebViewLoginCookies(loginCookies, Wenku8Node.values.map((n) => n.node));
   final done = Completer<String>();
   var sawChallenge = false;
   var upgradingToHttps = false;
@@ -123,6 +155,10 @@ Future<String> _load(
       final target = action.request.url;
       if (target == null || action.isForMainFrame == false) return NavigationActionPolicy.ALLOW;
       final upgraded = _upgradeMainSiteHttp(target);
+      if (!Wenku8Client.isTrustedLoginOrigin(upgraded ?? target)) {
+        if (!done.isCompleted) done.completeError(const FormatException('已拦截指向非可信站点的跳转'));
+        return NavigationActionPolicy.CANCEL;
+      }
       if (upgraded != null) {
         upgradingToHttps = true;
         await c.loadUrl(urlRequest: URLRequest(url: WebUri.uri(upgraded)));
@@ -137,6 +173,7 @@ Future<String> _load(
           if (loadedUri.scheme == 'http') return;
           upgradingToHttps = false;
         }
+        if (!Wenku8Client.isTrustedLoginOrigin(loadedUri)) throw const FormatException('登录来源不可信');
         final title = await c.getTitle() ?? '';
         if (_isBlockedTitle(title)) {
           if (!done.isCompleted) done.completeError(Cloudflare403Exception(requestOptions: RequestOptions(path: url)));
@@ -152,7 +189,7 @@ Future<String> _load(
           if (isEmptyShellHtml(html)) return;
           if (onSession != null) {
             try {
-              final origin = _originOf(url, loadedUri);
+              final origin = loadedUri.origin;
               final list = await CookieManager.instance().getCookies(url: WebUri(origin));
               final cookies = list.map((e) => '${e.name}=${e.value}').join('; ');
               final ua = await c.evaluateJavascript(source: 'navigator.userAgent');

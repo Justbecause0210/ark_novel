@@ -99,6 +99,23 @@ void main() {
       await expectLater(client.getPage('https://www.wenku8.cc/index.php'), throwsA(isA<Wenku8HttpException>().having((e) => e.status, 'status', 403)));
     });
 
+    test('确认请求再次遇到挑战后返回原登录页，释放门闩并放行下一请求', () async {
+      const origin = 'https://www.wenku8.cc';
+      const login = '<form action="login.php"></form>';
+      final adapter = _CallbackAdapter((options, _) async => options.uri.path == '/next'
+          ? _gbk('ok')
+          : _gbk('challenge', status: 403, headers: {'cf-mitigated': ['challenge']}));
+      final client = Wenku8Client(
+        baseUrl: () => origin, charset: () => CharsetType.gbk, headers: const {}, dio: Dio()..httpClientAdapter = adapter,
+        challengeFallback: (_, {referer}) async => login, shouldRetryAfterFallback: (html) => html == login,
+      );
+      expect(await client.getPage('$origin/user').timeout(const Duration(seconds: 3)), login);
+      expect(client.activeChallengeCount, 0);
+      expect(await client.getPage('$origin/next').timeout(const Duration(seconds: 3)), 'ok');
+      expect(adapter.requests.map((r) => r.extra['cfFallback']), [true, false, true]);
+      expect(client.activeChallengeCount, 0);
+    });
+
     test('单域名单飞 CF 协调：并发 3 条请求撞 403 仅拉起 1 次 challengeFallback，其余直接走 Dio 重试成功', () async {
       var cleared = false;
       var fallbackCalls = 0;

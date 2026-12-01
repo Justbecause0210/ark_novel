@@ -4,9 +4,12 @@ import 'dart:io';
 import 'package:ark_novel/data/wenku8/wenku8_client.dart';
 import 'package:ark_novel/data/wenku8/wenku8_parser.dart';
 import 'package:ark_novel/models/common/charset_type.dart';
+import 'package:ark_novel/models/user_info.dart';
+import 'package:ark_novel/data/wenku8/wenku8_exceptions.dart';
 import 'package:ark_novel/models/common/wenku8_node.dart';
 import 'package:ark_novel/next/app.dart';
 import 'package:ark_novel/next/backup.dart';
+import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/env.dart';
 import 'package:ark_novel/next/data.dart';
 import 'package:enough_convert/enough_convert.dart';
@@ -25,6 +28,30 @@ class _Blocked implements HttpClientAdapter {
 
   @override
   void close({bool force = false}) {}
+}
+
+class _PendingPruneStore extends Fake implements SessionStore {
+  final started = Completer<void>();
+  final pending = Completer<int>();
+
+  @override
+  Future<int> pruneExpiredCfCookies({Duration maxAge = SessionStore.cfClearanceMaxAge, int? nowMs, bool Function()? active}) {
+    if (!started.isCompleted) started.complete();
+    return pending.future;
+  }
+
+  @override
+  String? cookie = 'jieqiUserInfo=old';
+  @override
+  UserInfo? cachedUser;
+  @override
+  Wenku8Node get node => Wenku8Node.wwwWenku8Net;
+  @override
+  Future<void> setCookie(String? value) async => cookie = value;
+  @override
+  Future<void> setCachedUser(UserInfo? value) async => cachedUser = value;
+  @override
+  String? cfCookie(String host) => null;
 }
 
 void main() {
@@ -68,6 +95,93 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
   }
+
+  for (final action in ['异常', '超时', '进入本地书架', '切换账号']) {
+    test('本地 Cookie 恢复期间$action：释放等待者且丢弃迟到结果', () async {
+      final store = _PendingPruneStore();
+      if (action == '异常') store.cachedUser = Wenku8Parser.userInfo(userPage);
+      final requests = <Uri>[];
+      final client = Wenku8Client(
+        baseUrl: () => store.node.node, charset: () => CharsetType.gbk, headers: const {},
+        dio: Dio()..httpClientAdapter = _FnAdapter((o) {
+          requests.add(o.uri);
+          return ResponseBody.fromBytes(const GbkCodec(allowInvalid: true).encode(userPage), 200);
+        }),
+      );
+      final c = ProviderContainer(overrides: [
+        sessionStoreProvider.overrideWithValue(store), wenku8ClientProvider.overrideWithValue(client),
+        sharedHttpAdapterProvider.overrideWithValue(client.dio.httpClientAdapter),
+      ]);
+      addTearDown(c.dispose);
+      late void Function() expire;
+      final auth = runZoned(() => c.read(sessionProvider.notifier), zoneSpecification: ZoneSpecification(createTimer: (self, parent, zone, duration, callback) {
+        if (duration == const Duration(seconds: 15)) expire = zone.bindCallback(callback);
+        return parent.createTimer(zone, duration, callback);
+      }));
+      await store.started.future;
+      if (action != '异常') expect(c.read(sessionProvider), isA<SessionChecking>());
+      if (action == '切换账号') {
+        await auth.loginWithCookie('jieqiUserInfo=new');
+        store.pending.completeError(StateError('旧恢复失败'));
+        await Future<void>.delayed(Duration.zero);
+        final user = (c.read(sessionProvider) as SessionLoggedIn).user;
+        expect((await auth.shelfSession(user.uid)).isCancelled, false);
+        expect(store.cookie, 'jieqiUserInfo=new');
+        expect(requests.map((r) => r.path), ['/userdetail.php']);
+        return;
+      }
+      final write = expectLater(c.read(apiProvider).addToBookshelf('9'), throwsA(isA<Wenku8UnexpectedPageException>()));
+      if (action == '异常') {
+        store.pending.completeError(StateError('本地读取失败'));
+      } else if (action == '超时') {
+        expire();
+      } else {
+        auth.enterLocalShelf();
+      }
+      await auth.ready.timeout(const Duration(seconds: 2));
+      await write;
+      if (action == '异常') {
+        expect(c.read(sessionProvider), isA<SessionLoggedIn>().having((s) => s.offline, 'offline', true));
+      } else {
+        expect(c.read(sessionProvider), isA<SessionLoggedOut>());
+        store.pending.complete(0);
+        await Future<void>.delayed(Duration.zero);
+        expect(c.read(sessionProvider), isA<SessionLoggedOut>());
+      }
+      expect(store.cookie, 'jieqiUserInfo=old');
+      expect(requests, isEmpty);
+    });
+  }
+
+  test('跨镜像登录按实际来源保存验证字段，退出等待 WebView 清理完成', () async {
+    const net = 'https://www.wenku8.net', cc = 'https://www.wenku8.cc';
+    final store = await SessionStore.open();
+    await ChapterCache.open();
+    await store.setNode(Wenku8Node.wwwWenku8Net);
+    await store.setCookie(null);
+    await store.setCfCookie(net, null);
+    final client = Wenku8Client(baseUrl: () => net, charset: () => CharsetType.gbk, headers: const {},
+      dio: Dio()..httpClientAdapter = _FnAdapter((_) => ResponseBody.fromBytes(const GbkCodec(allowInvalid: true).encode(userPage), 200)));
+    final started = Completer<void>(), cleaned = Completer<void>();
+    final c = ProviderContainer(overrides: [
+      sessionStoreProvider.overrideWithValue(store), wenku8ClientProvider.overrideWithValue(client),
+      clearWebLoginCookiesProvider.overrideWithValue(() async { started.complete(); await cleaned.future; }),
+    ]);
+    addTearDown(c.dispose);
+    final auth = c.read(sessionProvider.notifier);
+    await auth.ready;
+    await auth.loginWithCookie('jieqiUserInfo=new;cf_clearance=mirror', origin: cc);
+    expect(store.cfCookie(cc), 'cf_clearance=mirror');
+    expect(store.cfCookie(net), isNull);
+    final logout = auth.logout();
+    await started.future.timeout(const Duration(seconds: 3));
+    cleaned.complete();
+    await logout;
+    expect(store.cookie, isNull);
+    expect(await client.exportCookies(cc), {'cf_clearance': 'mirror'});
+    expect(await client.exportCookies(net), isEmpty);
+    expect(c.read(sessionProvider), isA<SessionLoggedOut>());
+  });
 
   test('确认登录途中走网页兜底：拿到用户页后不能停在检查中', () async {
     final (c, _) = await start(userPage, swapCookies: true);
