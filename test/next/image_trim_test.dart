@@ -50,6 +50,80 @@ class _FakeAdapter implements HttpClientAdapter {
 }
 
 void main() {
+  test('缩略图排队期间不请求原图，取消后同地址重新排队只读取一次', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final dir = await Directory.systemTemp.createTemp('thumb_slots');
+    addTearDown(() => dir.delete(recursive: true));
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
+    final bothStarted = Completer<void>(), release = Completer<void>();
+    var started = 0;
+    final net = _FakeAdapter((o) async {
+      if (++started == 2) bothStarted.complete();
+      await release.future;
+      return ResponseBody.fromBytes(_jpeg(1), 200);
+    });
+    final c = ProviderContainer(overrides: [imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net)]);
+    addTearDown(c.dispose);
+    final store = c.read(imageStoreProvider);
+    const base = 'https://img.example/';
+    final first = store.loadThumb('${base}1'), second = store.loadThumb('${base}2');
+    await bothStarted.future;
+    final stale = expectLater(store.loadThumb('${base}3'), throwsA(isA<ImageCancelled>()));
+    store.cancelThumb('${base}3');
+    final retry = store.loadThumb('${base}3');
+    final dropped = expectLater(store.loadThumb('${base}4'), throwsA(isA<ImageCancelled>()));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    store.cancelThumb('${base}4');
+    expect(net.urls.length, 2);
+    release.complete();
+    await Future.wait([first, second, retry]);
+    await stale;
+    await dropped;
+    expect(net.urls.skip(2), ['${base}3']);
+  });
+
+  test('原图压缩最多同时解码两张，失败后归还槽位', () async {
+    final release = Completer<ui.Size>();
+    var started = 0;
+    final tasks = [for (var i = 0; i < 5; i++) shrinkImage(Uint8List(160 << 10), sizeOf: (_) {
+      started++;
+      return release.future;
+    })];
+    await Future<void>.delayed(Duration.zero);
+    expect(started, 2);
+    release.completeError(StateError('invalid'));
+    await Future.wait(tasks);
+    expect(started, 5);
+  });
+
+  test('404 和 410 只重建状态码，负缓存丢弃响应与大字节体', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final dir = await Directory.systemTemp.createTemp('image_negative');
+    addTearDown(() => dir.delete(recursive: true));
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
+    final net = _FakeAdapter((o) async => ResponseBody.fromBytes(Uint8List(1 << 20), int.parse(o.uri.pathSegments.last)));
+    final c = ProviderContainer(overrides: [imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net)]);
+    addTearDown(c.dispose);
+    for (final status in [404, 410]) {
+      final url = 'https://img.example/$status';
+      Future<Response?> response() async {
+        try {
+          await c.read(imageStoreProvider).load(url);
+          fail('expected HTTP failure');
+        } on DioException catch (e) {
+          return e.response;
+        }
+      }
+      final original = await response();
+      final cached = await response();
+      expect(original!.data, hasLength(1 << 20));
+      expect(cached, isNot(same(original)));
+      expect(cached!.statusCode, status);
+      expect(cached.data, isNull);
+    }
+    expect(net.urls.length, 2);
+  });
+
   test('trimDir 超限时删最旧的，未超限不动', () async {
     final dir = await Directory.systemTemp.createTemp('trim');
     addTearDown(() => dir.delete(recursive: true));

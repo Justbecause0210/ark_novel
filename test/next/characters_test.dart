@@ -2,7 +2,10 @@ import 'dart:io';
 
 import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
+import 'package:ark_novel/next/app.dart';
 import 'package:ark_novel/next/characters.dart';
+import 'package:ark_novel/next/router.dart';
+import 'package:go_router/go_router.dart';
 import 'package:ark_novel/next/pages/characters_page.dart';
 import 'package:ark_novel/next/progress.dart';
 import 'package:ark_novel/next/reader/reader_sheets.dart';
@@ -27,6 +30,39 @@ void main() {
   tearDown(() async {
     await Hive.close();
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+  });
+
+  testWidgets('系统内存压力通知释放角色缓存并保留磁盘词条', (tester) async {
+    final router = GoRouter(routes: [GoRoute(path: '/', builder: (_, _) => const SizedBox())]);
+    addTearDown(router.dispose);
+    await tester.runAsync(() => Hive.box('session').put('chars:pressure', [const BookCharacter(id: 'x', aid: 'pressure', name: '角色').toMap()]));
+    final before = BookCharacters.of('pressure');
+    await tester.pumpWidget(ProviderScope(overrides: [routerProvider.overrideWithValue(router)], child: const NextApp()));
+    tester.binding.handleMemoryPressure();
+    final after = BookCharacters.of('pressure');
+    expect(after, isNot(same(before)));
+    expect(after.single.name, '角色');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('角色缓存按访问顺序保留 32 本，写入与删除仅失效对应书', () async {
+    BookCharacters.clearMemoryCache();
+    final box = Hive.box('session');
+    for (var i = 0; i <= 32; i++) {
+      await box.put('chars:$i', [BookCharacter(id: 'x', aid: '$i', name: '原名').toMap()]);
+    }
+    final first = [for (var i = 0; i < 32; i++) BookCharacters.of('$i')];
+    expect(BookCharacters.of('0'), same(first[0]));
+    BookCharacters.of('32');
+    expect(BookCharacters.of('0'), same(first[0]));
+    expect(BookCharacters.of('1'), isNot(same(first[1])));
+    await BookCharacters.batchUpdateCnSummaries('1', {'x': '简介'});
+    expect(BookCharacters.of('1').single.cnSummary, '简介');
+    await BookCharacters.deleteMany('1', {'x'});
+    expect(BookCharacters.of('1'), isEmpty);
+    expect(BookCharacters.of('0'), same(first[0]));
+    BookCharacters.clearMemoryCache();
+    expect(BookCharacters.of('0'), isNot(same(first[0])));
   });
 
   group('萌娘百科纯文本首段解析与日文检测', () {

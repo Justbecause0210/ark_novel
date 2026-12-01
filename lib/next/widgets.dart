@@ -285,40 +285,25 @@ final imageBytesProvider = FutureProvider.autoDispose.family<Uint8List, String>(
   return store.load(url);
 }, retry: (_, _) => null);
 
-/// 追踪各 `(store, cacheKeyUrl)` 的活跃 [NetImage] 挂载数与在途网络请求，
+/// 按解码尺寸与变体追踪各图片键的活跃 [NetImage] 挂载数与在途网络请求，
 /// 当最后一个活跃控件在加载完成前卸载时立即取消底层请求并从 [ImageCache] 移除 pending 条目。
 class _NetImageTracker {
-  static final _activeCount = <(ImageStore, String), int>{};
-  static final _pendingCancel = <(ImageStore, String), (Object key, VoidCallback cancel)>{};
+  static final _activeCount = <_FittedKey, int>{};
+  static final _pendingCancel = <_FittedKey, VoidCallback>{};
 
-  static void mount(ImageStore store, String cacheKeyUrl) {
-    final k = (store, cacheKeyUrl);
-    _activeCount[k] = (_activeCount[k] ?? 0) + 1;
-  }
+  static void mount(_FittedKey key) => _activeCount[key] = (_activeCount[key] ?? 0) + 1;
 
-  static void unmount(ImageStore store, String cacheKeyUrl) {
-    final k = (store, cacheKeyUrl);
-    final left = (_activeCount[k] ?? 0) - 1;
+  static void unmount(_FittedKey key) {
+    final left = _activeCount[key]! - 1;
     if (left > 0) {
-      _activeCount[k] = left;
+      _activeCount[key] = left;
       return;
     }
-    _activeCount.remove(k);
-    final pending = _pendingCancel.remove(k);
-    if (pending != null) {
-      pending.$2();
-      PaintingBinding.instance.imageCache.evict(pending.$1);
-    }
-  }
-
-  static void registerPending(ImageStore store, String cacheKeyUrl, Object imageKey, VoidCallback cancel) {
-    _pendingCancel[(store, cacheKeyUrl)] = (imageKey, cancel);
-  }
-
-  static void finishPending(ImageStore store, String cacheKeyUrl, Object imageKey) {
-    final k = (store, cacheKeyUrl);
-    if (identical(_pendingCancel[k]?.$1, imageKey)) {
-      _pendingCancel.remove(k);
+    _activeCount.remove(key);
+    final cancel = _pendingCancel.remove(key);
+    if (cancel != null) {
+      cancel();
+      PaintingBinding.instance.imageCache.evict(key);
     }
   }
 }
@@ -424,8 +409,7 @@ class _NetImageState extends ConsumerState<NetImage> {
   bool _fade = false;
   bool _bytesReady = false;
   late bool _baked;
-  ImageStore? _trackedStore;
-  String? _trackedKey;
+  _FittedKey? _trackedKey;
 
   String get _cacheKeyUrl => widget.thumbnail ? '${widget.url}#thumb' : widget.url;
 
@@ -439,18 +423,11 @@ class _NetImageState extends ConsumerState<NetImage> {
     return false;
   }
 
-  void _syncTracking() {
-    final nextStore = (widget.url.isEmpty || isWebPreview) ? null : ref.read(imageStoreProvider);
-    final nextKey = nextStore == null ? null : _cacheKeyUrl;
-    if (identical(_trackedStore, nextStore) && _trackedKey == nextKey) return;
-    if (_trackedStore != null && _trackedKey != null) {
-      _NetImageTracker.unmount(_trackedStore!, _trackedKey!);
-    }
-    _trackedStore = nextStore;
-    _trackedKey = nextKey;
-    if (nextStore != null && nextKey != null) {
-      _NetImageTracker.mount(nextStore, nextKey);
-    }
+  void _track(_FittedKey? key) {
+    if (_trackedKey == key) return;
+    if (_trackedKey case final old?) _NetImageTracker.unmount(old);
+    _trackedKey = key;
+    if (key != null) _NetImageTracker.mount(key);
   }
 
   @override
@@ -459,7 +436,6 @@ class _NetImageState extends ConsumerState<NetImage> {
     final store = (widget.url.isEmpty || isWebPreview) ? null : ref.read(imageStoreProvider);
     _baked = store != null && widget.thumbnail && _isThumbBakedSafe(store, widget.url);
     _bytesReady = store != null && _hasSyncBytes(store);
-    _syncTracking();
   }
 
   @override
@@ -471,17 +447,13 @@ class _NetImageState extends ConsumerState<NetImage> {
       final store = (widget.url.isEmpty || isWebPreview) ? null : ref.read(imageStoreProvider);
       _baked = store != null && widget.thumbnail && _isThumbBakedSafe(store, widget.url);
       _bytesReady = store != null && _hasSyncBytes(store);
-      _syncTracking();
+      _track(null);
     }
   }
 
   @override
   void dispose() {
-    if (_trackedStore != null && _trackedKey != null) {
-      _NetImageTracker.unmount(_trackedStore!, _trackedKey!);
-      _trackedStore = null;
-      _trackedKey = null;
-    }
+    _track(null);
     super.dispose();
   }
 
@@ -541,7 +513,6 @@ class _NetImageState extends ConsumerState<NetImage> {
       );
     }
     final store = ref.read(imageStoreProvider);
-    _syncTracking();
     final srVer = _shouldWatchSr(widget.url) ? ref.watch(_urlSrVersionProvider(widget.url)) : 0;
     final effectiveCrop = (widget.thumbnail && _baked) ? null : crop;
     final cacheKeyUrl = _cacheKeyUrl;
@@ -558,11 +529,13 @@ class _NetImageState extends ConsumerState<NetImage> {
         box,
         widget.fit == BoxFit.cover,
         maxDecodeWidth: effectiveMaxDecodeWidth,
+        full: widget.full,
         thumbnail: widget.thumbnail,
         lowPriority: widget.lowPriority,
         existingFuture: existingFuture,
         onBytesReady: _onBytesReady,
       );
+      _track(provider.imageKey);
       return _cropped(
         Image(
           // 仅在点击重试（_attempt 变化）时重置 _ImageState 清除旧 _lastException；SR 版本升级保持同 key 实现 gaplessPlayback
@@ -604,8 +577,9 @@ class _NetImageState extends ConsumerState<NetImage> {
 /// 缓存键仅保留 store 标识、地址、超分版本、重试计数与目标尺寸，绝不持有 [Uint8List] 或 [ImageStore] 引用。
 @immutable
 class _FittedKey {
-  const _FittedKey(this.storeId, this.url, this.srVersion, this.attempt, this.box, this.cover, this.maxDecodeWidth);
+  const _FittedKey(this.storeId, this.url, this.srVersion, this.attempt, this.box, this.cover, this.maxDecodeWidth, this.full);
 
+  final bool full;
   final int storeId;
   final String url;
   final int srVersion;
@@ -622,11 +596,12 @@ class _FittedKey {
       other.srVersion == srVersion &&
       other.attempt == attempt &&
       other.box == box &&
+      other.full == full &&
       other.cover == cover &&
       other.maxDecodeWidth == maxDecodeWidth;
 
   @override
-  int get hashCode => Object.hash(storeId, url, srVersion, attempt, box, cover, maxDecodeWidth);
+  int get hashCode => Object.hash(storeId, url, srVersion, attempt, box, cover, maxDecodeWidth, full);
 }
 
 @immutable
@@ -639,6 +614,7 @@ class _Fitted extends ImageProvider<_FittedKey> {
     this.attempt,
     this.box,
     this.cover, {
+    this.full = false,
     this.maxDecodeWidth,
     this.thumbnail = false,
     this.lowPriority = false,
@@ -647,6 +623,7 @@ class _Fitted extends ImageProvider<_FittedKey> {
   });
 
   final ImageStore store;
+  final bool full;
   final String rawUrl;
   final String cacheKeyUrl;
   final int srVersion;
@@ -659,15 +636,17 @@ class _Fitted extends ImageProvider<_FittedKey> {
   final Future<Uint8List>? existingFuture;
   final void Function(bool fromNetwork, bool baked)? onBytesReady;
 
+  _FittedKey get imageKey => _FittedKey(identityHashCode(store), cacheKeyUrl, srVersion, attempt, box, cover, maxDecodeWidth, full);
+
   @override
-  Future<_FittedKey> obtainKey(ImageConfiguration configuration) =>
-      SynchronousFuture(_FittedKey(identityHashCode(store), cacheKeyUrl, srVersion, attempt, box, cover, maxDecodeWidth));
+  Future<_FittedKey> obtainKey(ImageConfiguration configuration) => SynchronousFuture(imageKey);
 
   @override
   ImageStreamCompleter loadImage(_FittedKey key, ImageDecoderCallback decode) =>
       MultiFrameImageStreamCompleter(codec: _codec(key, decode), scale: 1);
 
   Future<ui.Codec> _codec(_FittedKey key, ImageDecoderCallback decode) async {
+    var cancelled = false;
     try {
       Uint8List? bytes = thumbnail ? _peekThumbSafe(store, rawUrl) : store.peek(rawUrl);
       var fromNetwork = false;
@@ -677,43 +656,29 @@ class _Fitted extends ImageProvider<_FittedKey> {
           bytes = await external;
           fromNetwork = _wasFromNetworkSafe(store, rawUrl);
         } else {
-          _NetImageTracker.registerPending(
-            store,
-            cacheKeyUrl,
-            key,
-            () => thumbnail ? _cancelThumbSafe(store, rawUrl) : store.cancel(rawUrl),
-          );
+          void cancel() {
+            cancelled = true;
+            thumbnail ? _cancelThumbSafe(store, rawUrl) : store.cancel(rawUrl);
+          }
+          _NetImageTracker._pendingCancel[key] = cancel;
           try {
             bytes = await (thumbnail
                 ? _loadThumbSafe(store, rawUrl, lowPriority: lowPriority)
                 : (lowPriority ? _loadLowSafe(store, rawUrl) : store.load(rawUrl)));
             fromNetwork = _wasFromNetworkSafe(store, rawUrl);
           } finally {
-            _NetImageTracker.finishPending(store, cacheKeyUrl, key);
+            if (identical(_NetImageTracker._pendingCancel[key], cancel)) _NetImageTracker._pendingCancel.remove(key);
           }
         }
       }
       onBytesReady?.call(fromNetwork, thumbnail && _isThumbBakedSafe(store, rawUrl));
       final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       bytes = null; // 提交原生缓冲后立即丢弃局部 Uint8List 引用
-      final targetBox = box;
-      final isCover = cover;
-      final maxW = maxDecodeWidth;
-      final codec = await decode(
-        buffer,
-        getTargetSize: (w, h) {
-          final sx = targetBox.width / w, sy = targetBox.height / h;
-          var s = sx.isInfinite ? sy : (sy.isInfinite ? sx : (isCover ? math.max(sx, sy) : math.min(sx, sy)));
-          if (maxW != null && w > maxW) {
-            s = math.min(s, maxW / w);
-          }
-          return s >= 1 ? const ui.TargetImageSize() : ui.TargetImageSize(width: math.max(1, (w * s).ceil()));
-        },
-      );
+      final codec = await decode(buffer, getTargetSize: (w, h) => fittedDecodeSize(w, h, box, cover: cover, full: full, maxWidth: maxDecodeWidth));
       CoverImage.clearFailed(rawUrl);
       return codec;
     } catch (_) {
-      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
+      if (!cancelled) scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
       rethrow;
     }
   }
@@ -726,13 +691,26 @@ class _Fitted extends ImageProvider<_FittedKey> {
       other.srVersion == srVersion &&
       other.attempt == attempt &&
       other.box == box &&
+      other.full == full &&
       other.cover == cover &&
       other.maxDecodeWidth == maxDecodeWidth &&
       other.thumbnail == thumbnail &&
       other.lowPriority == lowPriority;
 
   @override
-  int get hashCode => Object.hash(identityHashCode(store), cacheKeyUrl, srVersion, attempt, box, cover, maxDecodeWidth, thumbnail, lowPriority);
+  int get hashCode => Object.hash(identityHashCode(store), cacheKeyUrl, srVersion, attempt, box, cover, maxDecodeWidth, full, thumbnail, lowPriority);
+}
+
+@visibleForTesting
+ui.TargetImageSize fittedDecodeSize(int width, int height, Size box, {required bool cover, required bool full, int? maxWidth}) {
+  final sx = box.width / width, sy = box.height / height;
+  final fit = sx.isInfinite ? sy : (sy.isInfinite ? sx : (cover ? math.max(sx, sy) : math.min(sx, sy)));
+  final edge = full ? 2560 : 2048;
+  final pixels = full ? 4 << 20 : 2 << 20;
+  var scale = math.min(fit, math.min(edge / math.max(width, height), math.sqrt(pixels / width / height)));
+  if (maxWidth != null) scale = math.min(scale, maxWidth / width);
+  if (scale >= 1) return const ui.TargetImageSize();
+  return ui.TargetImageSize(width: math.max(1, (width * scale).floor()), height: math.max(1, (height * scale).floor()));
 }
 
 /// 网络刚下载完成的图片首次出帧时做轻量 GPU 透明度淡入（0 → 1），磁盘/内存命中直接跳过。

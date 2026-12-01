@@ -215,23 +215,24 @@ class ReadingStats {
     if ((_box.get('stats:ch:$aid') as Map?)?.isEmpty == true) 'stats:ch:$aid',
   ]);
 
-  static Future<void> addSeconds(String aid, int seconds, {String? cid}) async {
+  static Future<void> addSeconds(String aid, int seconds, {String? cid, DateTime? at}) async {
     if (seconds <= 0 || Incognito.on) return;
-    final now = DateTime.now();
+    final now = at ?? DateTime.now();
     final secToday = now.hour * 3600 + now.minute * 60 + now.second;
     // 横跨午夜 0 点时（例如 23:59 开始读、00:00 后刷新），将午夜前的秒数归入昨天，避免前一天断签
     final slices = seconds > secToday && secToday >= 0 && seconds <= 7200
         ? [(dayKey(now.subtract(const Duration(days: 1))), seconds - secToday), if (secToday > 0) (dayKey(now), secToday)]
         : [(dayKey(now), seconds)];
-    final ch = cid != null ? _localChapterSeconds(aid) : null;
+    final ch = cid == null ? null : Map<String, dynamic>.from((_box.get('stats:ch:$aid') as Map?) ?? const {});
+    final cDays = ch == null ? null : Map<String, int>.from((ch[cid] as Map?) ?? const {});
+    if (ch != null) ch[cid!] = cDays;
     final days = ((_box.get('stats:days:$aid') as List?) ?? const []).cast<String>().toList();
     var daysAdded = false;
     final day = _map('stats:day'); // 只累加本机自己的，别的设备的统计单独存放
     final book = _map('stats:book');
     for (final (dKey, sec) in slices) {
       if (sec <= 0) continue;
-      if (ch != null && cid != null) {
-        final cDays = ch[cid] ??= {};
+      if (cDays != null) {
         cDays[dKey] = (cDays[dKey] ?? 0) + sec;
       }
       if (!days.contains(dKey)) {

@@ -439,6 +439,8 @@ class BookCharacters {
 
   static String _newId() => 'ch_${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}';
 
+  static void clearMemoryCache() => _charsCache.clear();
+
   static List<BookCharacter> of(String aid) {
     if (!Hive.isBoxOpen('session')) return const [];
     final raw = _box.get('chars:$aid') as List?;
@@ -446,10 +448,14 @@ class BookCharacters {
       _charsCache.remove(aid);
       return const [];
     }
-    final hit = _charsCache[aid];
-    if (hit != null && identical(hit.$1, raw)) return hit.$2;
+    final hit = _charsCache.remove(aid);
+    if (hit != null && identical(hit.$1, raw)) {
+      _charsCache[aid] = hit;
+      return hit.$2;
+    }
     final parsed = List<BookCharacter>.unmodifiable([for (final m in raw.whereType<Map>()) BookCharacter.fromMap(m, fallbackAid: aid)]);
     _charsCache[aid] = (raw, parsed);
+    if (_charsCache.length > 32) _charsCache.remove(_charsCache.keys.first);
     return parsed;
   }
 
@@ -509,6 +515,7 @@ class BookCharacters {
       updated++;
     }
     if (updated == 0) return 0;
+    _charsCache.remove(aid);
     await _box.put('chars:$aid', [for (final c in list) c.toMap()]);
     changes.value++;
     return updated;
@@ -526,6 +533,7 @@ class BookCharacters {
   }
 
   static Future<void> _commit(String aid, List<BookCharacter> chars, {List<ReplaceRule>? rules, Map<String, String>? notes, Iterable<String> tombs = const []}) {
+    _charsCache.remove(aid);
     final writes = {'chars:$aid': [for (final c in chars) c.toMap()], 'notes:$aid': ?notes};
     return rules == null ? SyncMerge.writeWithTombstones(tombs, writes) : ReplaceRules.save(rules, writes: writes, tombstones: tombs);
   }

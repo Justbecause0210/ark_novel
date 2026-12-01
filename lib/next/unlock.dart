@@ -112,13 +112,20 @@ bool get hasUnlockAddon => UnlockAddonStore.current != null;
 
 bool isLockedContent(Content c) => UnlockAddonStore.current?.match.matches(c.text, c.images) ?? false;
 
+class _FullTextTooLarge implements Exception {
+  const _FullTextTooLarge();
+  @override
+  String toString() => '整本文本超出下载大小限制';
+}
+
 /// 通用运行期扩展执行引擎：根据已导入的 [UnlockAddonConfig]，依次尝试备用 HTTP 接口与整本文本拆章缓存。
 class UnlockService {
-  UnlockService(this._ref, {this.apiDioBuilder, this.txtDioBuilder});
+  UnlockService(this._ref, {this.apiDioBuilder, this.txtDioBuilder, this.maxFullTextBytes = 32 << 20});
 
   final Ref _ref;
   final Dio Function()? apiDioBuilder;
   final Dio Function()? txtDioBuilder;
+  final int maxFullTextBytes;
   final _importing = <String, _InflightImport>{};
   Dio? _apiDio;
   Dio? _txtDio;
@@ -401,27 +408,47 @@ class UnlockService {
         separatorPattern: rule.separatorPattern,
         bannerContainsAny: rule.bannerContainsAny,
       ));
+      if (cancelToken.cancelError case final error?) throw error;
       packedChapters = {
         for (final e in rawPacked.entries) e.key: (length: e.value.length, gzipped: e.value.gzipped.materialize().asUint8List(), text: null),
       };
       title = t;
     }
+    if (cancelToken.cancelError case final error?) throw error;
     if (packedChapters.isEmpty) {
       throw ChapterLockedException(rule.mismatchMessage);
     }
     if (ChapterCache.ticket(aid, '').$1 != bookTicket) return;
     final matchRule = UnlockAddonStore.current?.match;
+    final matched = packedChapters.keys.toList();
     final batch = <String, ({int length, List<String> images, Uint8List? gzipped, String? text})>{};
-    for (final MapEntry(key: cid, value: item) in packedChapters.entries) {
+    var batchBytes = 0;
+    Future<void> flush() async {
+      if (cancelToken.cancelError case final error?) throw error;
+      await ChapterCache.putBatch(aid, batch, bookTicket: bookTicket, tickets: tickets);
+      batch.clear();
+      batchBytes = 0;
+      if (cancelToken.cancelError case final error?) throw error;
+    }
+
+    for (final cid in matched) {
+      if (cancelToken.cancelError case final error?) throw error;
+      if (ChapterCache.ticket(aid, '').$1 != bookTicket) return;
+      final item = packedChapters.remove(cid)!;
       if (ChapterCache.has(aid, cid)) {
         final old = await ChapterCache.get(aid, cid);
         final oldLocked = old != null && (matchRule?.matches(old.text, old.images) ?? false);
         if (old != null && !oldLocked) continue;
       }
+      final size = item.gzipped?.length ?? item.length * 2;
+      if (batch.isNotEmpty && batchBytes + size > 1 << 20) await flush();
       batch[cid] = (length: item.length, images: const <String>[], gzipped: item.gzipped, text: item.text);
+      batchBytes += size;
+      if (batch.length >= 32 || batchBytes >= 1 << 20) await flush();
     }
+    if (batch.isNotEmpty) await flush();
     if (cancelToken.cancelError case final error?) throw error;
-    await ChapterCache.putBatch(aid, batch, bookTicket: bookTicket, tickets: tickets);
+    if (ChapterCache.ticket(aid, '').$1 != bookTicket) return;
     // 仅当用户已经手动开启过该书的离线缓存（meta 已存在）时才刷新 meta；单章在线试读不把整本书塞进「离线缓存」列表，也不阻止自动清理
     if (!Incognito.on && ChapterCache.offline(aid) && all.isNotEmpty) {
       final book = LibraryStore.get(aid);
@@ -430,17 +457,17 @@ class UnlockService {
       final img = [book?['img'] as String?, seen?.img].whereType<String>().where((e) => e.isNotEmpty).firstOrNull ?? Wenku8Parser.coverUrl(aid);
       await ChapterCache.setMeta(aid, name, all.length, img, all.first.cid);
     }
-    await _box.put('unlock:txt:$aid', {'m': packedChapters.keys.toList(), 'a': [for (final c in all) c.cid], 'ts': DateTime.now().millisecondsSinceEpoch});
+    if (cancelToken.cancelError case final error?) throw error;
+    if (ChapterCache.ticket(aid, '').$1 != bookTicket) return;
+    await _box.put('unlock:txt:$aid', {'m': matched, 'a': [for (final c in all) c.cid], 'ts': DateTime.now().millisecondsSinceEpoch});
   }
 
-  Future<Uint8List> _fetchFullTextBytes(UnlockFullTextRule rule, String aid, {CancelToken? cancelToken}) async {
+  Future<Uint8List> _fetchFullTextBytes(UnlockFullTextRule rule, String aid, {required CancelToken cancelToken}) async {
     final dio = _getTxtDio();
     Object? lastError;
     for (var i = 0; i < rule.urlTemplates.length; i++) {
       final url = renderAddonTemplate(rule.urlTemplates[i], {'aid': aid, 'node': '${i + 1}'});
-      if (cancelToken?.isCancelled == true) {
-        throw cancelToken!.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: url), reason: 'cancelled');
-      }
+      if (cancelToken.cancelError case final error?) throw error;
       try {
         final response = await dio.get<ResponseBody>(
           url,
@@ -455,7 +482,7 @@ class UnlockService {
           lastError = ChapterLockedException('节点 ${i + 1} 返回空内容');
           continue;
         }
-        final data = await _readStreamBytes(body.stream, url, cancelToken: cancelToken);
+        final data = await _readStreamBytes(body.stream, cancelToken: cancelToken, maxBytes: maxFullTextBytes);
         if (data.isEmpty) {
           lastError = ChapterLockedException('节点 ${i + 1} 返回空内容');
           continue;
@@ -467,8 +494,10 @@ class UnlockService {
         }
         return data;
       } on DioException catch (e) {
-        if (e.type == DioExceptionType.cancel || cancelToken?.isCancelled == true) rethrow;
+        if (e.type == DioExceptionType.cancel || cancelToken.isCancelled) rethrow;
         lastError = e;
+      } on _FullTextTooLarge {
+        rethrow;
       } catch (e) {
         lastError = e;
       }
@@ -476,19 +505,20 @@ class UnlockService {
     throw lastError ?? const ChapterLockedException('整本文本下载失败');
   }
 
-  static Future<Uint8List> _readStreamBytes(Stream<Uint8List> stream, String url, {CancelToken? cancelToken}) async {
+  static Future<Uint8List> _readStreamBytes(Stream<Uint8List> stream, {required CancelToken cancelToken, required int maxBytes}) async {
     final builder = BytesBuilder(copy: false);
-    if (cancelToken == null) {
-      await stream.timeout(const Duration(seconds: 30)).forEach(builder.add).timeout(const Duration(seconds: 120));
-      return builder.takeBytes();
-    }
-    if (cancelToken.isCancelled) {
-      throw cancelToken.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: url), reason: 'cancelled');
-    }
+    if (cancelToken.cancelError case final error?) throw error;
     final done = Completer<Uint8List>();
-    late final StreamSubscription<Uint8List> sub;
-    sub = stream.timeout(const Duration(seconds: 30)).listen(
-      builder.add,
+    final sub = stream.timeout(const Duration(seconds: 30)).listen(
+      (chunk) {
+        if (done.isCompleted) return;
+        if (builder.length + chunk.length > maxBytes) {
+          done.completeError(const _FullTextTooLarge());
+          cancelToken.cancel(const _FullTextTooLarge());
+          return;
+        }
+        builder.add(chunk);
+      },
       onError: (Object err, StackTrace st) {
         if (!done.isCompleted) done.completeError(err, st);
       },

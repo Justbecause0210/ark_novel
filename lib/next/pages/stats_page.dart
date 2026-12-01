@@ -43,9 +43,23 @@ int? secondsPerChapter(Iterable<Map<String, int>> chapters) {
 
 /// 每分钟读多少字：[samples] 是 (章节字数, 读这章用的秒数)，同样只算一分钟以上的，不到三章返回 null。
 int? charsPerMinute(Iterable<(int, int)> samples) {
-  final ok = samples.where((e) => e.$2 >= 60).toList();
-  if (ok.length < 3) return null;
-  return ok.fold(0, (a, e) => a + e.$1) * 60 ~/ ok.fold(0, (a, e) => a + e.$2);
+  final speed = ReadingSpeed();
+  for (final (chars, seconds) in samples) {
+    speed.add(chars, seconds);
+  }
+  return speed.value;
+}
+
+class ReadingSpeed {
+  int _chars = 0, _seconds = 0, _count = 0;
+  void add(int chars, int seconds) {
+    if (seconds < 60) return;
+    _chars += chars;
+    _seconds += seconds;
+    _count++;
+  }
+
+  int? get value => _count < 3 ? null : _chars * 60 ~/ _seconds;
 }
 
 /// 阅读目标完成度：[target] <= 0 或 [current] <= 0 返回 0%；未达标时向下取整至 0~99%，达标后为 100% 且 [reached] 为 true。
@@ -141,7 +155,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   }
 
   /// 最近读的几本还没读完的书：读到的那卷（读完了就看下一卷）还剩几章、大概还要多久
-  List<_Reading> _reading(Map<String, Map<String, Map<String, int>>> chapterSecsByBook, int? pace, ReadingStatsView stats) {
+  List<_Reading> _reading(Map<String, int> bookPaces, int? pace, ReadingStatsView stats) {
     final out = <_Reading>[];
     final seen = <String>{};
     for (final h in ReadingHistory.all()) {
@@ -158,8 +172,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
       }
       if (vi >= vols.length) continue; // 全读完了
       final v = vols[vi];
-      final bookCh = chapterSecsByBook[h.aid];
-      final per = (bookCh == null ? null : secondsPerChapter(bookCh.values)) ?? pace;
+      final per = bookPaces[h.aid] ?? pace;
       final info = stats.info(h.aid);
       out.add((
         aid: h.aid,
@@ -198,12 +211,13 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     };
 
     // 单次扫描各书章节时长：同时支撑阅读速度、在读预计耗时、柱状图与热力图按日书单
-    final chapterSecsByBook = <String, Map<String, Map<String, int>>>{};
+    final bookPaces = <String, int>{};
+    var totalPaceSeconds = 0, totalPaceCount = 0;
     final dayToBooks = <String, Map<String, int>>{};
-    final speedSamples = <(int, int)>[];
+    final speed = ReadingSpeed();
     for (final aid in stats.chapterBooks()) {
       final ch = stats.chapterSeconds(aid);
-      chapterSecsByBook[aid] = ch;
+      var seconds = 0, count = 0;
       final readSet = ReadState.readView(aid);
       for (final ce in ch.entries) {
         var chTotal = 0;
@@ -212,21 +226,27 @@ class _StatsPageState extends ConsumerState<StatsPage> {
           final byBook = dayToBooks.putIfAbsent(de.key, () => {});
           byBook[aid] = (byBook[aid] ?? 0) + de.value;
         }
+        if (chTotal >= 60) {
+          seconds += chTotal;
+          count++;
+        }
         if (readSet.contains(ce.key)) {
           final n = ChapterCache.length(aid, ce.key);
-          if (n != null) speedSamples.add((n, chTotal));
+          if (n != null) speed.add(n, chTotal);
         }
       }
+      if (count >= 2) bookPaces[aid] = seconds ~/ count;
+      totalPaceCount += count;
+      totalPaceSeconds += seconds;
     }
-    final pace = secondsPerChapter(chapterSecsByBook.values.expand((m) => m.values));
-    final reading = _reading(chapterSecsByBook, pace, stats);
+    final pace = totalPaceCount < 2 ? null : totalPaceSeconds ~/ totalPaceCount;
+    final reading = _reading(bookPaces, pace, stats);
     final doneYear = Volumes.allDone().where((e) => DateTime.fromMillisecondsSinceEpoch(e.$4).year == now.year).toList();
     final perMonth = List.filled(12, 0);
     for (final e in doneYear) {
       perMonth[DateTime.fromMillisecondsSinceEpoch(e.$4).month - 1]++;
     }
     final maxMonth = perMonth.fold(1, math.max);
-    final speed = charsPerMinute(speedSamples);
 
     _cacheKey = key;
     return _snapshot = _StatsSnapshot(
@@ -243,7 +263,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
       doneYearCount: doneYear.length,
       perMonth: perMonth,
       maxMonth: maxMonth,
-      speed: speed,
+      speed: speed.value,
       dayToBooks: dayToBooks,
     );
   }
