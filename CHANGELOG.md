@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.10.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.9.2...ark_novel-v1.10.0) (2026-12-01)
+
+
+### Bug Fixes
+
+* 修复启动登录检查卡死、验证重试阻塞和跨镜像登录状态残留 ([e9baf17](https://github.com/chenshi221/ark_novel/commit/e9baf1786531796db8f0739ed51df193ef6c079b))
+* 修复阅读器朗读与翻页的资源残留，减少长章切换卡顿 ([a0db311](https://github.com/chenshi221/ark_novel/commit/a0db3111958d3af29cd1729b7eacd264f53bcbad))
+* 减少启动等待和书架首屏封面加载 ([a65bc23](https://github.com/chenshi221/ark_novel/commit/a65bc2392b0f303cf5b2873bfbc914d4414224fe))
+* 加固 WebDAV 同步并防止异常页面和未完成迁移影响离线阅读 ([16ce995](https://github.com/chenshi221/ark_novel/commit/16ce995bedfe68e32d53f245fd6baa2a99eb51ee))
+* 加快三端构建检查并修复桌面登录页漏检 ([8511ad0](https://github.com/chenshi221/ark_novel/commit/8511ad0ab25fec4722a1ea8e1c31401e925bd4d5))
+* 整合数据一致性、取消监听与安卓单 ABI 构建修复 ([0943d02](https://github.com/chenshi221/ark_novel/commit/0943d02a291515b8ff302986b087a6bfe03cde9a))
+* 避免书架和投票重复提交，修复网络排队取消及缓存问题 ([1bc7e88](https://github.com/chenshi221/ark_novel/commit/1bc7e88abd9ada95cb27b0f567a44ebfbfa0e345))
+* 避免查更和同步覆盖本机改动，保护章节缓存与导出文件 ([305fb17](https://github.com/chenshi221/ark_novel/commit/305fb17538091bb34c1bd5b9084e45b7824740ad))
+* 防止恢复旧备份误删书架或覆盖云端数据，修复多设备统计与标注丢失 ([ba90bca](https://github.com/chenshi221/ark_novel/commit/ba90bca5ef066c7720b91dff67e09683d8e0063e))
+* 降低图片、长书和阅读统计的峰值内存占用 ([6f32abf](https://github.com/chenshi221/ark_novel/commit/6f32abfef93283aff20ec2b5f1d38f13b5e2edd9))
+
 ## [1.9.2](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.9.1...ark_novel-v1.9.2) (2026-11-29)
 
 
