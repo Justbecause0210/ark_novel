@@ -54,42 +54,213 @@ class WebDavFileEntry {
   }
 }
 
-final _responseTagRe = RegExp(r'<(?:\w+:)?response\b[^>]*>([\s\S]*?)</(?:\w+:)?response>', caseSensitive: false);
-final _hrefTagRe = RegExp(r'<(?:\w+:)?href\b[^>]*>([^<]+)</(?:\w+:)?href>', caseSensitive: false);
-final _etagTagRe = RegExp(r'<(?:\w+:)?getetag\b[^>]*>([^<]+)</(?:\w+:)?getetag>', caseSensitive: false);
-final _lastModTagRe = RegExp(r'<(?:\w+:)?getlastmodified\b[^>]*>([^<]+)</(?:\w+:)?getlastmodified>', caseSensitive: false);
-final _contentLengthTagRe = RegExp(r'<(?:\w+:)?getcontentlength\b[^>]*>([^<]+)</(?:\w+:)?getcontentlength>', caseSensitive: false);
+const _dav = 'DAV:';
+final _successfulStatus = RegExp(r'^HTTP/\d+(?:\.\d+)?\s+2\d{2}(?:\s|$)');
+final _htmlStart = RegExp(r'^\s*(?:<!doctype\s+html\b|<html\b)', caseSensitive: false);
+final _xmlAttrRe = RegExp(r'''([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')''');
+final _xmlNumEntityRe = RegExp(r'&#(x[0-9a-fA-F]+|\d+);');
 
-String? _unescapeXmlText(String? raw) {
-  if (raw == null) return null;
-  final t = raw.trim();
-  if (t.isEmpty) return null;
-  return t.replaceAll('&quot;', '"').replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>');
+String _unescapeXml(String raw) {
+  if (!raw.contains('&')) return raw;
+  var s = raw
+      .replaceAll('&quot;', '"')
+      .replaceAll('&apos;', "'")
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>');
+  s = s.replaceAllMapped(_xmlNumEntityRe, (m) {
+    final v = m.group(1)!;
+    final code = v.startsWith('x') || v.startsWith('X') ? int.tryParse(v.substring(1), radix: 16) : int.tryParse(v);
+    return code != null && code > 0 && code <= 0x10FFFF ? String.fromCharCode(code) : m.group(0)!;
+  });
+  return s.replaceAll('&amp;', '&');
 }
 
-/// 解析 WebDAV PROPFIND XML 中的 `*.json` 文件条目（含 `etag` / `lastModified` / `contentLength`）。
+class _XmlNode {
+  _XmlNode(this.rawName, this.local, this.namespaceUri, this.namespaces);
+  final String rawName;
+  final String local;
+  final String? namespaceUri;
+  final Map<String, String> namespaces;
+  final List<_XmlNode> children = [];
+  final StringBuffer _text = StringBuffer();
+
+  String get innerText {
+    if (children.isEmpty) return _text.toString();
+    final buf = StringBuffer(_text.toString());
+    for (final c in children) {
+      buf.write(c.innerText);
+    }
+    return buf.toString();
+  }
+
+  Iterable<_XmlNode> findElements(String name, {String? namespaceUri}) =>
+      children.where((c) => c.local == name && (namespaceUri == null || c.namespaceUri == namespaceUri));
+
+  _XmlNode? getElement(String name, {String? namespaceUri}) {
+    for (final c in children) {
+      if (c.local == name && (namespaceUri == null || c.namespaceUri == namespaceUri)) return c;
+    }
+    return null;
+  }
+}
+
+/// 零外部依赖的轻量严格 XML 解析器，用于校验 WebDAV multistatus 命名空间与元素闭合层级。
+_XmlNode _parseXmlRoot(String input) {
+  final len = input.length;
+  var pos = 0;
+  final stack = <_XmlNode>[];
+  _XmlNode? root;
+
+  void skipSpaces() {
+    while (pos < len) {
+      final c = input.codeUnitAt(pos);
+      if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0xFEFF) {
+        pos++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  while (pos < len) {
+    final lt = input.indexOf('<', pos);
+    if (lt < 0) {
+      final tail = input.substring(pos);
+      if (stack.isNotEmpty) {
+        stack.last._text.write(_unescapeXml(tail));
+      } else if (tail.trim().isNotEmpty) {
+        throw const FormatException('unexpected trailing text');
+      }
+      break;
+    }
+    if (lt > pos) {
+      final text = input.substring(pos, lt);
+      if (stack.isNotEmpty) {
+        stack.last._text.write(_unescapeXml(text));
+      } else if (text.trim().isNotEmpty) {
+        throw const FormatException('unexpected text outside root');
+      }
+    }
+    if (input.startsWith('<!--', lt)) {
+      final end = input.indexOf('-->', lt + 4);
+      if (end < 0) throw const FormatException('unclosed comment');
+      pos = end + 3;
+      continue;
+    }
+    if (input.startsWith('<![CDATA[', lt)) {
+      final end = input.indexOf(']]>', lt + 9);
+      if (end < 0) throw const FormatException('unclosed CDATA');
+      if (stack.isNotEmpty) stack.last._text.write(input.substring(lt + 9, end));
+      pos = end + 3;
+      continue;
+    }
+    if (input.startsWith('<?', lt)) {
+      final end = input.indexOf('?>', lt + 2);
+      if (end < 0) throw const FormatException('unclosed PI');
+      pos = end + 2;
+      continue;
+    }
+    if (input.startsWith('<!', lt)) {
+      final end = input.indexOf('>', lt + 2);
+      if (end < 0) throw const FormatException('unclosed declaration');
+      pos = end + 1;
+      continue;
+    }
+
+    // 扫描标签结束 `>`（跳过引号内字符）
+    var gt = lt + 1;
+    var quote = 0;
+    while (gt < len) {
+      final ch = input.codeUnitAt(gt);
+      if (quote != 0) {
+        if (ch == quote) quote = 0;
+      } else if (ch == 0x22 || ch == 0x27) {
+        quote = ch;
+      } else if (ch == 0x3E) {
+        break;
+      }
+      gt++;
+    }
+    if (gt >= len || quote != 0) throw const FormatException('unclosed tag');
+    final inside = input.substring(lt + 1, gt).trim();
+    pos = gt + 1;
+    if (inside.isEmpty) throw const FormatException('empty tag');
+
+    if (inside.startsWith('/')) {
+      final closeName = inside.substring(1).trim();
+      if (stack.isEmpty || stack.last.rawName != closeName) throw FormatException('mismatched closing tag: $closeName');
+      stack.removeLast();
+      continue;
+    }
+
+    final selfClosing = inside.endsWith('/');
+    final body = selfClosing ? inside.substring(0, inside.length - 1).trimRight() : inside;
+    final splitIdx = body.indexOf(RegExp(r'\s'));
+    final rawName = splitIdx < 0 ? body : body.substring(0, splitIdx);
+    final attrPart = splitIdx < 0 ? '' : body.substring(splitIdx);
+    if (rawName.isEmpty) throw const FormatException('missing tag name');
+
+    final ns = Map<String, String>.from(stack.isEmpty ? const <String, String>{} : stack.last.namespaces);
+    for (final m in _xmlAttrRe.allMatches(attrPart)) {
+      final k = m.group(1)!;
+      final v = _unescapeXml(m.group(2) ?? m.group(3) ?? '');
+      if (k == 'xmlns') {
+        ns[''] = v;
+      } else if (k.startsWith('xmlns:')) {
+        ns[k.substring(6)] = v;
+      }
+    }
+    final colon = rawName.indexOf(':');
+    final prefix = colon < 0 ? '' : rawName.substring(0, colon);
+    final local = colon < 0 ? rawName : rawName.substring(colon + 1);
+    final uri = ns[prefix];
+    final node = _XmlNode(rawName, local, uri, ns);
+    if (stack.isEmpty) {
+      if (root != null) throw const FormatException('multiple root elements');
+      root = node;
+    } else {
+      stack.last.children.add(node);
+    }
+    if (!selfClosing) stack.add(node);
+  }
+  skipSpaces();
+  if (stack.isNotEmpty || root == null) throw const FormatException('unclosed or empty XML');
+  return root;
+}
+
+String? _property(_XmlNode element, String name) => element.getElement(name, namespaceUri: _dav)?.innerText.trim();
+
+/// 只读取 DAV multistatus 中成功 propstat 的属性。
 List<WebDavFileEntry> parseWebDavFileEntries(String xml) {
-  final responses = _responseTagRe.allMatches(xml).toList();
-  if (responses.isEmpty) {
-    return [
-      for (final m in _hrefTagRe.allMatches(xml))
-        if (_decodeHref(m.group(1)!) case final href when href.endsWith('.json') && !href.endsWith('/')) WebDavFileEntry(name: href.split('/').last),
-    ];
+  final _XmlNode root;
+  try {
+    root = _parseXmlRoot(xml);
+  } on FormatException catch (e) {
+    throw SyncException('WebDAV 返回了无效 XML', cause: e);
   }
-  final out = <WebDavFileEntry>[];
-  for (final r in responses) {
-    final block = r.group(1)!;
-    final hrefRaw = _hrefTagRe.firstMatch(block)?.group(1);
-    if (hrefRaw == null) continue;
-    final href = _decodeHref(hrefRaw);
-    if (!href.endsWith('.json') || href.endsWith('/')) continue;
-    final etag = _unescapeXmlText(_etagTagRe.firstMatch(block)?.group(1));
-    final lastMod = _unescapeXmlText(_lastModTagRe.firstMatch(block)?.group(1));
-    final lenText = _contentLengthTagRe.firstMatch(block)?.group(1)?.trim();
-    final contentLength = lenText == null ? null : int.tryParse(lenText);
-    out.add(WebDavFileEntry(name: href.split('/').last, etag: etag, lastModified: lastMod, contentLength: contentLength));
+  if (root.local != 'multistatus' || root.namespaceUri != _dav) throw const SyncException('WebDAV 响应缺少 DAV multistatus');
+  final entries = <WebDavFileEntry>[];
+  for (final response in root.findElements('response', namespaceUri: _dav)) {
+    final href = _property(response, 'href');
+    if (href == null || href.isEmpty) throw const SyncException('WebDAV 目录条目缺少 href');
+    final path = _decodeHref(href);
+    if (!path.endsWith('.json')) continue;
+    final status = _property(response, 'status');
+    if (status != null && !_successfulStatus.hasMatch(status)) continue;
+    String? etag;
+    String? modified;
+    int? length;
+    for (final stat in response.findElements('propstat', namespaceUri: _dav)) {
+      if (!_successfulStatus.hasMatch(_property(stat, 'status') ?? '')) continue;
+      final prop = stat.getElement('prop', namespaceUri: _dav);
+      if (prop == null) continue;
+      etag ??= _property(prop, 'getetag');
+      modified ??= _property(prop, 'getlastmodified');
+      length ??= int.tryParse(_property(prop, 'getcontentlength') ?? '');
+    }
+    entries.add(WebDavFileEntry(name: path.split('/').last, etag: etag, lastModified: modified, contentLength: length));
   }
-  return out;
+  return entries;
 }
 
 /// 目录里所有 `*.json` 的文件名（从 WebDAV PROPFIND XML 响应里提取 href）。
@@ -134,26 +305,26 @@ class WebDavClient {
     required this.folder,
     required this.user,
     required this.password,
+    this.allowInsecureHttp = false,
     Dio? dio,
     HttpClientAdapter? adapter,
   }) : _ownsDio = dio == null,
-       _dio = dio ?? _createDio(user, password, adapter: adapter != null ? _BorrowedHttpClientAdapter(adapter) : webDavAdapterFromSessionBox());
+       _dio = dio ?? _createDio(adapter: adapter != null ? _BorrowedHttpClientAdapter(adapter) : webDavAdapterFromSessionBox());
 
   final String baseUrl;
   final String folder;
   final String user;
   final String password;
+  final bool allowInsecureHttp;
   final Dio _dio;
   final bool _ownsDio;
 
-  static Dio _createDio(String user, String password, {HttpClientAdapter? adapter}) {
+  static Dio _createDio({HttpClientAdapter? adapter}) {
     final dio = Dio(
       BaseOptions(
         connectTimeout: const Duration(seconds: 15),
         sendTimeout: const Duration(seconds: 30),
         receiveTimeout: const Duration(seconds: 30),
-        headers: {'Authorization': 'Basic ${base64Encode(utf8.encode('$user:$password'))}'},
-        validateStatus: (s) => s != null && s < 500,
       ),
     );
     if (adapter != null) dio.httpClientAdapter = adapter;
@@ -166,41 +337,86 @@ class WebDavClient {
 
   String get dirUrl => '$normalizedBase${folderSegments.map(Uri.encodeComponent).join('/')}/';
 
+  Future<Response<T>> _request<T>(
+    String method,
+    String url, {
+    Object? data,
+    String? contentType,
+    Map<String, dynamic>? headers,
+    ResponseType responseType = ResponseType.plain,
+  }) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty) throw const SyncException('WebDAV 地址无效');
+    final loopback = const {'localhost', '127.0.0.1', '::1'}.contains(uri.host);
+    if (uri.scheme != 'https' && !(uri.scheme == 'http' && (loopback || allowInsecureHttp))) {
+      throw const SyncException('WebDAV 传输凭据需要 HTTPS');
+    }
+    return _dio.request<T>(url, data: data, options: Options(
+      method: method, contentType: contentType, responseType: responseType, followRedirects: false, validateStatus: (_) => true,
+      headers: {...?headers, 'Authorization': 'Basic ${base64Encode(utf8.encode('$user:$password'))}'},
+    ));
+  }
+
   static void ensureOk(Response<dynamic> r, String what) {
     final code = r.statusCode ?? 0;
+    final accepted = switch (r.requestOptions.method) {
+      'PROPFIND' => code == 207,
+      'MKCOL' => code == 201 || code == 405,
+      'GET' => code == 200,
+      'PUT' => code == 200 || code == 201 || code == 204,
+      'DELETE' => code == 200 || code == 204 || code == 404,
+      _ => false,
+    };
+    if (accepted) {
+      if (r.requestOptions.method == 'PUT' && code == 200 &&
+          (r.headers.value(Headers.contentTypeHeader)?.split(';').first.trim().toLowerCase() == 'text/html' || _htmlStart.hasMatch(r.data?.toString() ?? ''))) {
+        throw SyncException('$what失败：WebDAV 返回了 HTML 页面', statusCode: code);
+      }
+      return;
+    }
     if (code == 401) throw SyncException('$what：用户名或应用密码不对（坚果云要用"第三方应用密码"，不是登录密码）', statusCode: 401);
     if (code == 403) throw SyncException('$what被拒绝（HTTP 403），请检查账号权限或应用密码权限', statusCode: 403);
     if (code == 404) throw SyncException('$what失败：同步地址不存在（HTTP 404），请检查 WebDAV 根地址是否正确', statusCode: 404);
     if (code == 409) throw SyncException('$what失败：上级目录不存在或路径冲突（HTTP 409）', statusCode: 409);
-    if (code >= 400) throw SyncException('$what失败（HTTP $code）', statusCode: code);
+    throw SyncException('$what失败（HTTP $code）', statusCode: code);
+  }
+
+  void _checkDirectory(Response<String> response) {
+    ensureOk(response, '连接');
+    parseWebDavFileEntries(response.data ?? '');
   }
 
   /// 测试连接并确保目标同步目录存在：目录不存在时逐级 `MKCOL` 创建。
   Future<void> ensureDirectory() async {
-    final r = await _dio.request<dynamic>(dirUrl, options: Options(method: 'PROPFIND', headers: {'Depth': '0'}));
+    final r = await _request<String>('PROPFIND', dirUrl, headers: {'Depth': '0'});
     if (r.statusCode == 404) {
       var cur = normalizedBase;
       for (final seg in folderSegments) {
         cur = '$cur${Uri.encodeComponent(seg)}/';
-        final check = await _dio.request<dynamic>(cur, options: Options(method: 'PROPFIND', headers: {'Depth': '0'}));
+        final check = await _request<String>('PROPFIND', cur, headers: {'Depth': '0'});
         if (check.statusCode == 404) {
-          ensureOk(await _dio.request<dynamic>(cur, options: Options(method: 'MKCOL')), '创建同步文件夹');
+          final created = await _request<String>('MKCOL', cur);
+          ensureOk(created, '创建同步文件夹');
+          if (created.statusCode == 405) {
+            // 另一个客户端可能已抢先建好；也可能是服务器禁用了 MKCOL。
+            _checkDirectory(await _request<String>('PROPFIND', cur, headers: {'Depth': '0'}));
+          }
         } else {
-          ensureOk(check, '连接');
+          _checkDirectory(check);
         }
       }
     } else {
-      ensureOk(r, '连接');
+      _checkDirectory(r);
     }
   }
 
   /// 直接 `PROPFIND Depth: 1` 列出同步目录中的所有 `*.json` 文件及其元数据（`etag`/`lastModified`/`contentLength`）。
   /// 若目标目录不存在（HTTP 404）则按需调用 [ensureDirectory] 逐级建目录后重试，平时省去 1 次 `Depth: 0` RTT。
   Future<List<WebDavFileEntry>> listJsonFileEntries({bool ensureDirOn404 = true}) async {
-    var r = await _dio.request<String>(dirUrl, options: Options(method: 'PROPFIND', headers: {'Depth': '1'}, responseType: ResponseType.plain));
+    var r = await _request<String>('PROPFIND', dirUrl, headers: {'Depth': '1'});
     if (r.statusCode == 404 && ensureDirOn404) {
       await ensureDirectory();
-      r = await _dio.request<String>(dirUrl, options: Options(method: 'PROPFIND', headers: {'Depth': '1'}, responseType: ResponseType.plain));
+      r = await _request<String>('PROPFIND', dirUrl, headers: {'Depth': '1'});
     }
     ensureOk(r, '读取目录');
     return parseWebDavFileEntries(r.data ?? '');
@@ -213,7 +429,7 @@ class WebDavClient {
 
   /// 读取纯文本文件；[allowNotFound] 为 true 时 HTTP 404 返回 null。
   Future<String?> getText(String fileName, {required String what, bool allowNotFound = false}) async {
-    final r = await _dio.get<String>('$dirUrl${Uri.encodeComponent(fileName)}', options: Options(responseType: ResponseType.plain));
+    final r = await _request<String>('GET', '$dirUrl${Uri.encodeComponent(fileName)}');
     if (allowNotFound && r.statusCode == 404) return null;
     ensureOk(r, what);
     return r.data ?? '';
@@ -221,29 +437,35 @@ class WebDavClient {
 
   /// 上传 JSON 文本文件。
   Future<void> putJson(String fileName, String body, {String what = '上传'}) async {
-    final r = await _dio.put<dynamic>(
+    final r = await _request<String>(
+      'PUT',
       '$dirUrl${Uri.encodeComponent(fileName)}',
       data: body,
-      options: Options(contentType: 'application/json; charset=utf-8'),
+      contentType: 'application/json; charset=utf-8',
     );
     ensureOk(r, what);
   }
 
   /// 下载二进制文件（如头像）。
   Future<List<int>> getBytes(String fileName, {String what = '下载'}) async {
-    final r = await _dio.get<List<int>>('$dirUrl${Uri.encodeComponent(fileName)}', options: Options(responseType: ResponseType.bytes));
+    final r = await _request<List<int>>('GET', '$dirUrl${Uri.encodeComponent(fileName)}', responseType: ResponseType.bytes);
     ensureOk(r, what);
     return r.data ?? const [];
   }
 
   /// 上传二进制文件（如头像）。
   Future<void> putBytes(String fileName, Uint8List bytes, {String what = '上传'}) async {
-    final r = await _dio.put<dynamic>(
+    final r = await _request<String>(
+      'PUT',
       '$dirUrl${Uri.encodeComponent(fileName)}',
       data: Stream.fromIterable([bytes]),
-      options: Options(contentType: 'application/octet-stream', headers: {Headers.contentLengthHeader: bytes.length}),
+      contentType: 'application/octet-stream', headers: {Headers.contentLengthHeader: bytes.length},
     );
     ensureOk(r, what);
+  }
+
+  Future<void> delete(String fileName, {String what = '删除'}) async {
+    ensureOk(await _request<String>('DELETE', '$dirUrl${Uri.encodeComponent(fileName)}'), what);
   }
 
   /// 关闭内部自建的 [Dio]；由外部注入的 [Dio] 不在此处关闭。

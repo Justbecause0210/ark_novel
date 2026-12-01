@@ -30,6 +30,30 @@ void main() {
     expect(volumes[1].chapters.single.cid, '200');
   });
 
+  test('目录按查询参数提取章节并去重，拒绝无章节和不完整目录', () {
+    String table(String cells) => '<table class="css"><tr><td class="vcss">卷</td></tr><tr>$cells</tr></table>';
+    String cell(String query) => '<td class="ccss"><a href="reader.php?$query">章</a></td>';
+    final cells = ['cid=10', 'cid=11&amp;aid=2', 'aid=2&amp;cid=12&amp;lang=zh', 'aid=2&amp;cid=13', 'cid=10'].map(cell).join();
+    expect(Wenku8Parser.catalogue(table(cells)).single.chapters.map((c) => c.cid), ['10', '11', '12', '13']);
+    for (final invalid in ['<table class="css"></table>', table(''), table(cell('aid=2')), table(cell('cid=')), table(cells + cell('cid=x'))]) {
+      expect(() => Wenku8Parser.catalogue(invalid), throwsA(isA<Wenku8UnexpectedPageException>()));
+    }
+  });
+
+  test('正文容器中的登录、表单、简繁错误提示与纯插图区分处理', () {
+    String wrap(String html) => '<div id="content">$html</div>';
+    expect(() => Wenku8Parser.chapterContent(wrap('<form><input type="password">登录</form>')), throwsA(isA<Wenku8LoginRequiredException>()));
+    for (final invalid in [
+      '<form>请提交</form>',
+      for (final title in ['出现错误！', '出現錯誤！']) '<div class="blocktitle">$title</div><div class="blockcontent">维护</div>',
+    ]) {
+      expect(() => Wenku8Parser.chapterContent(wrap(invalid)), throwsA(isA<Wenku8UnexpectedPageException>()));
+    }
+    final chapter = Wenku8Parser.chapterContent(wrap('<img src="https://example.com/image.jpg">'));
+    expect(chapter.text, isEmpty);
+    expect(chapter.images, ['https://example.com/image.jpg']);
+  });
+
   test('正文：段落首行缩进，提取插图，去掉页脚', () {
     final content = Wenku8Parser.chapterContent(fixture('chapter.html'));
     expect(content.images, ['https://pic.wenku8.com/pictures/1/1973/100/1.jpg']);

@@ -244,9 +244,11 @@ class Wenku8Parser {
   static List<CatVolume> catalogue(String html) {
     final doc = parse(html);
     final table = doc.querySelector('table.css');
-    if (table == null) _throwUnexpected(doc, '未找到章节目录（可能作品尚未收录章节或页面异常）');
+    if (table == null || needsLoginDoc(doc) || isErrorPageDoc(doc)) _throwUnexpected(doc, '未找到章节目录（可能作品尚未收录章节或页面异常）');
 
     final List<CatVolume> volumes = [];
+    const invalid = '章节目录结构不完整';
+    final seen = <String>{};
     String? currentVolumeTitle;
     List<CatChapter> currentChapters = [];
 
@@ -266,15 +268,21 @@ class Wenku8Parser {
         if (linkEl == null) continue;
         final title = linkEl.text.trim();
         final href = linkEl.attributes['href']?.trim() ?? '';
-        if (title.isEmpty || href.isEmpty) continue;
-        final parts = href.split('&cid=');
-        currentChapters.add(CatChapter(title: title, cid: parts.length > 1 ? parts.last : ''));
+        String? cid;
+        try {
+          cid = Uri.tryParse(href)?.queryParameters['cid'];
+        } on FormatException {
+          _throwUnexpected(doc, invalid);
+        }
+        if (currentVolumeTitle == null || currentVolumeTitle.isEmpty || title.isEmpty || cid == null || !_digitsRe.hasMatch(cid)) _throwUnexpected(doc, invalid);
+        if (seen.add(cid)) currentChapters.add(CatChapter(title: title, cid: cid));
       }
     }
 
     if (currentVolumeTitle != null) {
       volumes.add(CatVolume(title: currentVolumeTitle, chapters: currentChapters));
     }
+    if (seen.isEmpty) _throwUnexpected(doc, invalid);
     return volumes;
   }
 
@@ -441,8 +449,8 @@ class Wenku8Parser {
   static bool needsLogin(String html) => needsLoginDoc(parse(html));
 
   static bool needsLoginDoc(Document doc) {
-    if (doc.querySelector('input[name=password]') != null) return true;
-    final title = doc.getElementsByClassName('blocktitle').firstOrNull?.text;
+    if (doc.querySelector('input[name=password], input[type=password]') != null) return true;
+    final title = doc.getElementsByClassName('blocktitle').firstOrNull?.text.trim();
     if (title != '出现错误！' && title != '出現錯誤！') return false;
     final message = doc.getElementsByClassName('blockcontent').firstOrNull?.text ?? '';
     return ['登录', '登錄', '登入'].any(message.contains);
@@ -459,7 +467,7 @@ class Wenku8Parser {
   static bool isErrorPage(String html) => isErrorPageDoc(parse(html));
 
   static bool isErrorPageDoc(Document doc) {
-    final t = doc.getElementsByClassName('blocktitle').firstOrNull?.text;
+    final t = doc.getElementsByClassName('blocktitle').firstOrNull?.text.trim();
     return t == '出现错误！' || t == '出現錯誤！';
   }
 
@@ -492,7 +500,10 @@ class Wenku8Parser {
   static Content chapterContent(String html) {
     final doc = parse(html);
     final Element? contentElement = doc.getElementById('content');
-    if (contentElement == null) _throwUnexpected(doc, '未获取到章节正文（可能登录失效或页面被拦截）');
+    if (contentElement == null || needsLoginDoc(doc) || isErrorPageDoc(doc) ||
+        contentElement.querySelector('form') != null || doc.querySelector('form #content') != null) {
+      _throwUnexpected(doc, '未获取到章节正文（可能登录失效或页面被拦截）');
+    }
 
     final List<String> images = [];
     for (final img in contentElement.querySelectorAll('img')) {

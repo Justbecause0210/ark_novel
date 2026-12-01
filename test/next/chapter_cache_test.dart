@@ -17,6 +17,26 @@ import 'package:ark_novel/next/read_state.dart';
 import 'package:ark_novel/next/session.dart';
 import 'package:ark_novel/next/widgets.dart';
 
+// LazyBox 反序列化这一项时正处于迁移循环中，可精确触发并发读写或一次读取失败。
+class _MigrationProbe {}
+
+class _ProbeAdapter extends TypeAdapter<_MigrationProbe> {
+  const _ProbeAdapter(this.onRead);
+  final void Function() onRead;
+
+  @override
+  int get typeId => 120;
+
+  @override
+  _MigrationProbe read(BinaryReader reader) {
+    onRead();
+    return _MigrationProbe();
+  }
+
+  @override
+  void write(BinaryWriter writer, _MigrationProbe obj) {}
+}
+
 class _FakeApi implements Api {
   _FakeApi(this.handler, {this.cancellableHandler});
   final Future<Content> Function(String aid, String cid) handler;
@@ -71,6 +91,52 @@ void main() {
   tearDownAll(() async {
     await Hive.close();
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+  });
+
+  test('迁移失败可重试，迁移中的并发就绪、读、写都等待计数重建', () async {
+    final old = await ChapterCache.ensureTextReady();
+    final idx = Hive.box('chapter_index');
+    await idx.delete('migrated');
+    await old.put('migration:1', {'t': '旧章', 'i': <String>[]});
+    await old.put('meta:migration', {'title': '离线书', 'total': 2});
+    var reads = 0;
+    late Future<LazyBox> retry;
+    late Future<void> concurrent;
+    Hive.registerAdapter(_ProbeAdapter(() {
+      if (++reads == 1) throw StateError('模拟读取旧库失败');
+      expect(idx.get('migrated'), isNull);
+      expect(identical(ChapterCache.ensureTextReady(), retry), isTrue);
+      concurrent = Future.wait([
+        ChapterCache.ensureTextReady().then((_) => expect(idx.get('migrated'), true)),
+        ChapterCache.get('migration', '1').then((v) {
+          expect(idx.get('migrated'), true);
+          expect(v?.text, '旧章');
+        }),
+        ChapterCache.put('migration', '2', Content(text: '新的一章', images: [])).then((ok) {
+          expect(idx.get('migrated'), true);
+          expect(ok, true);
+        }),
+      ]);
+    }));
+    await old.put('zzProbe', _MigrationProbe());
+    final opening = ChapterCache.open();
+    final first = ChapterCache.ensureTextReady();
+    expect(identical(ChapterCache.ensureTextReady(), first), isTrue);
+    await opening;
+    await expectLater(first, throwsStateError);
+    expect(idx.get('migrated'), isNull);
+    expect(old.isOpen, false);
+    retry = ChapterCache.ensureTextReady();
+    final migrated = await retry;
+    await concurrent;
+    expect(reads, 2);
+    expect(ChapterCache.count('migration'), 2);
+    expect(idx.get('migration:1'), 2);
+    expect(idx.get('migration:2'), 4);
+    expect(ChapterCache.metaOf('migration'), ('离线书', 2, '', ''));
+    expect(migrated.containsKey('meta:migration'), false);
+    await migrated.delete('zzProbe');
+    await ChapterCache.remove('migration');
   });
 
   test('压缩存储：新旧格式都能读，旧数据压一遍后内容不变', () async {

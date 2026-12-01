@@ -112,7 +112,9 @@ class ChapterCache {
     final prevPages = _pagesReady;
     final gen = ++_openGen;
     _text = null;
-    _textReady = null;
+    final textReady = Completer<LazyBox>();
+    _textReady = textReady;
+    textReady.future.ignore(); // 后台打开可能尚无等待者，显式等待仍会收到迁移错误。
     _pagesReady = null;
     PageStore._box = null;
     _cachedFileBytes = null;
@@ -127,44 +129,48 @@ class ChapterCache {
       await prevPages.future.then<void>((_) {}, onError: (_) {});
     }
 
-    final index = await Hive.openBox('chapter_index');
-    _index = index;
-    PageStore._stamp = index;
-    _rebuildCountsFromIndex();
+    try {
+      final index = await Hive.openBox('chapter_index');
+      if (gen != _openGen) throw StateError('章节缓存已重新打开');
+      _index = index;
+      PageStore._stamp = index;
+      _rebuildCountsFromIndex();
+    } catch (e, st) {
+      if (identical(_textReady, textReady)) _textReady = null;
+      textReady.completeError(e, st);
+      rethrow;
+    }
 
-    // 后台触发两个大 LazyBox 打开；忽略无人等待时的关闭竞态错误，显式 await ensure*Ready 仍会正常感知错误。
-    unawaited(_startOpenText(gen).then<void>((_) {}, onError: (_) {}));
+    unawaited(_startOpenText(gen, textReady));
     unawaited(_startOpenPages(gen).then<void>((_) {}, onError: (_) {}));
   }
 
-  static Future<LazyBox> _startOpenText(int gen) {
-    final completer = Completer<LazyBox>();
-    _textReady = completer;
-    () async {
-      try {
-        final box = await Hive.openLazyBox('chapters', compactionStrategy: _lazyCompaction);
-        if (gen != _openGen || _index == null || !_index!.isOpen || !box.isOpen) {
-          try {
-            if (box.isOpen) await box.close();
-          } catch (_) {}
-          if (!completer.isCompleted) completer.complete(box);
-          return;
-        }
-        _text = box;
-        if (_index!.get('migrated') != true) {
-          await _migrate(box);
-          if (gen == _openGen && _index!.isOpen) _rebuildCountsFromIndex();
-        }
-        if (gen == _openGen && box.isOpen) {
-          unawaited(_refreshFileBytes(box, gen));
-        }
-        if (!completer.isCompleted) completer.complete(box);
-      } catch (e, st) {
-        if (identical(_textReady, completer)) _textReady = null;
-        if (!completer.isCompleted) completer.completeError(e, st);
+  static Future<void> _startOpenText(int gen, Completer<LazyBox> completer) async {
+    LazyBox? opened;
+    try {
+      final box = opened = await Hive.openLazyBox('chapters', compactionStrategy: _lazyCompaction);
+      void checkGeneration() {
+        if (gen != _openGen || _index?.isOpen != true || !box.isOpen) throw StateError('章节缓存已重新打开');
       }
-    }();
-    return completer.future;
+      checkGeneration();
+      if (_idx.get('migrated') != true) {
+        await _migrate(box);
+        checkGeneration();
+        _rebuildCountsFromIndex();
+        await _idx.put('migrated', true);
+        checkGeneration();
+      }
+      _text = box;
+      unawaited(_refreshFileBytes(box, gen));
+      completer.complete(box);
+    } catch (e, st) {
+      try {
+        if (opened?.isOpen == true) await opened!.close();
+      } catch (_) {}
+      completer.completeError(e, st);
+    } finally {
+      if (identical(_textReady, completer)) _textReady = null;
+    }
   }
 
   static Future<LazyBox> _startOpenPages(int gen) {
@@ -192,11 +198,13 @@ class ChapterCache {
 
   /// 确保 `chapters` LazyBox 已完成打开与一次性迁移。
   static Future<LazyBox> ensureTextReady() {
-    final existing = _text;
-    if (existing != null && existing.isOpen) return Future.value(existing);
     final ready = _textReady;
     if (ready != null) return ready.future;
-    return _startOpenText(_openGen);
+    final existing = _text;
+    if (existing != null && existing.isOpen) return Future.value(existing);
+    final opening = _textReady = Completer<LazyBox>();
+    unawaited(_startOpenText(_openGen, opening));
+    return opening.future;
   }
 
   /// 确保 `pages` LazyBox 已完成打开。
@@ -222,7 +230,6 @@ class ChapterCache {
         await idx.put(key, (v['t'] as String).length);
       }
     }
-    await idx.put('migrated', true);
   }
 
   /// 缓存的一章；没有、或者存坏了（解压不了）返回 null，当作没缓存重新取。
