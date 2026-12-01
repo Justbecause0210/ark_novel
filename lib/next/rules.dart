@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import 'hant.dart';
 import 'sync_merge.dart';
 import 'sync_validation.dart';
 
@@ -107,8 +108,20 @@ class ReplaceRules {
     }
     _cachedRaw = raw;
     _cachedList = List<ReplaceRule>.unmodifiable(out);
+    _hantSource = _hantRules = null;
     _matcherCache.clear();
     return _cachedList;
+  }
+
+  static List<ReplaceRule>? _hantSource, _hantRules;
+  static Hant? _converter;
+
+  static List<ReplaceRule> traditionalView(Hant hant) {
+    final source = allView();
+    if (identical(source, _hantSource) && identical(hant, _converter)) return _hantRules!;
+    _hantSource = source;
+    _converter = hant;
+    return _hantRules = List.unmodifiable(source.map((r) => r.copyWith(pattern: hant.convert(r.pattern), replacement: hant.convert(r.replacement))));
   }
 
   /// 返回可变副本，兼容调用方原地增删改。
@@ -137,13 +150,14 @@ class ReplaceRules {
   static void notifyChanged() {
     _cachedRaw = _unset;
     _cachedList = const [];
+    _hantSource = _hantRules = null;
     _matcherCache.clear();
     changes.value++;
   }
 
   static final _backref = RegExp(r'\$(\d)');
   static final _compiled = <String, RegExp>{};
-  static final _matcherCache = <String, _MarkMatcher>{};
+  static final _matcherCache = <(String, List<ReplaceRule>), _MarkMatcher>{};
 
   static RegExp _regex(String pattern) {
     final hit = _compiled.remove(pattern);
@@ -183,13 +197,14 @@ class ReplaceRules {
     final list = rules ?? allView();
     if (list.isEmpty) return const [];
     final _MarkMatcher matcher;
-    if (rules == null || identical(rules, _cachedList)) {
-      final hit = _matcherCache.remove(aid);
+    if (rules == null || identical(list, _cachedList) || identical(list, _hantRules)) {
+      final key = (aid, list);
+      final hit = _matcherCache.remove(key);
       if (hit != null) {
-        matcher = _matcherCache[aid] = hit;
+        matcher = _matcherCache[key] = hit;
       } else {
         if (_matcherCache.length >= 16) _matcherCache.remove(_matcherCache.keys.first);
-        matcher = _matcherCache[aid] = _MarkMatcher.compile(list, aid);
+        matcher = _matcherCache[key] = _MarkMatcher.compile(list, aid);
       }
     } else {
       matcher = _MarkMatcher.compile(list, aid);

@@ -103,7 +103,7 @@ class _ScrollBodyState extends State<ScrollBody> {
     if (identical(_blocksText, text) && _blocksSpacing == widget.paragraphSpacing) return;
     _blocksText = text;
     _blocksSpacing = widget.paragraphSpacing;
-    if (text.trim().isEmpty) {
+    if (!widget.chapter.hasBodyText) {
       _blocks = const [];
       return;
     }
@@ -236,7 +236,7 @@ class _ScrollBodyState extends State<ScrollBody> {
     _reportScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _reportScheduled = false;
-      if (!mounted || !_controller.hasClients || !_autoOffsetPending) return;
+      if (!_ownsNav || !_controller.hasClients || !_autoOffsetPending) return;
       _autoOffsetPending = false;
       widget.onOffset(_charAtTop());
     });
@@ -244,7 +244,7 @@ class _ScrollBodyState extends State<ScrollBody> {
   }
 
   bool? _autoStep(double dy) {
-    if (!mounted || !_controller.hasClients) return null;
+    if (!_ownsNav || !_controller.hasClients) return null;
     final pos = _controller.position;
     if (pos.maxScrollExtent <= 0 || pos.pixels >= pos.maxScrollExtent - 1.5) {
       widget.onEnd();
@@ -266,26 +266,30 @@ class _ScrollBodyState extends State<ScrollBody> {
     return true;
   }
 
+  bool get _ownsNav => mounted && (widget.nav == null || identical(widget.nav?._owner, this));
+
+  void _bindNav() => widget.nav?.bind(this,
+    next: () => _page(1), prev: () => _page(-1), scrollBy: _nudge, autoScrollStep: _autoStep, reportAutoOffset: _reportAutoOffset,
+    toFraction: (f) {
+      if (_ownsNav && _controller.hasClients) _controller.jumpTo(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
+    },
+  );
+
   @override
   void initState() {
     super.initState();
     widget.highlight?.addListener(_onHighlight);
-    widget.nav
-      ?..next = (() => _page(1))
-      ..prev = (() => _page(-1))
-      ..scrollBy = _nudge
-      ..autoScrollStep = _autoStep
-      ..reportAutoOffset = _reportAutoOffset
-      ..toPage = null
-      ..toFraction = ((f) {
-        if (_controller.hasClients) _controller.jumpTo(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
-      });
+    _bindNav();
     WidgetsBinding.instance.addPostFrameCallback((_) => _restore());
   }
 
   @override
   void didUpdateWidget(ScrollBody old) {
     super.didUpdateWidget(old);
+    if (old.nav != widget.nav) {
+      old.nav?.unbind(this);
+      _bindNav();
+    }
     if (widget.highlight != old.highlight) {
       old.highlight?.removeListener(_onHighlight);
       widget.highlight?.addListener(_onHighlight);
@@ -296,8 +300,8 @@ class _ScrollBodyState extends State<ScrollBody> {
 
   @override
   void dispose() {
+    widget.nav?.unbind(this);
     _restoreToken++;
-    if (widget.nav?.reportAutoOffset == _reportAutoOffset) widget.nav?.reportAutoOffset = null;
     widget.highlight?.removeListener(_onHighlight);
     _mountedBlocks.clear();
     _controller.dispose();
@@ -305,7 +309,7 @@ class _ScrollBodyState extends State<ScrollBody> {
   }
 
   void _nudge(double dy) {
-    if (!_controller.hasClients) return;
+    if (!_ownsNav || !_controller.hasClients) return;
     final p = _controller.position;
     final to = (p.pixels + dy).clamp(0.0, p.maxScrollExtent);
     if (AppMotion.reduce(context)) {
@@ -317,6 +321,7 @@ class _ScrollBodyState extends State<ScrollBody> {
 
   /// 滚一屏（留一点重叠）；已经到底再往后就去下一章。
   void _page(int dir) {
+    if (!_ownsNav) return;
     if (!_controller.hasClients) return;
     final p = _controller.position;
     if (dir > 0 && p.pixels >= p.maxScrollExtent - 2) return widget.onNext?.call();
@@ -429,7 +434,7 @@ class _ScrollBodyState extends State<ScrollBody> {
   Widget build(BuildContext context) {
     final c = widget.chapter;
     _syncBlocks();
-    final hasText = c.text.trim().isNotEmpty;
+    final hasText = c.hasBodyText;
     final mediaSize = MediaQuery.sizeOf(context);
     final width = mediaSize.width - widget.margin * 2;
     final imgDecodeSize = Size(math.max(1.0, width), math.max(1.0, mediaSize.height));
@@ -449,7 +454,7 @@ class _ScrollBodyState extends State<ScrollBody> {
         } else if (n is ScrollEndNotification && !_internalJump) {
           // 跳转与最后一次拖动均可能先通知、后布局；用完成布局的可见子项保存进度。
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) widget.onOffset(_charAtTop());
+            if (_ownsNav) widget.onOffset(_charAtTop());
           });
           WidgetsBinding.instance.ensureVisualUpdate();
           if (n.metrics.maxScrollExtent <= 0 || n.metrics.pixels >= n.metrics.maxScrollExtent - 40) widget.onEnd();

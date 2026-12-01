@@ -146,8 +146,8 @@ class PagedBody extends StatefulWidget {
 
 class _PagedBodyState extends State<PagedBody> {
   final _curl = PageCurlController();
-  final _keys = <int, GlobalKey>{};
-  final _pageParaKeys = <int, List<(int, GlobalKey)>>{};
+  final _mountedText = <_PageTextState>{};
+  int get debugMountedTextKeys => _mountedText.length;
   PageController? _controller;
   List<int> _starts = const [0];
   Object? _sig;
@@ -163,7 +163,6 @@ class _PagedBodyState extends State<PagedBody> {
   double _width = 0;
   Size _imgBox = Size.zero; // 插图页的大小（整页，双页时一半），按它提前解码
   Size _layoutSize = Size.zero;
-  Chapter? _fetched; // 已经开始在后台下载整章插图的那一章
   FlowPages? _prev, _next;
   int _base = 0; // 滑动翻页时 PageView 的第 0 项是不是上一章（是的话为 1）
   bool _peekScheduled = false;
@@ -187,24 +186,24 @@ class _PagedBodyState extends State<PagedBody> {
     if (hl != null) _followOffset(hl.$1);
   }
 
+  void _bindNav() => widget.nav?.bind(this, next: () => _step(1), prev: () => _step(-1), toPage: _jump);
+
   @override
   void initState() {
     super.initState();
     _cur = widget.startOffset;
     _anchor = widget.startOffset;
     widget.highlight?.addListener(_onHighlight);
-    widget.nav
-      ?..next = (() => _step(1))
-      ..prev = (() => _step(-1))
-      ..autoScrollStep = null
-      ..reportAutoOffset = null
-      ..toFraction = null
-      ..toPage = _jump;
+    _bindNav();
   }
 
   @override
   void didUpdateWidget(PagedBody old) {
     super.didUpdateWidget(old);
+    if (old.nav != widget.nav) {
+      old.nav?.unbind(this);
+      _bindNav();
+    }
     _meCache = null; // spanOf、volumeProgress 是阅读页每次 build 新建的闭包
     if (widget.highlight != old.highlight) {
       old.highlight?.removeListener(_onHighlight);
@@ -216,6 +215,7 @@ class _PagedBodyState extends State<PagedBody> {
 
   @override
   void dispose() {
+    widget.nav?.unbind(this);
     widget.highlight?.removeListener(_onHighlight);
     _controller?.dispose();
     super.dispose();
@@ -223,7 +223,7 @@ class _PagedBodyState extends State<PagedBody> {
 
   Chapter get _c => widget.chapter;
 
-  bool get _hasText => _c.text.trim().isNotEmpty;
+  bool get _hasText => _c.hasBodyText;
 
   // 本章的 FlowPages：每帧会被 _units、_total、_slot 等用很多次，排版变了或者 widget 换了才重建
   FlowPages? _meCache;
@@ -291,7 +291,7 @@ class _PagedBodyState extends State<PagedBody> {
     var layout = _peekLayout[key];
     if (layout == null) {
       if (_peekLayout.length >= 4) _peekLayout.remove(_peekLayout.keys.first);
-      final has = p.chapter.text.trim().isNotEmpty;
+      final has = p.chapter.hasBodyText;
       final h = has ? PaginateCache.headingHeightCached(p.title, widget.style, size.width) : 0.0;
       layout = _peekLayout[key] = (h, has ? _paged(p.chapter, p.title, size, h) : const [0]);
     }
@@ -349,10 +349,9 @@ class _PagedBodyState extends State<PagedBody> {
     return (page + _me.covers + _lead) ~/ _cols;
   }
 
-  GlobalKey _keyFor(int page) => _keys.putIfAbsent(page, GlobalKey.new);
-
   /// 底部进度条拖到第几屏
   void _jump(int unit) {
+    if (!mounted || (widget.nav != null && !identical(widget.nav?._owner, this))) return;
     final p = unit.clamp(0, math.max(_units - 1, 0)).toInt();
     if (widget.curl) {
       _curl.goTo(p);
@@ -366,7 +365,7 @@ class _PagedBodyState extends State<PagedBody> {
     if (nav == null) return;
     // 在 build 里分页后也要更新，推迟到这一帧画完，免得在 build 期间通知别的组件
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) nav.page.value = (_page, _units);
+      if (mounted && identical(nav._owner, this)) nav.page.value = (_page, _units);
     });
   }
 
@@ -391,7 +390,7 @@ class _PagedBodyState extends State<PagedBody> {
     }
   }
 
-  /// 插图章：整章的图按顺序在后台低优预取；当前屏与下一屏的图及临近章末时下一章首图提前解码，翻过去直接出图。
+  /// 提前解码本屏、下一屏和临近章末时的下一章首图。整章字节预取由阅读页管理。
   void _prefetch() {
     if (_imgBox.isEmpty) return;
     _precacheCovers();
@@ -402,16 +401,6 @@ class _PagedBodyState extends State<PagedBody> {
       }
     }
     if (_c.images.isEmpty) return;
-    if (!identical(_fetched, _c)) {
-      _fetched = _c;
-      if (!isWebPreview) {
-        try {
-          ProviderScope.containerOf(context, listen: false).read(imageStoreProvider).prefetch(_c.images);
-        } on Object {
-          // 兼容未实现 prefetch 的轻量测试桩
-        }
-      }
-    }
     final skip = _lead + _me.covers;
     for (var i = _page * _cols - skip; i < (_page + 2) * _cols - skip; i++) {
       if (i >= _textPages && i < _total) NetImage.precache(context, _c.images[i - _textPages], _imgBox, fit: BoxFit.contain);
@@ -502,19 +491,13 @@ class _PagedBodyState extends State<PagedBody> {
     final useLiveHighlight = live && identical(c, _c) && widget.highlight != null && widget.spanOfHighlight != null;
     final strut = readerStrut(widget.style);
     Widget buildPageText(SpanOf spanBuilder) {
-      if (widget.paragraphSpacing <= 0) {
-        return material.Text.rich(spanBuilder(f.starts[i], end), key: live ? _keyFor(i) : null, textScaler: TextScaler.noScaling, strutStyle: strut);
+      Widget textAt(int start, int end) {
+        final span = spanBuilder(start, end);
+        if (!live || !identical(c, _c)) return material.Text.rich(span, textScaler: TextScaler.noScaling, strutStyle: strut);
+        return _PageText(page: i, start: start, span: span, strut: strut, registry: _mountedText);
       }
+      if (widget.paragraphSpacing <= 0) return textAt(f.starts[i], end);
       final ranges = splitParagraphRanges(c.text, f.starts[i], end);
-      List<(int, GlobalKey)>? tracked;
-      if (live && identical(c, _c)) {
-        final existing = _pageParaKeys[i];
-        if (existing != null && existing.length == ranges.length && List.generate(ranges.length, (idx) => existing[idx].$1 == ranges[idx].$1).every((x) => x)) {
-          tracked = existing;
-        } else {
-          tracked = _pageParaKeys[i] = [for (final r in ranges) (r.$1, GlobalKey())];
-        }
-      }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -522,12 +505,7 @@ class _PagedBodyState extends State<PagedBody> {
           for (var idx = 0; idx < ranges.length; idx++)
             Padding(
               padding: idx + 1 < ranges.length ? EdgeInsets.only(bottom: widget.paragraphSpacing) : EdgeInsets.zero,
-              child: material.Text.rich(
-                spanBuilder(ranges[idx].$1, ranges[idx].$2),
-                key: tracked?[idx].$2,
-                textScaler: TextScaler.noScaling,
-                strutStyle: strut,
-              ),
+              child: textAt(ranges[idx].$1, ranges[idx].$2),
             ),
         ],
       );
@@ -593,9 +571,7 @@ class _PagedBodyState extends State<PagedBody> {
     for (var k = 0; k < _cols; k++) {
       final p = _page * _cols + k - _lead - _me.covers;
       if (p < 0 || p >= _textPages) continue;
-      final idx = widget.paragraphSpacing <= 0
-          ? _hitOffsetInKey(_keyFor(p), _starts[p], global)
-          : _hitOffsetInKeys(_pageParaKeys[p] ?? const [], global);
+      final idx = _hitOffsetInKeys(_mountedText.where((t) => t.widget.page == p).map((t) => (t.widget.start, t.textKey)), global);
       if (idx == null) continue;
       final m = _markAtOffset(_c, idx);
       if (m != null) {
@@ -629,7 +605,10 @@ class _PagedBodyState extends State<PagedBody> {
     if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
   }
 
-  void _step(int delta) => widget.curl ? (delta > 0 ? _curl.next() : _curl.prev()) : _slide(delta);
+  void _step(int delta) {
+    if (!mounted || (widget.nav != null && !identical(widget.nav?._owner, this))) return;
+    widget.curl ? (delta > 0 ? _curl.next() : _curl.prev()) : _slide(delta);
+  }
 
   void _slide(int delta) {
     final target = _page + delta;
@@ -671,8 +650,6 @@ class _PagedBodyState extends State<PagedBody> {
           // 其他情况不报：进度留着原来的位置（页中间也行），换了版面还能回到同一处
           final report = keep >= kToEnd;
           if (report) _anchor = _cur;
-          _keys.clear();
-          _pageParaKeys.clear();
           _publish();
           _imgBox = Size(box.maxWidth / cols, box.maxHeight);
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -784,4 +761,35 @@ class _PagedBodyState extends State<PagedBody> {
       },
     );
   }
+}
+
+class _PageText extends StatefulWidget {
+  const _PageText({required this.page, required this.start, required this.span, required this.strut, required this.registry});
+
+  final int page, start;
+  final InlineSpan span;
+  final StrutStyle strut;
+  final Set<_PageTextState> registry;
+
+  @override
+  State<_PageText> createState() => _PageTextState();
+}
+
+class _PageTextState extends State<_PageText> {
+  final textKey = GlobalKey();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.registry.add(this);
+  }
+
+  @override
+  void dispose() {
+    widget.registry.remove(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => material.Text.rich(widget.span, key: textKey, textScaler: TextScaler.noScaling, strutStyle: widget.strut);
 }

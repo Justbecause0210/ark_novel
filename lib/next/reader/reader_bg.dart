@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show SynchronousFuture, Uint8List, kIsWeb;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -74,6 +74,42 @@ class ReaderBgImageController extends Notifier<String?> {
 
 final readerBgImageProvider = NotifierProvider<ReaderBgImageController, String?>(ReaderBgImageController.new);
 
+/// 在取得原图尺寸后同时限制长边和总像素，并保留极窄图片的至少一个像素。
+Size readerDecodeTarget(Size original, Size viewport, {required BoxFit fit}) {
+  final w = original.width, h = original.height;
+  final screenScale = fit == BoxFit.cover ? math.max(viewport.width / w, viewport.height / h) : math.min(viewport.width / w, viewport.height / h);
+  final scale = [1.0, screenScale, 2560 / math.max(w, h), math.sqrt(3 * 1024 * 1024 / (w * h))].reduce(math.min);
+  return Size(math.max(1, (w * scale).floorToDouble()), math.max(1, (h * scale).floorToDouble()));
+}
+
+class ReaderBudgetImage extends ImageProvider<Object> {
+  ReaderBudgetImage.file(String path, this.viewport)
+      : identity = path, fit = BoxFit.cover, load = (() => ui.ImmutableBuffer.fromFilePath(path));
+
+  ReaderBudgetImage.bytes(Uint8List bytes, this.viewport)
+      : identity = _ids[bytes] ??= Object(), fit = BoxFit.contain, load = (() => ui.ImmutableBuffer.fromUint8List(bytes));
+
+  static final _ids = Expando<Object>();
+  final Object identity;
+  final Size viewport;
+  final BoxFit fit;
+  final Future<ui.ImmutableBuffer> Function() load;
+
+  @override
+  Future<Object> obtainKey(ImageConfiguration configuration) => SynchronousFuture((identity, viewport, fit));
+
+  @override
+  ImageStreamCompleter loadImage(Object key, ImageDecoderCallback decode) => MultiFrameImageStreamCompleter(codec: _codec(decode), scale: 1);
+
+  Future<ui.Codec> _codec(ImageDecoderCallback decode) async {
+    final buffer = await load();
+    return decode(buffer, getTargetSize: (w, h) {
+      final target = readerDecodeTarget(Size(w.toDouble(), h.toDouble()), viewport, fit: fit);
+      return ui.TargetImageSize(width: target.width.toInt(), height: target.height.toInt());
+    });
+  }
+}
+
 /// 阅读器背景层：按主题底色 → 自定义背景图（带透明度与可读性柔和遮罩）→ 程序化纸张纹理叠放。
 /// 底色动画与静态图片/纹理层拆分为独立 [RepaintBoundary]，切主题/调暖色不连带重绘纹理；
 /// 宣纸（1）与复古纸（2）烘焙为共享缓存 [ui.Image]，复用并按需释放显存。
@@ -118,15 +154,14 @@ class ReaderBackground extends StatelessWidget {
     final veilAlpha = isDark ? 0.22 : 0.14;
 
     final mq = MediaQuery.maybeOf(context);
-    final cacheW = mq == null ? null : (mq.size.width * mq.devicePixelRatio).round().clamp(360, 2400);
+    final viewport = mq == null ? const Size.square(2048) : mq.size * mq.devicePixelRatio;
 
     Widget? imageNode;
     if (hasImage) {
-      Widget img = Image.file(
-        File(imagePath!),
+      Widget img = Image(
+        image: ReaderBudgetImage.file(imagePath!, viewport),
         fit: BoxFit.cover,
         opacity: AlwaysStoppedAnimation<double>(clampedOpacity),
-        cacheWidth: cacheW,
         filterQuality: FilterQuality.medium,
         gaplessPlayback: true,
         errorBuilder: (_, _, _) => const SizedBox.shrink(),
