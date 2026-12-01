@@ -165,9 +165,16 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
 
     var cleared = false;
+    final bothBlocked = Completer<void>();
+    final challengeStarted = Completer<void>();
+    final blocked = <String>{};
     final challengeCalls = <String>[];
     final net = _FakeAdapter((o) async {
-      if (!cleared) return ResponseBody.fromBytes(const [], 403);
+      if (!cleared) {
+        blocked.add(o.uri.path);
+        if (blocked.length == 2 && !bothBlocked.isCompleted) bothBlocked.complete();
+        return ResponseBody.fromBytes(const [], 403);
+      }
       return ResponseBody.fromBytes(_jpeg(o.uri.path.endsWith('1.jpg') ? 1 : 2), 200);
     });
     final gate = Completer<void>();
@@ -176,6 +183,7 @@ void main() {
         imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net),
         imageChallengeProvider.overrideWithValue((url) async {
           challengeCalls.add(url);
+          if (!challengeStarted.isCompleted) challengeStarted.complete();
           await gate.future;
           cleared = true;
           return Uint8List.fromList(_jpeg(url.endsWith('1.jpg') ? 1 : 2));
@@ -187,12 +195,13 @@ void main() {
 
     final f1 = store.load('https://pic.wenku8.com/pictures/1/1/1.jpg');
     final f2 = store.load('https://pic.wenku8.com/pictures/1/1/2.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await Future.wait([challengeStarted.future, bothBlocked.future]);
     expect(challengeCalls, hasLength(1));
     gate.complete();
 
     expect(await f1, _jpeg(1));
     expect(await f2, _jpeg(2));
+    expect(net.urls, hasLength(3));
     expect(challengeCalls, hasLength(1));
   });
 
@@ -494,17 +503,14 @@ void main() {
     await allSlotsStarted.future.timeout(const Duration(seconds: 5));
     started.clear();
 
-    // 高优按 h1 → h2 → h3 依次入队，低优按 l1 → l2 依次入队（间隔避开异步 File.exists 线程池乱序）
-    final h1 = store.load('https://img.example/h1.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-    final h2 = store.load('https://img.example/h2.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-    final h3 = store.load('https://img.example/h3.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-    final l1 = store.loadWithPriority('https://img.example/l1.jpg', lowPriority: true);
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-    final l2 = store.loadWithPriority('https://img.example/l2.jpg', lowPriority: true);
-    await Future<void>.delayed(const Duration(milliseconds: 25));
+    final queuedJobs = <Future<Uint8List>>[];
+    for (final name in ['h1', 'h2', 'h3', 'l1', 'l2']) {
+      final queued = Completer<String>();
+      store.onDownloadQueued = queued.complete;
+      final url = 'https://img.example/$name.jpg';
+      queuedJobs.add(store.loadWithPriority(url, lowPriority: name.startsWith('l')));
+      expect(await queued.future, url);
+    }
 
     // 逐个释放槽位并等待下一条确定唤醒，验证高优按 LIFO（h3, h2, h1）唤醒，随后低优按 FIFO（l1, l2）唤醒
     for (var i = 1; i <= 5; i++) {
@@ -513,7 +519,7 @@ void main() {
       await nextStart.future.timeout(const Duration(seconds: 5));
     }
     gates['s6.jpg']!.complete();
-    await Future.wait([...slotFutures, h1, h2, h3, l1, l2]);
+    await Future.wait([...slotFutures, ...queuedJobs]);
 
     expect(started, ['h3.jpg', 'h2.jpg', 'h1.jpg', 'l1.jpg', 'l2.jpg']);
   });
@@ -527,9 +533,13 @@ void main() {
     final cancelledUrls = <String>[];
     final gates = <String, Completer<void>>{};
     final started = <String>[];
+    final sharedStarted = Completer<CancelToken>();
+    final blockersStarted = Completer<void>();
     final net = _FakeAdapter(null, (o, cancelFuture) async {
       final name = o.uri.pathSegments.last;
       started.add(name);
+      if (name == 'shared.jpg') sharedStarted.complete(o.cancelToken!);
+      if (started.length == ImageStore.maxNet && !blockersStarted.isCompleted) blockersStarted.complete();
       final gate = gates[name];
       if (gate != null) {
         var wasCancelled = false;
@@ -553,11 +563,11 @@ void main() {
     gates['shared.jpg'] = Completer<void>();
     final fA = store.load('https://img.example/shared.jpg');
     final fB = store.load('https://img.example/shared.jpg#crop=0,0,0.5,1');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final transportToken = await sharedStarted.future;
     expect(started, ['shared.jpg']);
 
     store.cancel('https://img.example/shared.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(transportToken.isCancelled, isFalse);
     expect(cancelledUrls, isEmpty);
 
     final expectA = expectLater(fA, throwsA(isA<ImageCancelled>()));
@@ -573,9 +583,12 @@ void main() {
       gates['b$i.jpg'] = Completer<void>();
     }
     final blockers = [for (var i = 1; i <= ImageStore.maxNet; i++) store.load('https://img.example/b$i.jpg')];
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-    final waiter = store.load('https://img.example/waiter.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await blockersStarted.future;
+    const waiterUrl = 'https://img.example/waiter.jpg';
+    final queued = Completer<String>();
+    store.onDownloadQueued = queued.complete;
+    final waiter = store.load(waiterUrl);
+    expect(await queued.future, waiterUrl);
     expect(started, isNot(contains('waiter.jpg')));
 
     final expectB1Cancelled = expectLater(blockers.first, throwsA(isA<ImageCancelled>()));

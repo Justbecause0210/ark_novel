@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -207,7 +208,7 @@ void main() {
     });
 
     final service = UnlockService(c.read(unlockServiceProviderRefProbeProvider), apiDioBuilder: () => Dio()..httpClientAdapter = adapter);
-    final chapter = await service.chapter('10', '20', () async => const []);
+    final chapter = await service.chapter('10', '20', (_) async => const []);
     expect(chapter.text, '第一段\n第二段');
     expect(chapter.images, ['https://pic.example.invalid/a.jpg']);
 
@@ -252,15 +253,40 @@ void main() {
       ),
     ];
 
-    final got = await service.chapter('1234', '101', () async => cat);
+    final got = await service.chapter('1234', '101', (_) async => cat);
     expect(got.text, '第一段内容‧测试。\n第二段内容。');
     expect(txtAdapter.requests.first.uri.toString(), 'https://dl1.example.invalid/book/1/1234.txt');
     expect(txtAdapter.requests[1].uri.toString(), 'https://dl2.example.invalid/book/1234.txt');
 
     await expectLater(
-      service.chapter('1234', '102', () async => cat),
+      service.chapter('1234', '102', (_) async => cat),
       throwsA(isA<ChapterLockedException>().having((e) => e.message, 'message', '本章无法从整本文本中获取。')),
     );
+  });
+
+  test('阅读器与下载共享整书目录，只有最后一个等待者退出才中断', () async {
+    final config = _sampleAddonJson()..remove('api');
+    await c.read(unlockAddonProvider.notifier).importText(UnlockAddonCodec.encodeToken(config));
+    final service = c.read(unlockServiceProvider);
+    final started = Completer<CancelToken>();
+    Future<List<CatVolume>> catalogue(CancelToken token) async {
+      started.complete(token);
+      throw await token.whenCancel;
+    }
+
+    final first = CancelToken();
+    final second = CancelToken();
+    final a = service.chapter('shared', '1', catalogue, cancelToken: first);
+    final internal = await started.future;
+    final b = service.chapter('shared', '2', catalogue, cancelToken: second);
+    await Future<void>.delayed(Duration.zero);
+    first.cancel('退出阅读器');
+    await expectLater(a, throwsA(isA<DioException>()));
+    expect(internal.isCancelled, isFalse);
+    second.cancel('暂停下载');
+    await expectLater(b, throwsA(isA<DioException>()));
+    expect(internal.isCancelled, isTrue);
+    expect(ChapterCache.count('shared'), 0);
   });
 
   testWidgets('设置页正确展示未导入、导入后与移除后的妙妙小工具界面', (tester) async {
@@ -330,8 +356,8 @@ void main() {
       },
     );
 
-    final c1 = await service.chapter('10', '1', () async => const []);
-    final c2 = await service.chapter('10', '2', () async => const []);
+    final c1 = await service.chapter('10', '1', (_) async => const []);
+    final c2 = await service.chapter('10', '2', (_) async => const []);
     expect(c1.text, contains('正文内容'));
     expect(c2.text, contains('正文内容'));
     expect(buildCount, 1);

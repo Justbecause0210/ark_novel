@@ -244,7 +244,7 @@ class CachePage extends ConsumerWidget {
                               const SizedBox(height: 4),
                               AppProgressBar(value: total == 0 ? 0 : done / total, minHeight: 4, borderRadius: 2),
                               const SizedBox(height: 4),
-                              Text('$done/$total 章 · ${ChapterCache.sizeLabel(b.key)}${t?.running ?? false ? ' · 下载中' : ''}', style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+                              Text('正文 $done/$total 章 · ${ChapterCache.sizeLabel(b.key)}${t?.running ?? false ? ' · 下载中' : ''}${t?.error == null ? '' : ' · ${t!.error}'}', style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
                             ],
                           ),
                           onTap: () {

@@ -94,7 +94,8 @@ class _ScrollBodyState extends State<ScrollBody> {
   List<(int, int)> _blocks = const [];
   String? _blocksText;
   double? _blocksSpacing;
-  DateTime _lastAutoReport = DateTime.fromMillisecondsSinceEpoch(0);
+  Duration? _lastAutoReport;
+  bool _reportScheduled = false;
   int _restoreToken = 0;
 
   void _syncBlocks() {
@@ -231,9 +232,15 @@ class _ScrollBodyState extends State<ScrollBody> {
   }
 
   void _reportAutoOffset() {
-    if (!_autoOffsetPending || !mounted || !_controller.hasClients) return;
-    _autoOffsetPending = false;
-    widget.onOffset(_charAtTop());
+    if (!_autoOffsetPending || _reportScheduled) return;
+    _reportScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _reportScheduled = false;
+      if (!mounted || !_controller.hasClients || !_autoOffsetPending) return;
+      _autoOffsetPending = false;
+      widget.onOffset(_charAtTop());
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   bool? _autoStep(double dy) {
@@ -246,8 +253,9 @@ class _ScrollBodyState extends State<ScrollBody> {
     final next = (pos.pixels + dy).clamp(0.0, pos.maxScrollExtent);
     _jumpWithoutReporting(next);
     _autoOffsetPending = true;
-    final now = DateTime.now();
-    if (now.difference(_lastAutoReport) >= const Duration(milliseconds: 500) || next >= pos.maxScrollExtent - 1.5) {
+    final now = WidgetsBinding.instance.currentSystemFrameTimeStamp;
+    final last = _lastAutoReport;
+    if (last == null || now - last >= const Duration(milliseconds: 500) || next >= pos.maxScrollExtent - 1.5) {
       _lastAutoReport = now;
       _reportAutoOffset();
     }

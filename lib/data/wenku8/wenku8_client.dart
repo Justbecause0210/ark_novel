@@ -6,9 +6,10 @@ import 'dart:typed_data';
 
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:dio_cookie_manager/dio_cookie_manager.dart';
 
+import '../../common/cancel_listener.dart';
 import '../../models/common/charset_type.dart';
 import '../../models/custom_exception.dart';
 import 'wenku8_charset.dart';
@@ -45,6 +46,12 @@ class Wenku8Client {
       ..interceptors.add(_ThrottleInterceptor(rateLimitPause, challengeGate: _challengeGateFor, cooldownError: _cooldownErrorFor));
     // 浏览器自己管理 cookie，CookieManager 在网页环境会断言失败（网页预览的 cookie 由转发程序保存）
     if (!kIsWeb) this.dio.interceptors.add(CookieManager(_cookieJar));
+  }
+
+  @visibleForTesting
+  ({DateTime lastDispatch, DateTime pausedUntil}) get throttleTiming {
+    final throttle = dio.interceptors.whereType<_ThrottleInterceptor>().single;
+    return (lastDispatch: throttle._last, pausedUntil: throttle._pausedUntil);
   }
 
   /// 当前节点地址，例如 `https://www.wenku8.net`
@@ -162,6 +169,7 @@ class Wenku8Client {
     String? referer,
     CancelToken? cancelToken,
     bool retryTransient = true,
+    bool deduplicate = true,
     bool allowChallengeFallback = true,
   }) async {
     if (cancelToken?.isCancelled == true) {
@@ -169,8 +177,8 @@ class Wenku8Client {
     }
     final currentCharset = charset();
     final target = charsetParam || currentCharset != CharsetType.gbk ? Wenku8Charset.withCharsetParam(url, currentCharset) : url;
-    if (!retryTransient) {
-      return _fetchPage(target, currentCharset, referer, cancelToken, retryTransient: false, allowChallengeFallback: allowChallengeFallback);
+    if (!deduplicate || !retryTransient) {
+      return _fetchPage(target, currentCharset, referer, cancelToken, retryTransient: retryTransient, allowChallengeFallback: allowChallengeFallback);
     }
 
     final key = (target, referer);
@@ -179,14 +187,12 @@ class Wenku8Client {
       _inflight.remove(key);
       entry = null;
     }
-    if (entry == null && !allowChallengeFallback) {
-      return _fetchPage(target, currentCharset, referer, cancelToken, retryTransient: true, allowChallengeFallback: false);
-    }
     if (entry == null) {
       final internalCancel = CancelToken();
       entry = _InflightGet(internalCancel);
-      _inflight[key] = entry;
-      entry.future = _fetchPage(target, currentCharset, referer, internalCancel, retryTransient: true).whenComplete(() {
+      // 静默预取不占前台单飞条目，避免前台请求继承禁用验证的策略。
+      if (allowChallengeFallback) _inflight[key] = entry;
+      entry.future = _fetchPage(target, currentCharset, referer, internalCancel, retryTransient: true, allowChallengeFallback: allowChallengeFallback).whenComplete(() {
         if (identical(_inflight[key], entry)) _inflight.remove(key);
       });
     }
@@ -199,33 +205,19 @@ class Wenku8Client {
       }
     }
 
-    final done = Completer<String>();
-    var released = false;
-    void releaseWaiter({required bool cancelled}) {
-      if (released) return;
-      released = true;
-      entry!.waiters--;
-      if (cancelled && entry.waiters <= 0 && !entry.internalCancel.isCancelled) {
-        if (identical(_inflight[key], entry)) _inflight.remove(key);
-        entry.internalCancel.cancel(cancelToken.cancelError?.error ?? 'cancelled');
-      }
+    final active = entry;
+    var cancelled = false;
+    try {
+      return await waitWithCancel(active.future, cancelToken, onCancel: () {
+        cancelled = true;
+        if (--active.waiters == 0) {
+          if (identical(_inflight[key], active)) _inflight.remove(key);
+          active.internalCancel.cancel(cancelToken.cancelError?.error);
+        }
+      });
+    } finally {
+      if (!cancelled) active.waiters--;
     }
-
-    unawaited(entry.future.then(
-      (value) {
-        releaseWaiter(cancelled: false);
-        if (!done.isCompleted) done.complete(value);
-      },
-      onError: (Object error, StackTrace stack) {
-        releaseWaiter(cancelled: false);
-        if (!done.isCompleted) done.completeError(error, stack);
-      },
-    ));
-    unawaited(cancelToken.whenCancel.then((err) {
-      releaseWaiter(cancelled: true);
-      if (!done.isCompleted) done.completeError(err);
-    }));
-    return done.future;
   }
 
   Future<String> _fetchPage(
@@ -477,19 +469,7 @@ class _InflightGet {
 Future<DioException?> _waitFutureOrCancel(Future<void> future, CancelToken? cancelToken) {
   if (cancelToken == null) return future.then((_) => null);
   if (cancelToken.isCancelled) return Future.value(cancelToken.cancelError);
-  final done = Completer<DioException?>();
-  unawaited(future.then(
-    (_) {
-      if (!done.isCompleted) done.complete(null);
-    },
-    onError: (_) {
-      if (!done.isCompleted) done.complete(null);
-    },
-  ));
-  unawaited(cancelToken.whenCancel.then((err) {
-    if (!done.isCompleted) done.complete(err);
-  }));
-  return done.future;
+  return waitWithCancel(future, cancelToken).then<DioException?>((_) => null, onError: (Object e) => e is DioException ? e : null);
 }
 
 Future<void> _delayOrCancel(Duration delay, CancelToken? cancelToken) async {
@@ -643,7 +623,9 @@ class _ThrottleInterceptor extends Interceptor {
     }
 
     options.extra['throttled'] = true;
-    unawaited(options.cancelToken?.whenCancel.whenComplete(() => _release(options)));
+    if (options.cancelToken case final token?) {
+      options.extra['detachThrottleCancel'] = listenForCancel(token, (_) => _release(options));
+    }
     handler.next(options);
   }
 
@@ -654,16 +636,18 @@ class _ThrottleInterceptor extends Interceptor {
     queue.add(turn);
     if (!isBg && _wake != null && !_wake!.isCompleted) _wake!.complete();
     final cancelToken = options.cancelToken;
-    if (cancelToken != null) {
-      unawaited(cancelToken.whenCancel.then((_) {
-        if (!turn.isCompleted) {
-          queue.remove(turn);
-          turn.complete(false);
-        }
-      }));
-    }
+    final detach = cancelToken == null ? null : listenForCancel(cancelToken, (_) {
+      if (!turn.isCompleted) {
+        queue.remove(turn);
+        turn.complete(false);
+      }
+    });
     unawaited(_dispatch());
-    return turn.future;
+    try {
+      return await turn.future;
+    } finally {
+      detach?.call();
+    }
   }
 
   /// 等到能发了放行一个；它的响应回来（[_release]）才放下一个。
@@ -705,6 +689,7 @@ class _ThrottleInterceptor extends Interceptor {
 
   void _release(RequestOptions options) {
     if (options.extra.remove('throttled') != true) return;
+    (options.extra.remove('detachThrottleCancel') as void Function()?)?.call();
     _busy = false;
     // 用 microtask 派发下一条：确保 CookieManager.onResponse 保存完 Set-Cookie 或外层 CF 逻辑先接管
     Future.microtask(_dispatch);

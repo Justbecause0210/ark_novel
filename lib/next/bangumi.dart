@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import '../common/cancel_listener.dart';
 import 'cache.dart';
 import 'library.dart';
 import 'meta_cache.dart';
@@ -621,37 +622,16 @@ class BangumiCovers {
     if (cancelToken == null) {
       return active.future.whenComplete(() => active.waiters--);
     }
-    final done = Completer<T>();
-    var released = false;
-    void release({required bool cancelled}) {
-      if (released) return;
-      released = true;
-      active.waiters--;
-      if (cancelled && active.waiters <= 0 && !active.internalCancel.isCancelled) {
+    var cancelled = false;
+    return waitWithCancel(active.future, cancelToken, onCancel: () {
+      cancelled = true;
+      if (--active.waiters == 0) {
         if (identical(inflight[key], active)) inflight.remove(key);
-        active.internalCancel.cancel(cancelToken.cancelError?.error ?? 'cancelled');
+        active.internalCancel.cancel(cancelToken.cancelError?.error);
       }
-    }
-
-    unawaited(
-      active.future.then(
-        (v) {
-          release(cancelled: false);
-          if (!done.isCompleted) done.complete(v);
-        },
-        onError: (Object e, StackTrace st) {
-          release(cancelled: false);
-          if (!done.isCompleted) done.completeError(e, st);
-        },
-      ),
-    );
-    unawaited(
-      cancelToken.whenCancel.then((err) {
-        release(cancelled: true);
-        if (!done.isCompleted) done.completeError(err);
-      }),
-    );
-    return done.future;
+    }).whenComplete(() {
+      if (!cancelled) active.waiters--;
+    });
   }
 
   /// 在已有单飞任务时直接复用；统一在单飞层获取 `_bookSem`，避免外层持锁等待内部信号量产生 AB-BA 死锁。

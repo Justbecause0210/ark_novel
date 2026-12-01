@@ -6,6 +6,7 @@ import 'package:hive_ce/hive.dart';
 import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/bookmarks.dart';
 import 'package:ark_novel/next/history.dart';
+import 'package:ark_novel/next/progress.dart';
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/rules.dart';
 import 'package:ark_novel/next/stats.dart';
@@ -67,6 +68,46 @@ void main() {
     expect((box.get('read:1') as List).toSet(), {'a', 'b'});
     expect((box.get('bookmarks') as List).length, 1);
     expect(box.get('notes:1'), {'r1': '本机备注', 'r2': '新备注'});
+  });
+
+  test('进度防抖到期前收到较新的远端进度，未读取也不会覆盖远端', () async {
+    await ReadingProgress.save('1', 'old', 1);
+    final t = DateTime.now().millisecondsSinceEpoch + 1000;
+    await Sync.merge(remote(extra: {'progress': {'1': ['new', 2, t]}}));
+    await ReadingProgress.flush();
+    expect(box.get('progress:1'), ['new', 2, t]);
+    await ReadingProgress.save('2', 'local', 3);
+    await Sync.merge(remote(extra: {'progress': {'2': ['old', 1, 1]}}));
+    await ReadingProgress.flush();
+    expect(ReadingProgress.of('2')?.cid, 'local');
+  });
+
+  test('已有和导入的坏书签逐条恢复，下一次快照可正常读取', () async {
+    const partial = {'aid': '1', 'cid': 'c1', 'time': 10, 'offset': 11};
+    await box.put('bookmarks', [null, partial, {...partial, 'time': 'x'}]);
+    expect(Bookmarks.all().single.excerpt, '');
+    await Sync.importDecodedBackup(remote(extra: {
+      'bookmarks': [42, {...partial, 'cid': 'c2', 'chapter': 42}, {...partial, 'offset': -1}],
+    }));
+    expect(Bookmarks.bookmarkedCids('1'), {'c1', 'c2'});
+    final saved = Sync.snapshot()['bookmarks'] as List;
+    expect(saved, hasLength(2));
+    expect(saved.map((m) => m['chapter']), everyElement(''));
+    expect(box.get('bookmarks'), saved);
+  });
+
+  test('不同代际的手动备份不会回退较新统计；升级前时间未知时保留原值', () async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    Map<String, dynamic> snap(int time, int chapters) => remote(extra: {'at': time, 'stats': {'chapters': chapters}});
+    await Sync.merge(snap(now, 10));
+    await Sync.importDecodedBackup(snap(now - 1000, 2));
+    await Sync.importDecodedBackup(remote()..remove('stats'));
+    expect(ReadingStats.chapters, 10);
+    await Sync.importDecodedBackup(snap(now + 1000, 11));
+    expect(ReadingStats.chapters, 11);
+    await box.delete('sync:statsAt:other');
+    await Sync.importDecodedBackup(snap(now - 1000, 2));
+    expect(ReadingStats.chapters, 11);
   });
 
   test('重复合并同一份数据结果不变', () async {
@@ -683,6 +724,68 @@ void main() {
 }
 
 void statsDeleteTests(Box Function() box) {
+  test('统计删除只写完汇总后重启，重放同一墓碑仍保留其他书的当日时长', () async {
+    final b = box();
+    final today = ReadingStats.dayKey(DateTime.now());
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final targets = {
+      'stats:day': {today: 40}, 'stats:book': {'B': 40}, 'stats:meta': {}, 'stats:last': {},
+      'stats:days:A': [], 'stats:ch:A': {},
+    };
+    await b.putAll({
+      'stats:pendingPurge': {'seq': 1, 'aid': 'A', 'writes': targets},
+      'stats:day': {today: 40}, 'stats:book': {'B': 40},
+      'stats:days:A': [today], 'stats:ch:A': {'c': {today: 60}},
+    });
+    await ReadingStats.recoverPendingPurge();
+    await Sync.merge({'v': 3, 'device': 'other', 'at': now, 'tomb': {'stats:A': now}});
+    expect(ReadingStats.perDay(), {today: 40});
+    expect(ReadingStats.perBook(), {'B': 40});
+    expect(ReadingStats.chapterSeconds('A'), isEmpty);
+    expect(b.containsKey('stats:pendingPurge'), isFalse);
+  });
+
+  for (final firstPeerDone in [false, true]) {
+    test('主动删除在${firstPeerDone ? '部分设备清理后' : '写入墓碑前'}中断，按原时间完成且保留新增阅读', () async {
+      final b = box();
+      final cut = DateTime.now().subtract(const Duration(days: 2));
+      final at = cut.millisecondsSinceEpoch;
+      final oldDay = ReadingStats.dayKey(cut.subtract(const Duration(days: 1))), newDay = ReadingStats.dayKey(DateTime.now());
+      final old = {
+        'day': {oldDay: 50}, 'book': {'A': 30, 'B': 20}, 'days': {'A': [oldDay]},
+        'ch': {'A': {'c': {oldDay: 30}}}, 'last': {'A': at - 1},
+      };
+      await b.putAll({
+        'stats:day': {oldDay: 30}, 'stats:book': {'A': 30}, 'stats:days:A': [oldDay], 'stats:ch:A': {'c': {oldDay: 30}},
+        'sync:stats:one': jsonEncode(old), 'sync:stats:two': jsonEncode(old),
+      });
+      // 与 deleteBook 共用的第一步已经落盘，之后用户重新阅读 A。
+      await ReadingStats.purgeLocal('A', localDeleteAt: at);
+      await ReadingStats.addSeconds('A', 7, cid: 'new');
+      if (firstPeerDone) {
+        final first = Map<String, dynamic>.from(old);
+        ReadingStats.stripBook(first, 'A', before: at);
+        await b.putAll({'sync:tomb': {'stats:A': at}, 'stats:purged': {'A': at}, 'sync:stats:one': jsonEncode(first)});
+      }
+      // 另一设备在原删除时间之后新增了 5 秒。这一段即使在重试之前就同步到本机也必须保留。
+      await b.put('sync:stats:two', jsonEncode({
+        'day': {oldDay: 50, newDay: 5}, 'book': {'A': 35, 'B': 20}, 'days': {'A': [oldDay, newDay]},
+        'ch': {'A': {'c': {oldDay: 30, newDay: 5}}}, 'last': {'A': at + const Duration(days: 2).inMilliseconds},
+      }));
+      if (firstPeerDone) {
+        await ReadingStats.deleteBook('A'); // 用户重试
+      } else {
+        await ReadingStats.recoverPendingPurge(); // 冷启动
+      }
+      await ReadingStats.recoverPendingPurge();
+      expect(ReadingStats.perBook(), {'A': 12, 'B': 40});
+      expect(ReadingStats.perDay(), {oldDay: 40, newDay: 12});
+      expect((b.get('sync:tomb') as Map)['stats:A'], at);
+      expect((b.get('stats:purged') as Map)['A'], at);
+      expect(b.containsKey('stats:deleteIntents'), isFalse);
+    });
+  }
+
   test('删一本书的统计：本机、已同步的都去掉，其他书不动；再合并不会回来，删之后又读的留下', () async {
     final b = box();
     await b.put('stats:day', {'2026-01-01': 100, '2026-01-02': 50});

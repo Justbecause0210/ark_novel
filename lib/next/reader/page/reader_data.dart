@@ -137,7 +137,7 @@ Future<Content> _fetchChapterRaw(
     );
     final content = Wenku8Parser.chapterContent(html);
     if (!isLockedContent(content) || !unlock.enabled) return content;
-    return await unlock.chapter(aid, cid, () => catalogue(cancelToken));
+    return await unlock.chapter(aid, cid, catalogue, cancelToken: cancelToken);
   } catch (e) {
     if (needsHumanVerification(e)) onCloudflare?.call();
     rethrow;

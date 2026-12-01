@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart' show compute, kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import '../common/cancel_listener.dart';
 import '../common/image_url_helper.dart';
 import '../data/wenku8/wenku8_parser.dart';
 import '../models/cat_volume.dart';
@@ -168,7 +169,7 @@ class UnlockService {
     return dio;
   }
 
-  Future<Content> chapter(String aid, String cid, Future<List<CatVolume>> Function() catalogue, {CancelToken? cancelToken}) async {
+  Future<Content> chapter(String aid, String cid, Future<List<CatVolume>> Function(CancelToken token) catalogue, {CancelToken? cancelToken}) async {
     if (cancelToken?.isCancelled == true) {
       throw cancelToken!.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: 'unlock:$aid:$cid'), reason: 'cancelled');
     }
@@ -219,7 +220,7 @@ class UnlockService {
   Future<void> _importFullTextSingleFlight(
     UnlockFullTextRule rule,
     String aid,
-    Future<List<CatVolume>> Function() catalogue, {
+    Future<List<CatVolume>> Function(CancelToken token) catalogue, {
     CancelToken? cancelToken,
   }) {
     if (cancelToken?.isCancelled == true) {
@@ -244,37 +245,16 @@ class UnlockService {
     if (cancelToken == null) {
       return active.future.whenComplete(() => active.waiters--);
     }
-    final done = Completer<void>();
-    var released = false;
-    void release({required bool cancelled}) {
-      if (released) return;
-      released = true;
-      active.waiters--;
-      if (cancelled && active.waiters <= 0 && !active.internalCancel.isCancelled) {
+    var cancelled = false;
+    return waitWithCancel(active.future, cancelToken, onCancel: () {
+      cancelled = true;
+      if (--active.waiters == 0) {
         if (identical(_importing[aid], active)) _importing.remove(aid);
-        active.internalCancel.cancel(cancelToken.cancelError?.error ?? 'cancelled');
+        active.internalCancel.cancel(cancelToken.cancelError?.error);
       }
-    }
-
-    unawaited(
-      active.future.then(
-        (_) {
-          release(cancelled: false);
-          if (!done.isCompleted) done.complete();
-        },
-        onError: (Object e, StackTrace st) {
-          release(cancelled: false);
-          if (!done.isCompleted) done.completeError(e, st);
-        },
-      ),
-    );
-    unawaited(
-      cancelToken.whenCancel.then((err) {
-        release(cancelled: true);
-        if (!done.isCompleted) done.completeError(err);
-      }),
-    );
-    return done.future;
+    }).whenComplete(() {
+      if (!cancelled) active.waiters--;
+    });
   }
 
   Future<Content> _fetchFromApi(UnlockApiRule rule, String aid, String cid, {CancelToken? cancelToken}) async {
@@ -386,20 +366,16 @@ class UnlockService {
   Future<void> _importFullText(
     UnlockFullTextRule rule,
     String aid,
-    Future<List<CatVolume>> Function() catalogue, {
-    CancelToken? cancelToken,
+    Future<List<CatVolume>> Function(CancelToken token) catalogue, {
+    required CancelToken cancelToken,
   }) async {
-    final cat = await catalogue();
-    if (cancelToken?.isCancelled == true) {
-      throw cancelToken!.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: 'unlock:txt:$aid'), reason: 'cancelled');
-    }
+    final cat = await catalogue(cancelToken);
+    if (cancelToken.cancelError case final error?) throw error;
     final all = [for (final v in cat) ...v.chapters];
     final tickets = {for (final c in all) c.cid: ChapterCache.ticket(aid, c.cid)};
     final bookTicket = ChapterCache.ticket(aid, '').$1;
     final bytes = await _fetchFullTextBytes(rule, aid, cancelToken: cancelToken);
-    if (cancelToken?.isCancelled == true) {
-      throw cancelToken!.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: 'unlock:txt:$aid'), reason: 'cancelled');
-    }
+    if (cancelToken.cancelError case final error?) throw error;
     final Map<String, ({int length, Uint8List? gzipped, String? text})> packedChapters;
     final String? title;
     if (kIsWeb) {
@@ -444,6 +420,7 @@ class UnlockService {
       }
       batch[cid] = (length: item.length, images: const <String>[], gzipped: item.gzipped, text: item.text);
     }
+    if (cancelToken.cancelError case final error?) throw error;
     await ChapterCache.putBatch(aid, batch, bookTicket: bookTicket, tickets: tickets);
     // 仅当用户已经手动开启过该书的离线缓存（meta 已存在）时才刷新 meta；单章在线试读不把整本书塞进「离线缓存」列表，也不阻止自动清理
     if (!Incognito.on && ChapterCache.offline(aid) && all.isNotEmpty) {
@@ -520,19 +497,15 @@ class UnlockService {
       },
       cancelOnError: true,
     );
-    unawaited(
-      cancelToken.whenCancel.then((err) {
-        unawaited(sub.cancel());
-        if (!done.isCompleted) done.completeError(err);
-      }),
-    );
-    return done.future.timeout(
-      const Duration(seconds: 120),
-      onTimeout: () {
-        unawaited(sub.cancel());
-        throw TimeoutException('下载整本文本超时', const Duration(seconds: 120));
-      },
-    );
+    final detach = listenForCancel(cancelToken, (error) {
+      if (!done.isCompleted) done.completeError(error);
+    });
+    try {
+      return await done.future.timeout(const Duration(seconds: 120));
+    } finally {
+      detach();
+      await sub.cancel();
+    }
   }
 
   static Content parseApiChapter(UnlockApiRule rule, String rawText) {

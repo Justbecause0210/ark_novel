@@ -49,7 +49,7 @@ class WebDavFileEntry {
     final e = etag?.trim();
     if (e != null && e.isNotEmpty) return 'etag:$e';
     final lm = lastModified?.trim() ?? '';
-    if (lm.isNotEmpty || contentLength != null) return 'lm:$lm|len:${contentLength ?? -1}';
+    if (lm.isNotEmpty) return 'lm:$lm|len:${contentLength ?? -1}';
     return null;
   }
 }

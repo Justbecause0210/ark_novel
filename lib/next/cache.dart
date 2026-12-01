@@ -4,12 +4,13 @@ import 'dart:io' show File, gzip;
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show GZipDecoder, GZipEncoder;
-import 'package:dio/dio.dart' show CancelToken, DioException, DioExceptionType;
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart' show compute, kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../data/wenku8/wenku8_client.dart' show runInBackground;
+import '../data/wenku8/wenku8_parser.dart';
 import '../models/cat_chapter.dart';
 import '../models/content.dart';
 import 'data.dart';
@@ -475,28 +476,51 @@ class ChapterCache {
   /// 清掉所有书里读过的章节（含离线缓存的书），返回清掉的章数
   static Future<int> clearRead() async {
     final textBox = await ensureTextReady();
-    var n = 0;
-    for (final aid in cachedBooks().toList()) {
-      final read = ReadState.readView(aid);
-      final cids = [for (final k in _keys(aid)) k.substring(aid.length + 1)].where(read.contains).toList();
-      if (cids.isEmpty) continue;
-      n += cids.length;
-      await removeChapters(aid, cids, compact: false);
+    String? lastAid;
+    Set<String> read = const {};
+    final keys = <String>[];
+    for (final key in _idx.keys.whereType<String>()) {
+      final sep = key.indexOf(':');
+      if (sep < 1 || key.startsWith('pt|') || key.startsWith('meta:')) continue;
+      final aid = key.substring(0, sep);
+      if (aid != lastAid) {
+        lastAid = aid;
+        read = ReadState.readView(aid);
+      }
+      if (!read.contains(key.substring(sep + 1))) continue;
+      keys.add(key);
+      _chapterGen[key] = (_chapterGen[key] ?? 0) + 1;
+      _hotChapters.remove(key);
+      _tally(aid, -1, -(_idx.get(key) as int));
     }
+    await _idx.deleteAll(keys);
+    await textBox.deleteAll(keys);
     await textBox.compact();
     unawaited(_refreshFileBytes(textBox));
-    return n;
+    return keys.length;
   }
 
-  /// 清掉读过时自动缓存的章节（整本"离线缓存"的书不动），返回清掉的章数。
+  /// 一次遍历章节索引清除自动缓存，保留用户手动离线的书。
   static Future<int> clearAuto() async {
     final textBox = await ensureTextReady();
-    final aids = _counts.keys.where((a) => !offline(a)).toList();
-    var n = 0;
-    for (final aid in aids) {
-      n += count(aid);
-      await remove(aid, compact: false);
+    final aids = _counts.keys.where((a) => !offline(a)).toSet();
+    final keys = <String>[];
+    for (final key in _idx.keys.whereType<String>()) {
+      final sep = key.indexOf(':');
+      if (sep <= 0 || !aids.contains(key.substring(0, sep))) continue;
+      keys.add(key);
+      _hotChapters.remove(key);
     }
+    final n = keys.length;
+    for (final aid in aids) {
+      _bookGen[aid] = (_bookGen[aid] ?? 0) + 1;
+      _counts.remove(aid);
+      _totalChars -= _charsOf.remove(aid) ?? 0;
+      keys.add('oimg|$aid');
+    }
+    await _idx.deleteAll(keys);
+    await textBox.deleteAll(keys);
+    if (Hive.isBoxOpen('session')) await Hive.box('session').deleteAll(aids.map((aid) => 'unlock:txt:$aid'));
     await textBox.compact();
     unawaited(_refreshFileBytes(textBox));
     return n;
@@ -613,7 +637,7 @@ class PageStore {
     return m != null && LibraryStore.contains(m[1]!);
   }
 
-  static Future<void> put(String key, String html) async {
+  static Future<void> put(String key, String html, {bool Function()? isCurrent}) async {
     final box = await ChapterCache.ensurePagesReady();
     final stamp = _stampBox;
     final existed = box.containsKey(key);
@@ -621,7 +645,9 @@ class PageStore {
     final compressed = (!kIsWeb && html.length >= ChapterCache._computeGzipThreshold)
         ? await compute(_gzipEncodeString, html)
         : _gzipEncodeString(html);
+    if (isCurrent?.call() == false) return;
     await box.put(key, compressed);
+    if (isCurrent?.call() == false) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     _lastWrite = now > _lastWrite ? now : _lastWrite + 1; // 同一毫秒内也有严格顺序，不让淘汰结果取决于 Hive 的键排序
     await stamp.put('pt|$key', _lastWrite);
@@ -763,7 +789,14 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
     if (ref.mounted) {
       state = {...state, aid: DownloadState(done: ChapterCache.count(aid), total: all, running: true)};
     }
-    await ChapterCache.setMeta(aid, title, all, img, firstCid.isEmpty && chapters.isNotEmpty ? chapters.first.cid : firstCid);
+    try {
+      await ChapterCache.setMeta(aid, title, all, img, firstCid.isEmpty && chapters.isNotEmpty ? chapters.first.cid : firstCid);
+    } catch (e) {
+      if (ref.mounted && _runs[aid] == run) {
+        state = {...state, aid: DownloadState(done: ChapterCache.count(aid), total: all, error: friendlyError(e))};
+      }
+      return;
+    }
     if (!ref.mounted || _runs[aid] != run || _cancelled.contains(aid)) {
       if (ref.mounted && _runs[aid] == run) {
         state = {...state, aid: DownloadState(done: ChapterCache.count(aid), total: all, running: false)};
@@ -798,6 +831,7 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
     final api = ref.read(apiProvider);
     final images = ref.read(imageStoreProvider);
     bool stale() => _runs[aid] != run;
+    bool locked(Content content) => isLockedContent(content) || (content.images.isEmpty && Wenku8Parser.isCopyrightLockedText(content.text));
     void emit({bool running = true, String? error}) {
       if (!ref.mounted || stale()) return;
       state = {...state, aid: DownloadState(done: ChapterCache.count(aid), total: all, running: running, error: error)};
@@ -806,6 +840,7 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
     _activeTasks[aid] = task;
     final pendingImages = <String>[];
     var chaptersSinceFlush = 0;
+    var unavailable = 0;
     final bookTicketAtStart = ChapterCache.ticket(aid, '').$1;
     Future<void> flushImages() async {
       if (pendingImages.isEmpty) return;
@@ -819,30 +854,32 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
     try {
       await runInBackground(() async {
         for (final c in task.chapters) {
-          if (_cancelled.contains(aid) || task.cancelToken.isCancelled || stale() || !ref.mounted) break;
-          if (ChapterCache.has(aid, c.cid)) continue;
-          final ticket = ChapterCache.ticket(aid, c.cid);
-          final Content content;
-          try {
-            content = await () async {
-              try {
-                return await api.fetchChapter(aid, c.cid, cancelToken: task.cancelToken);
-              } on NoSuchMethodError {
-                return await api.chapter(aid, c.cid);
-              }
-            }();
-          } on ChapterLockedException {
-            continue; // 受限书 TXT 里没有的章（插图），跳过
-          } on DioException catch (e) {
-            if (e.type == DioExceptionType.cancel || task.cancelToken.isCancelled || _cancelled.contains(aid)) break;
-            rethrow;
-          }
-          // 请求期间可能已经暂停或删除了缓存：此时不能再写回去
-          if (_cancelled.contains(aid) || task.cancelToken.isCancelled || stale() || !ref.mounted) break;
-          // 写不进去：整本被删了就停；只是这一章被删了（比如「清掉已读章节」）就跳过它接着下
-          if (!await ChapterCache.put(aid, c.cid, content, ticket: ticket)) {
-            if (ChapterCache.ticket(aid, c.cid).$1 != ticket.$1) break;
-            continue;
+          if (_cancelled.contains(aid) || task.cancelToken.isCancelled || stale() || !ref.mounted || ChapterCache.ticket(aid, '').$1 != bookTicketAtStart) break;
+          var ticket = ChapterCache.ticket(aid, c.cid);
+          var content = ChapterCache.has(aid, c.cid) ? await ChapterCache.get(aid, c.cid) : null;
+          if (stale() || task.cancelToken.isCancelled || !ref.mounted) break;
+          if (ticket != ChapterCache.ticket(aid, c.cid)) continue;
+          if (content == null || locked(content)) {
+            if (content != null) {
+              await ChapterCache.removeChapters(aid, [c.cid], compact: false);
+              ticket = (ticket.$1, ticket.$2 + 1);
+              if (ticket != ChapterCache.ticket(aid, c.cid) || stale() || task.cancelToken.isCancelled) continue;
+            }
+            try {
+              content = await api.fetchChapter(aid, c.cid, cancelToken: task.cancelToken);
+            } on ChapterLockedException {
+              unavailable++;
+              continue;
+            }
+            if (locked(content)) {
+              unavailable++;
+              continue;
+            }
+            if (!ref.mounted || stale() || task.cancelToken.isCancelled) break;
+            if (!await ChapterCache.put(aid, c.cid, content, ticket: ticket)) {
+              if (ChapterCache.ticket(aid, c.cid).$1 != ticket.$1) break;
+              continue;
+            }
           }
           for (var i = 0; i < content.images.length; i += _imageBatchSize) {
             if (_cancelled.contains(aid) || task.cancelToken.isCancelled || stale() || !ref.mounted) break;
@@ -851,7 +888,8 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
             task.activeImages.addAll(batch);
             try {
               await Future.wait([
-                for (final url in batch) images.load(url).then<void>((_) {}, onError: (_) {}),
+                for (final url in batch)
+                  images.ensureOffline(url).then((_) => pendingImages.add(url)),
               ]);
             } finally {
               task.activeImages.removeAll(batch);
@@ -859,7 +897,6 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
           }
           // 下插图这段时间缓存可能被删了：不再记插图（删除时已经把这条记录清掉了）
           if (ChapterCache.ticket(aid, c.cid).$1 != ticket.$1) break;
-          if (content.images.isNotEmpty) pendingImages.addAll(content.images);
           chaptersSinceFlush++;
           if (chaptersSinceFlush >= _offlineImageFlushInterval) {
             await flushImages();
@@ -868,9 +905,12 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
         }
       });
       await flushImages();
-      emit(running: false);
+      emit(running: false, error: unavailable > 0 ? '有 $unavailable 章暂时无法下载' : null);
     } catch (e) {
-      await flushImages();
+      // 含错误的批次可能已有部分插图落盘，保留成功项供下次补齐。
+      try {
+        await flushImages();
+      } catch (_) {}
       if (_cancelled.contains(aid) || task.cancelToken.isCancelled) {
         emit(running: false);
       } else {

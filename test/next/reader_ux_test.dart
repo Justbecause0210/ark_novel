@@ -40,7 +40,15 @@ class _DeniedChapterClient extends Fake implements Wenku8Client {
   int requests = 0;
 
   @override
-  Future<String> getPage(String url, {bool charsetParam = true, String? referer, CancelToken? cancelToken, bool retryTransient = true, bool allowChallengeFallback = true}) {
+  Future<String> getPage(
+    String url, {
+    bool charsetParam = true,
+    String? referer,
+    CancelToken? cancelToken,
+    bool retryTransient = true,
+    bool allowChallengeFallback = true,
+    bool deduplicate = true,
+  }) {
     requests++;
     if (!started.isCompleted) started.complete();
     return response.future;
@@ -380,6 +388,9 @@ void main() {
   });
 
   group('ReaderPage 加载态返回、canPop 兜底与深浅主题同步', () {
+    // 实际计时跨过一秒时，退出阅读页会异步写 Hive。界面测试用无痕模式，避免磁盘操作悬在已结束测试的 fakeAsync zone 中。
+    setUp(() => Hive.box('session').put('incognito', true));
+
     testWidgets('无返回栈冷启动在加载态可点返回直达书架，不抛 GoError，且可轻触唤出顶栏', (t) async {
       final pending = Completer<Chapter>();
       final router = GoRouter(

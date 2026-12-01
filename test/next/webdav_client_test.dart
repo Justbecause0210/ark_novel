@@ -6,6 +6,7 @@ import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/meta_cache.dart';
 import 'package:ark_novel/next/sync.dart';
+import 'package:ark_novel/next/stats.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -154,6 +155,60 @@ void main() {
     adapter.requests.clear();
     await Sync.run(dio: dio, skipUnchangedUpload: true);
     expect(adapter.requests.where((req) => req.method == 'PUT'), isEmpty);
+  });
+
+  test('拉取后导入旧统计，再次命中同一 ETag 时保留最新统计', () async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final fresh = {'v': 3, 'device': 'peer', 'at': now, 'stats': {'chapters': 8}};
+    final adapter = fixedDav({'peer.json': utf8.encode(jsonEncode(fresh))});
+    final dio = mockDio(adapter);
+    await Sync.pullOnly(dio: dio);
+    await Sync.importDecodedBackup({...fresh, 'at': now - 1000, 'stats': {'chapters': 1}});
+    adapter.requests.clear();
+    await Sync.pullOnly(dio: dio);
+    expect(adapter.requests.where((r) => r.method == 'GET'), isEmpty);
+    expect(ReadingStats.chapters, 8);
+  });
+
+  test('仅报告大小的设备快照等长更新仍会重新拉取', () async {
+    var offset = 12;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final adapter = _MockAdapter((req) async {
+      if (req.method == 'PROPFIND') {
+        return _resp(207, body: '<response><href>/peer.json</href><getcontentlength>100</getcontentlength></response>');
+      }
+      return _resp(200, body: jsonEncode({'v': 3, 'at': now, 'device': 'peer', 'progress': {'a': ['c', offset, now + offset]}}));
+    });
+    await Sync.pullOnly(dio: mockDio(adapter));
+    offset = 34;
+    await Sync.pullOnly(dio: mockDio(adapter));
+    expect((box.get('progress:a') as List)[1], 34);
+    expect(adapter.requests.where((r) => r.method == 'GET'), hasLength(2));
+  });
+
+  test('自动同步无变化跳过编码，PUT 中途修改和更改设置会生成新快照', () async {
+    await box.put('sync:device', 'dLocal');
+    final files = <String, Uint8List>{};
+    final dav = fixedDav(files);
+    var changed = false;
+    final adapter = _MockAdapter((req) async {
+      if (!changed && req.method == 'PUT') {
+        changed = true;
+        await box.put('progress:a', ['c', 23, 50]);
+      }
+      return dav.handler(req);
+    });
+    final dio = mockDio(adapter);
+    await Sync.run(dio: dio);
+    await Sync.run(dio: dio, skipUnchangedUpload: true);
+    expect(jsonDecode(utf8.decode(files['dLocal.json']!))['progress']['a'], ['c', 23, 50]);
+    final encodes = Sync.snapshotEncodeCount;
+    await box.put('userHtml', 'updated'); // 与快照无关的本机状态变化
+    await Sync.run(dio: dio, skipUnchangedUpload: true);
+    expect(Sync.snapshotEncodeCount, encodes);
+    await box.put('p.${P.syncReaderPrefs}', true);
+    await Sync.run(dio: dio, skipUnchangedUpload: true);
+    expect(Sync.snapshotEncodeCount, greaterThan(encodes));
   });
 
   test('WebDavClient.ensureDirectory 404 时逐级 MKCOL 创建嵌套目录，且不关闭外部注入 Dio', () async {

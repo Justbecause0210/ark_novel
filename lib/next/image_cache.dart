@@ -405,6 +405,17 @@ class ImageStore {
     return _inflight[url] = f;
   }
 
+  /// 显式下载时绕过失败负缓存并保证原图存在磁盘上，内存命中也补回被清理的文件。
+  Future<void> ensureOffline(String rawUrl) async {
+    final url = _norm(rawUrl);
+    final file = File(p.join((await _cacheDir()).path, _name(url)));
+    final bytes = await _load(url, lowPriority: true, forceRetry: true);
+    if (!await file.exists()) {
+      await file.parent.create(recursive: true);
+      await writeFileAtomic(file, bytes);
+    }
+  }
+
   /// 已经存在本机的图（内存或磁盘），没有返回 null，不联网
   Future<Uint8List?> cached(String rawUrl) async {
     final url = _norm(rawUrl);
@@ -479,13 +490,18 @@ class ImageStore {
     return file.path;
   }
 
+  @visibleForTesting
+  void Function(String url)? onDownloadQueued;
+
   Future<void> _slot(String url, {bool lowPriority = false}) {
     if (_running < maxNet) {
       _running++;
       return Future.value();
     }
     final queue = lowPriority ? _lowWaiting : _highWaiting;
-    return (queue[url] = Completer<void>()).future;
+    final ready = queue[url] = Completer<void>();
+    onDownloadQueued?.call(url);
+    return ready.future;
   }
 
   void _release() {

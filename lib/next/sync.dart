@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -180,20 +181,20 @@ class Sync {
   static Map<String, dynamic> snapshot() => SyncMerge.snapshot(deviceId);
 
   /// 从别的设备（[device]）的备份恢复后：恢复来的阅读统计是那台设备的，改记到它名下（和同步来的统计放一起）。
-  static Future<void> adoptLocalStatsAs(String device) => SyncMerge.adoptLocalStatsAs(device);
+  static Future<void> adoptLocalStatsAs(String device, {int? snapshotAt}) => SyncMerge.adoptLocalStatsAs(device, snapshotAt: snapshotAt);
 
   /// 跨设备恢复备份回原设备 [own] 时：若备份里带有原设备之前同步出去的 `sync:stats:$own`，还原回本机 `stats:*`。
   static Future<void> restoreOwnStatsFromSynced(String own) => SyncMerge.restoreOwnStatsFromSynced(own);
 
   /// 把 [remote]（别的设备的快照，已解码的 JSON）按规则并入本机；无实质变更返回 false。
-  static Future<bool> merge(Map<String, dynamic> remote) async {
-    final merged = await SyncMerge.merge(remote, deviceId: deviceId);
+  static Future<bool> merge(Map<String, dynamic> remote, {bool fromBackup = false}) async {
+    final merged = await SyncMerge.merge(remote, deviceId: deviceId, fromBackup: fromBackup);
     if (merged) changes.value++;
     return merged;
   }
 
   /// 删掉一本书的统计：记下墓碑，已经同步来的其他设备的统计也去掉。
-  static Future<void> forgetBookStats(String aid) => SyncMerge.forgetBookStats(aid);
+  static Future<void> forgetBookStats(String aid, int at) => SyncMerge.forgetBookStats(aid, at);
 
   /// 其他设备的统计（设备 → 内容），统计页把它们加到本机数据上。
   static Iterable<Map<String, dynamic>> otherStats() => SyncMerge.otherStats();
@@ -210,7 +211,7 @@ class Sync {
   static Future<bool> importDecodedBackup(Map<String, dynamic> decoded) async {
     if (_running) throw const SyncException('正在同步，请稍候');
     if (decoded['device'] == deviceId) return false;
-    await merge(decoded);
+    await merge(decoded, fromBackup: true);
     return true;
   }
 
@@ -228,8 +229,29 @@ class Sync {
   static String? _lastUploadFingerprint;
   static int _lastUploadedAt = 0;
 
+  static StreamSubscription<BoxEvent>? _sessionChanges;
+  static Box? _watchedBox;
+  static int _localRevision = 0;
+  static int? _encodedRevision;
+  static (Object?, Object?, Object?)? _encodedAvatar;
+
+  @visibleForTesting
+  static int snapshotEncodeCount = 0;
+
+  static void _watchSession() {
+    final box = _box;
+    if (identical(_watchedBox, box)) return;
+    _sessionChanges?.cancel();
+    _watchedBox = box;
+    _encodedRevision = null;
+    _sessionChanges = box.watch().listen((event) {
+      if (SyncMerge.isSnapshotKey(event.key)) _localRevision++;
+    });
+  }
+
   static void _clearRemoteMetaCache() {
     _remoteCacheScope = null;
+    _encodedRevision = null;
     _remoteFingerprints.clear();
     _lastUploadFingerprint = null;
     _lastUploadedAt = 0;
@@ -241,6 +263,7 @@ class Sync {
   }
 
   static String _currentScope() => jsonEncode([
+    2, // 旧版 ETag 没有记录对应设备统计的时间；升级后重新拉取以建立基准。
     url.replaceFirst(RegExp(r'/+$'), ''), user, folder, deviceId, _box.get('sync:restoreGeneration') ?? 0,
     AppPrefs.read(P.syncShelfPrefs, false), AppPrefs.read(P.syncReaderPrefs, false), AppPrefs.read(P.syncAppearance, false), AppPrefs.read(P.syncAvatar, true),
   ]);
@@ -248,6 +271,7 @@ class Sync {
   static Future<void> _ensureRemoteMetaLoaded(String scope) async {
     if (_remoteCacheScope == scope) return;
     _remoteCacheScope = scope;
+    _encodedRevision = null;
     _remoteFingerprints.clear();
     _lastUploadFingerprint = null;
     _lastUploadedAt = 0;
@@ -304,13 +328,20 @@ class Sync {
     adapter: dio != null ? null : (adapter ?? _reusableAdapter()),
   );
 
-  static Future<void> _pushAvatar(WebDavClient client, {Map<String, dynamic>? avatar}) async {
-    final a = avatar ?? await SyncMerge.avatarSnapshotAsync(deviceId);
-    if (a == null || a['file'] == null || _box.get('sync:avatarUp') == a['ts']) return;
-    final bytes = await File(_box.get('avatar') as String).readAsBytes();
-    await client.putBytes(a['file'] as String, bytes, what: '上传头像');
-    await _box.delete('sync:avatarFile');
-    await _box.put('sync:avatarUp', a['ts']);
+  static Future<void> _pushAvatar(WebDavClient client, Map<String, dynamic> avatar, void Function() checkScope) async {
+    final path = _box.get('avatar') as String?;
+    if (path == null) throw const SyncException('头像已变化，请重新同步');
+    void checkAvatar() {
+      checkScope();
+      final ts = _box.get('avatar:ts');
+      if (_box.get('avatar') != path || (ts != null && ts != avatar['ts'])) throw const SyncException('头像已变化，请重新同步');
+    }
+    checkAvatar();
+    final bytes = await File(path).readAsBytes();
+    checkAvatar();
+    await client.putBytes(avatar['file'] as String, bytes, what: '上传头像');
+    checkAvatar();
+    await _box.putAll({'sync:avatarFile': null, 'sync:avatarUp': avatar['ts']});
   }
 
   /// 对方的头像比本机新才下载，放进快照交给 [merge]；下载失败就当没变，下次再试。
@@ -382,7 +413,11 @@ class Sync {
     final stale = <String>[];
     try {
       if (upload && lastSync > 0 && lastSync < SyncMerge.tombCutoff) throw const LocalSyncExpiredException();
+      _watchSession();
       final scope = _currentScope();
+      void checkScope() {
+        if (scope != _currentScope()) throw const SyncException('同步配置已变化，请重新同步');
+      }
       await _ensureRemoteMetaLoaded(scope);
       client = await _client(dio: dio, adapter: adapter);
       List<WebDavFileEntry>? entries;
@@ -425,6 +460,7 @@ class Sync {
             validateSyncSnapshot(remote);
             if (remote['at'] case final num at when at < SyncMerge.tombCutoff) throw const StaleSnapshotException();
             final avatarLoaded = await _pullAvatar(client, remote);
+            checkScope();
             await merge(remote);
             merged++;
             final avatar = remote['avatar'];
@@ -446,29 +482,42 @@ class Sync {
         _remoteFingerprints.removeWhere((k, _) => !liveNames.contains(k));
         if (_remoteFingerprints.length != beforeLen) metaDirty = true;
       }
+      checkScope();
       if (upload) {
         final avatarSnap = await SyncMerge.avatarSnapshotAsync(deviceId);
         final avatarPending = avatarSnap != null && avatarSnap['file'] != null && _box.get('sync:avatarUp') != avatarSnap['ts'];
         if (avatarPending) {
-          await _pushAvatar(client, avatar: avatarSnap);
+          await _pushAvatar(client, avatarSnap, checkScope);
         }
-        final snap = await SyncMerge.snapshotAsync(deviceId);
-        final encoded = await _encodeSnapshotAsync(snap);
-        final canSkipPut = skipUnchangedUpload &&
-            lastSync > 0 &&
-            ownExistsRemotely &&
-            !avatarPending &&
+        final canSkipPut = skipUnchangedUpload && lastSync > 0 && ownExistsRemotely && !avatarPending &&
             _lastUploadedAt > DateTime.now().subtract(const Duration(days: SyncMerge.tombDays ~/ 2)).millisecondsSinceEpoch &&
-            _lastUploadFingerprint != null &&
-            _lastUploadFingerprint == encoded.fingerprint;
-        if (!canSkipPut) {
-          await client.putJson('$deviceId.json', encoded.json);
-          _lastUploadFingerprint = encoded.fingerprint;
-          _lastUploadedAt = snap['at'] as int;
-          metaDirty = true;
+            _lastUploadFingerprint != null;
+        final avatar = (avatarSnap?['file'], avatarSnap?['ext'], avatarSnap?['ts']);
+        if (!canSkipPut || _encodedRevision != _localRevision || _encodedAvatar != avatar) {
+          final revision = _localRevision;
+          final snap = await SyncMerge.snapshotAsync(deviceId);
+          final encoded = await _encodeSnapshotAsync(snap);
+          assert(() {
+            snapshotEncodeCount++;
+            return true;
+          }());
+          checkScope();
+          if (!canSkipPut || _lastUploadFingerprint != encoded.fingerprint) {
+            await client.putJson('$deviceId.json', encoded.json);
+            checkScope();
+            _lastUploadFingerprint = encoded.fingerprint;
+            _lastUploadedAt = snap['at'] as int;
+            metaDirty = true;
+          }
+          // 在构建、编码及 PUT 过程中发生的写入必须留给下次同步。
+          _encodedRevision = revision;
+          final sentAvatar = snap['avatar'] as Map?;
+          _encodedAvatar = (sentAvatar?['file'], sentAvatar?['ext'], sentAvatar?['ts']);
         }
       }
+      checkScope();
       if (metaDirty) await _persistRemoteMeta(scope);
+      checkScope();
       lastSkipped = stale;
       final now = DateTime.now().millisecondsSinceEpoch;
       if (upload) await _box.put('sync:last', now);

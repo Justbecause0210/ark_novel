@@ -229,4 +229,14 @@ void main() {
     expect(Wenku8Parser.coverUrl('1973'), 'https://img.wenku8.com/image/1/1973/1973s.jpg');
     expect(Wenku8Parser.coverUrl('10086'), 'https://img.wenku8.com/image/10/10086/10086s.jpg');
   });
+  test('书号可位于查询末尾，维护页、截断页和部分坏行不作为书架快照', () {
+    final valid = fixture('bookshelf.html');
+    expect(Wenku8Parser.bookshelf(valid.replaceAll(RegExp(r'&bid=\d+'), ''), 0).list.map((b) => b.aid), ['1973', '12']);
+    for (final broken in ['<div id="content">维护中</div>', valid.split('<td class="foot"').first, valid.replaceFirst('aid=1973', 'other=1973')]) {
+      expect(() => Wenku8Parser.bookshelf(broken, 0), throwsA(isA<Wenku8UnexpectedPageException>()));
+    }
+    final empty = valid.replaceAll(RegExp(r'<tr><td><input[^\n]+'), '');
+    expect(Wenku8Parser.bookshelf(empty, 0).list, isEmpty);
+  });
+
 }

@@ -84,6 +84,28 @@ void main() {
     await expectLater(api.addToBookshelf('1'), throwsA(isA<Wenku8ActionRejectedException>()));
   });
 
+  test('书架写请求只在收到成功提示后确认，维护中时保留待核对状态', () async {
+    adapter.responses.addAll([(200, '<div id="content">维护中</div>'), (200, '<div class="blockcontent">书签添加成功</div>')]);
+    await expectLater(api.removeFromBookshelf('1'), throwsA(isA<Wenku8UnexpectedPageException>()));
+    await api.addToBookshelf('1');
+  });
+
+  test('写书架触发验证时 WebView 仅加载只读页面，通过后在 Dio 上重新提交', () async {
+    const base = 'https://www.wenku8.net';
+    final urls = Wenku8Urls(base, CharsetType.gbk);
+    final browser = <String>[];
+    final client = Wenku8Client(baseUrl: () => base, charset: () => CharsetType.gbk, headers: const {},
+      dio: Dio()..httpClientAdapter = adapter,
+      challengeFallback: (url, {referer}) async {
+        browser.add(url);
+        return fixture('bookshelf.html');
+      });
+    adapter.responses.addAll([(403, 'cf'), (403, 'cf'), (200, '<title>操作成功</title>')]);
+    await Api(client, urls, base, 'account').addToBookshelf('77');
+    expect(browser, [urls.bookshelf(0)]);
+    expect(adapter.responses, isEmpty);
+  });
+
   test('直接返回登录表单：提交和移出书架都不能当成功', () async {
     const login = '<html><form action="/login.php"><input name="username"><input name="password"></form></html>';
     adapter.responses.addAll([(200, login), (200, login)]);

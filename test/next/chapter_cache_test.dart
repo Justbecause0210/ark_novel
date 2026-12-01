@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -38,15 +37,16 @@ class _FakeImages implements ImageStore {
   int inflight = 0;
   int maxConcurrent = 0;
   final loaded = <String>[];
+  final failOnce = <String>{};
 
   @override
-  Future<Uint8List> load(String rawUrl) async {
+  Future<void> ensureOffline(String rawUrl) async {
     inflight++;
     if (inflight > maxConcurrent) maxConcurrent = inflight;
     loaded.add(rawUrl);
     await Future<void>.delayed(const Duration(milliseconds: 25));
     inflight--;
-    return Uint8List(0);
+    if (failOnce.remove(rawUrl)) throw StateError('offline');
   }
 
   @override
@@ -113,6 +113,27 @@ void main() {
     expect(ChapterCache.offlineImages(), containsAll(['u1', 'u2']));
     await ChapterCache.remove('3');
     expect(ChapterCache.offlineImages(), isNot(contains('u1')));
+  });
+
+  test('清除自动缓存保留离线书和网页时间戳，清掉整本导入记录并作废在途写入', () async {
+    const offline = 'keepBook';
+    const automatic = 'autoBook';
+    addTearDown(() => ChapterCache.remove(offline));
+    final chapter = Content(text: '原文', images: []);
+    await ChapterCache.setMeta(offline, '手动离线', 1, '', 'a');
+    await ChapterCache.put(offline, 'a', chapter);
+    await ChapterCache.put(automatic, 'a', chapter);
+    await ChapterCache.put(automatic, 'b', chapter);
+    final ticket = ChapterCache.ticket(automatic, 'c');
+    await Hive.box('session').put('unlock:txt:$automatic', {'ts': 1});
+    await Hive.box('chapter_index').put('pt|https://example.invalid/a', 1);
+    await ChapterCache.clearAuto();
+    expect(ChapterCache.count(automatic), 0);
+    expect(await ChapterCache.get(automatic, 'a'), isNull);
+    expect(await ChapterCache.put(automatic, 'c', chapter, ticket: ticket), isFalse);
+    expect(ChapterCache.has(offline, 'a'), isTrue);
+    expect(Hive.box('session').containsKey('unlock:txt:$automatic'), isFalse);
+    expect(Hive.box('chapter_index').containsKey('pt|https://example.invalid/a'), isTrue);
   });
 
   test('已读集合：同一份数据复用，写入后跟着变；返回的是副本', () async {
@@ -212,6 +233,50 @@ void main() {
     expect(images.maxConcurrent, 3);
     // 错误文案通过 friendlyError 转换
     expect(c.read(downloadProvider)['errBook']?.error, '请求太频繁了（HTTP 429），请等一会儿再试');
+  });
+
+  test('已预取的图文章节补齐离线插图，失败可重试且只登记成功项', () async {
+    const aid = 'repairImages';
+    await ChapterCache.put(aid, '1', Content(text: '正文', images: ['first.jpg', 'second.jpg']));
+    final images = _FakeImages()..failOnce.add('second.jpg');
+    final c = ProviderContainer(overrides: [
+      apiProvider.overrideWithValue(_FakeApi((_, _) async => throw StateError('不应重复下载正文'))),
+      imageStoreProvider.overrideWithValue(images),
+    ]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(downloadProvider.notifier);
+    final chapters = [CatChapter(title: '1', cid: '1')];
+    await ctrl.start(aid, 'A', chapters);
+    expect(c.read(downloadProvider)[aid]?.error, isNotNull);
+    expect(ChapterCache.offlineImages(), contains('first.jpg'));
+    expect(ChapterCache.offlineImages(), isNot(contains('second.jpg')));
+    await ctrl.start(aid, 'A', chapters);
+    expect(c.read(downloadProvider)[aid]?.error, isNull);
+    expect(ChapterCache.offlineImages(), contains('second.jpg'));
+  });
+
+  test('下载元数据写入失败后可以重试，旧的受限提示正文不会计入离线进度', () async {
+    const aid = 'lockedRetry';
+    final api = _FakeApi((_, _) async => Content(text: '因版权问题，文库不再提供本章。', images: []));
+    final c = ProviderContainer(overrides: [
+      apiProvider.overrideWithValue(api),
+      imageStoreProvider.overrideWithValue(_FakeImages()),
+    ]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(downloadProvider.notifier);
+    final chapter = [CatChapter(title: '一', cid: '1')];
+    await Hive.box('chapter_index').close();
+    try {
+      await ctrl.start(aid, '书', chapter);
+      expect(c.read(downloadProvider)[aid]?.running, isFalse);
+      expect(c.read(downloadProvider)[aid]?.error, isNotNull);
+    } finally {
+      await ChapterCache.open();
+    }
+    await ChapterCache.put(aid, '1', Content(text: '因版权问题，文库不再提供本章。', images: []));
+    await ctrl.start(aid, '书', chapter);
+    expect(c.read(downloadProvider)[aid]?.error, contains('1 章'));
+    expect(ChapterCache.has(aid, '1'), isFalse);
   });
 
   test('图片魔数校验拒绝无效字节，识别 JPEG/PNG/GIF/WebP', () {

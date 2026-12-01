@@ -28,7 +28,7 @@ void main() {
   test('导出、改乱、导入后除登录信息外完全恢复，多出来的数据被清掉', () async {
     final box = await Hive.openBox('session');
     final data = {
-      'lib:books': {'1': {'aid': '1', 'added': 5, 'cats': ['c']}},
+      'lib:books': {'1': {'aid': '1', 'title': '书名', 'added': 5, 'cats': ['c']}},
       'lib:cats': [{'id': 'c', 'name': '在追'}],
       'stats:day': {'2026-10-21': 2728},
       'stats:ch:1': {'a': {'2026-10-21': 7}},
@@ -94,6 +94,100 @@ void main() {
     files.forEach((k, v) => z.addArchiveFile(ArchiveFile.string(k, v)));
     await z.close();
   }
+
+  test('新库无法写入或读回时，旧进度和附件仍完整，放弃恢复后正常启动', () async {
+    final box = await Hive.openBox('session');
+    await box.put('progress:1', ['old', 12, 123]);
+    await box.close();
+    final avatar = File(p.join(support, 'avatar', 'mine'));
+    await avatar.parent.create();
+    await avatar.writeAsString('original');
+    for (final invalid in [
+      {'x' * 256: true},
+      {'progress:1': ['broken']},
+      {'lib:books': {'1': false}},
+    ]) {
+      await writeZip({'data.json': jsonEncode({'backup': 3, 'box': invalid})});
+      await Backup.unpack(zip, support);
+      await expectLater(Backup.apply(support), throwsA(anything));
+      await Backup.discardPending(support);
+      final original = await Hive.openBox('session');
+      expect(original.get('progress:1'), ['old', 12, 123]);
+      expect(await avatar.readAsString(), 'original');
+      expect(await Backup.hasPending(support), false);
+      await original.close();
+    }
+  });
+
+  for (final discard in [true, false]) {
+    test('附件切换失败及进程中断后${discard ? '放弃恢复' : '重试'}，数据库与附件属于同一份数据', () async {
+      final box = await Hive.openBox('session');
+      await box.put('palette', 1);
+      await box.close();
+      final avatar = Directory(p.join(support, 'avatar'));
+      await avatar.create();
+      await File(p.join(avatar.path, 'old')).writeAsString('old');
+      final obstruction = await File(p.join(support, 'font')).writeAsString('占用目录名');
+      await writeZip({'data.json': '{"backup":3,"box":{"palette":2}}', 'files/avatar/new': 'new'});
+      await Backup.unpack(zip, support);
+      await expectLater(Backup.apply(support), throwsA(isA<FileSystemException>()));
+      expect(await File(p.join(avatar.path, 'old')).exists(), true);
+      final original = await Hive.openBox('session');
+      expect(original.get('palette'), 1);
+      await original.close();
+
+      // 模拟在下次启动切换完 avatar、但还没发布新数据库时进程退出。
+      final pending = p.join(support, 'restore_pending');
+      await obstruction.delete();
+      await avatar.rename(p.join(pending, 'previous', 'avatar'));
+      await Directory(p.join(pending, 'files', 'avatar')).rename(avatar.path);
+      if (discard) {
+        await Backup.discardPending(support);
+      } else {
+        await Backup.apply(support);
+      }
+      expect((await Hive.openBox('session')).get('palette'), discard ? 1 : 2);
+      expect(await File(p.join(avatar.path, discard ? 'old' : 'new')).exists(), true);
+      expect(await Backup.hasPending(support), false);
+    });
+  }
+
+  test('新数据库已发布但还没清理日志，再启动保留已提交的数据且不重复递增恢复代数', () async {
+    final box = await Hive.openBox('session');
+    final livePath = box.path!;
+    await box.put('sync:restoreGeneration', 7);
+    await box.close();
+    final obstruction = await File(p.join(support, 'avatar')).writeAsString('模拟切换失败');
+    await writeZip({'data.json': '{"backup":3,"box":{"palette":2}}'});
+    await Backup.unpack(zip, support);
+    await expectLater(Backup.apply(support), throwsA(isA<FileSystemException>()));
+    await obstruction.delete();
+
+    // 重建提交点紧随其后的磁盘状态，再执行真正的启动恢复。
+    for (final d in ['avatar', 'font', 'reader_bg', 'char_avatar']) {
+      await Directory(p.join(support, 'restore_pending', 'files', d)).rename(p.join(support, d));
+    }
+    await File(p.join(p.dirname(livePath), 'ark_restore_staging', 'session.hive')).rename(livePath);
+    await Backup.apply(support);
+    final committed = await Hive.openBox('session');
+    expect(committed.get('sync:restoreGeneration'), 8);
+    expect(committed.get('palette'), 2);
+    expect(await Backup.hasPending(support), false);
+  });
+
+  test('附件内容损坏但大小未变时在导入阶段拒绝', () async {
+    final bytes = utf8.encode('original-avatar-contents');
+    final archive = Archive()
+      ..addFile(ArchiveFile.string('data.json', '{"backup":3,"box":{}}'))
+      ..addFile(ArchiveFile.noCompress('files/avatar/photo', bytes.length, bytes));
+    final packed = ZipEncoder().encodeBytes(archive);
+    final index = latin1.decode(packed).indexOf('original-avatar-contents');
+    expect(index, greaterThan(0));
+    packed[index] ^= 1;
+    await File(zip).writeAsBytes(packed);
+    await expectLater(Backup.unpack(zip, support), throwsA(isA<FormatException>()));
+    expect(await Backup.hasPending(support), false);
+  });
 
   test('不认识的文件不解压、不生效', () async {
     for (final files in [

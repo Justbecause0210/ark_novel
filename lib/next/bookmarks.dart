@@ -32,6 +32,23 @@ class Bookmarks {
   static Set<String> _cachedAids = const {};
   static Map<String, Set<String>> _cachedCidsByAid = const {};
 
+  /// 旧快照可缺显示文字；书号、位置或时间无效的记录无法定位，逐条忽略。
+  static Iterable<Map<String, dynamic>> storedRecords(Object? raw) sync* {
+    if (raw is! List) return;
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final aid = item['aid'], cid = item['cid'], offset = item['offset'], time = item['time'];
+      if (aid is! String || aid.isEmpty || cid is! String || cid.isEmpty || offset is! int || offset < 0 ||
+          time is! int || time < 0 || time > 8640000000000000) {
+        continue;
+      }
+      yield {
+        'aid': aid, 'cid': cid, 'offset': offset, 'time': time,
+        for (final k in const ['book', 'chapter', 'excerpt']) k: item[k] is String ? item[k] : '',
+      };
+    }
+  }
+
   static void _ensureCache() {
     if (!Hive.isBoxOpen('session')) {
       _cachedRaw = _unset;
@@ -49,7 +66,7 @@ class Bookmarks {
     final byChapter = <(String, String), List<int>>{};
     final aids = <String>{};
     final cidsByAid = <String, Set<String>>{};
-    for (final e in ((raw as List?) ?? const []).cast<Map>()) {
+    for (final e in storedRecords(raw)) {
       final aid = e['aid'] as String;
       final cid = e['cid'] as String;
       final offset = e['offset'] as int;

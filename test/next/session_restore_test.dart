@@ -8,6 +8,8 @@ import 'package:ark_novel/models/common/wenku8_node.dart';
 import 'package:ark_novel/next/app.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/env.dart';
+import 'package:ark_novel/next/data.dart';
+import 'package:enough_convert/enough_convert.dart';
 import 'package:ark_novel/next/fonts.dart';
 import 'package:ark_novel/next/net_io.dart';
 import 'package:ark_novel/next/session.dart';
@@ -88,6 +90,46 @@ void main() {
     await settle(c, (s) => s is SessionLoggedOut);
     expect(c.read(sessionProvider), isA<SessionLoggedOut>());
     expect(store.cookie, isNull);
+  });
+
+  test('共享节流队列里的旧账号书架写请求在换登录 cookie 前取消', () async {
+    final store = await SessionStore.open();
+    await store.setCookie('jieqiUserInfo=a');
+    final started = Completer<void>(), resume = Completer<void>();
+    final writes = <String>[];
+    var userHtml = userPage;
+    final client = Wenku8Client(
+      baseUrl: () => 'https://www.wenku8.net', charset: () => CharsetType.gbk, headers: const {},
+      dio: Dio()..httpClientAdapter = _FnAdapter((o) async {
+        if (o.uri.path == '/slow') {
+          started.complete();
+          await resume.future;
+        }
+        if (o.uri.path.contains('addbookcase.php')) writes.add(o.uri.path);
+        return ResponseBody.fromBytes(const GbkCodec(allowInvalid: true).encode(userHtml), 200);
+      }),
+    );
+    final c = ProviderContainer(overrides: [
+      sessionStoreProvider.overrideWithValue(store),
+      wenku8ClientProvider.overrideWithValue(client),
+      sharedHttpAdapterProvider.overrideWithValue(client.dio.httpClientAdapter),
+    ]);
+    addTearDown(c.dispose);
+    final auth = c.read(sessionProvider.notifier);
+    final uid = Wenku8Parser.userInfo(userPage).uid;
+    await auth.shelfSession(uid);
+    final api = c.read(apiProvider);
+    final blocking = client.getPage('https://www.wenku8.net/slow');
+    await started.future;
+    final write = expectLater(api.addToBookshelf('77'), throwsA(isA<DioException>().having((e) => e.type, 'type', DioExceptionType.cancel)));
+    await Future<void>.delayed(Duration.zero);
+    userHtml = userPage.replaceFirst('>$uid<', '>789<');
+    final switching = auth.loginWithCookie('jieqiUserInfo=b');
+    await write;
+    resume.complete();
+    await Future.wait([blocking, switching]);
+    expect((c.read(sessionProvider) as SessionLoggedIn).user.uid, '789');
+    expect(writes, isEmpty);
   });
 
   test('无感重连（silent: true）：保持离线状态不切到 SessionChecking 闪回启动页', () async {
@@ -189,18 +231,20 @@ void main() {
 
   test('restore 超时通过 CancelToken 真正中断底层请求，且 markNeedsVerify 正确更新状态', () async {
     final store = await SessionStore.open();
-    await store.setCookie('jieqiUserInfo=x');
+    await store.setCookie(null);
     await store.setUserHtml(userPage);
-    var aborted = false;
+    final aborted = Completer<void>();
+    final started = Completer<void>();
     final client = Wenku8Client(
       baseUrl: () => 'https://www.wenku8.net',
       charset: () => CharsetType.gbk,
       headers: const {},
       dio: Dio()
         ..httpClientAdapter = _CancelAwareAdapter((options, cancelFuture) {
+          started.complete();
           final comp = Completer<ResponseBody>();
           cancelFuture?.then((_) {
-            aborted = true;
+            aborted.complete();
             if (!comp.isCompleted) comp.completeError(DioException.requestCancelled(requestOptions: options, reason: 'cancelled'));
           });
           return comp.future;
@@ -211,9 +255,21 @@ void main() {
     c.listen(sessionProvider, (_, _) {});
     await c.read(sessionProvider.notifier).ready;
 
-    final err = await c.read(sessionProvider.notifier).restore(silent: true, timeout: const Duration(milliseconds: 60));
-    await Future<void>.delayed(Duration.zero);
-    expect(aborted, isTrue);
+    await store.setCookie('jieqiUserInfo=x');
+    // 让真正的网络适配器先收到请求，再触发 restore 的超时；冷启动或队列延迟不影响验证。
+    const timeout = Duration(seconds: 47);
+    late void Function() fireTimeout;
+    final result = runZoned(
+      () => c.read(sessionProvider.notifier).restore(silent: true, timeout: timeout),
+      zoneSpecification: ZoneSpecification(createTimer: (self, parent, zone, duration, callback) {
+        if (duration == timeout) fireTimeout = zone.bindCallback(callback);
+        return parent.createTimer(zone, duration, callback);
+      }),
+    );
+    await started.future;
+    fireTimeout();
+    final err = await result;
+    await aborted.future;
     expect(err, '连接超时（15 秒）');
 
     c.read(sessionProvider.notifier).markNeedsVerify();
@@ -368,7 +424,7 @@ void main() {
 class _ThrowingAdapter implements HttpClientAdapter {
   _ThrowingAdapter(this.fn, {this.onClose});
 
-  final ResponseBody Function(RequestOptions) fn;
+  final FutureOr<ResponseBody> Function(RequestOptions) fn;
   final void Function()? onClose;
 
   @override
@@ -393,7 +449,7 @@ class _CancelAwareAdapter implements HttpClientAdapter {
 class _FnAdapter implements HttpClientAdapter {
   _FnAdapter(this.fn);
 
-  final ResponseBody Function(RequestOptions) fn;
+  final FutureOr<ResponseBody> Function(RequestOptions) fn;
 
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async => fn(options);

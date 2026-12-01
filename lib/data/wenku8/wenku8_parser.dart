@@ -341,26 +341,34 @@ class Wenku8Parser {
   }
 
   /// 自己的书架（bookcase.php）。
+  static final _bookNameHeader = RegExp(r'书名|書名|文章名|小说名|小說名');
+  static final _shelfHeading = RegExp('书架|書架');
   static Bookshelf bookshelf(String html, int classId) {
     final doc = parse(html);
     final content = doc.getElementById('content');
-    if (content == null) _throwUnexpected(doc, '无法读取网站书架页面');
-
-    final List<BookshelfNovelInfo> novels = [];
-    for (final row in content.getElementsByTagName('tr')) {
-      if (row.attributes.containsKey('align')) continue;
-      final tds = row.getElementsByTagName('td');
-      if (tds.length < 2 || tds[0].classes.contains('foot')) continue;
-
-      final bid = tds[0].querySelector('input')?.attributes['value'] ?? '';
-      final linkEl = tds[1].querySelector('a');
-      final bookUrl = linkEl?.attributes['href'] ?? '';
-      final title = linkEl?.text.trim() ?? '';
-
-      final aidStart = bookUrl.indexOf('aid=') + 4;
-      final aidEnd = bookUrl.indexOf('&', aidStart);
-      final aid = aidStart >= 4 && aidEnd > aidStart ? bookUrl.substring(aidStart, aidEnd) : '';
-
+    const error = '网站书架页面不完整，已保留本地书架';
+    if (content == null || needsLoginDoc(doc) || isErrorPageDoc(doc)) _throwUnexpected(doc, error);
+    // HTML 解析器会自动补全被截断的表格。要求书名列和末尾操作行均存在，才能用这页的缺席项推断删除。
+    final tables = content.querySelectorAll('table').where((t) => t.querySelector('td.foot') != null &&
+        t.querySelectorAll('th, tr[align] td').any((cell) => _bookNameHeader.hasMatch(cell.text)));
+    if (tables.length != 1) _throwUnexpected(doc, error);
+    final table = tables.single;
+    final shelfMarker = doc.querySelectorAll('title, caption, .gridtop, .blocktitle, h1, h2').any((h) => _shelfHeading.hasMatch(h.text)) ||
+        content.querySelector('form[action*="bookcase.php"]') != null;
+    if (!shelfMarker && table.querySelector('input[name="checkid[]"]') == null) _throwUnexpected(doc, error);
+    final novels = <BookshelfNovelInfo>[];
+    final aids = <String>{};
+    for (final row in table.getElementsByTagName('tr')) {
+      final tds = row.children.where((e) => e.localName == 'td').toList();
+      if (row.querySelector('th') != null || (tds.isNotEmpty && tds.first.classes.contains('foot'))) continue;
+      final checkbox = row.querySelector('input[name="checkid[]"]');
+      if (checkbox == null && row.attributes.containsKey('align') && tds.any((e) => _bookNameHeader.hasMatch(e.text))) continue;
+      final bid = checkbox?.attributes['value'] ?? '';
+      final link = tds.length >= 2 ? tds[1].querySelector('a') : null;
+      final bookUrl = link?.attributes['href'] ?? '';
+      final aid = Uri.tryParse(bookUrl)?.queryParameters['aid'] ?? '';
+      final title = link?.text.trim() ?? '';
+      if (!_digitsRe.hasMatch(bid) || !_digitsRe.hasMatch(aid) || title.isEmpty || !aids.add(aid)) _throwUnexpected(doc, error);
       novels.add(BookshelfNovelInfo(bid: bid, aid: aid, url: bookUrl, title: title, img: coverUrl(aid)));
     }
     return Bookshelf(list: novels, classId: classId.toString());

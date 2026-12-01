@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ark_novel/common/cancel_listener.dart';
 import 'package:ark_novel/data/wenku8/wenku8_client.dart';
 import 'package:ark_novel/data/wenku8/wenku8_exceptions.dart';
 import 'package:ark_novel/models/common/charset_type.dart';
@@ -12,6 +13,16 @@ import 'package:dio/dio.dart';
 import 'package:enough_convert/enough_convert.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+
+class _CountingToken extends CancelToken {
+  int subscriptions = 0;
+
+  @override
+  Future<DioException> get whenCancel {
+    subscriptions++;
+    return super.whenCancel;
+  }
+}
 
 class _CallbackAdapter implements HttpClientAdapter {
   _CallbackAdapter(this.onFetch);
@@ -33,6 +44,21 @@ ResponseBody _gbk(String html, {int status = 200, Map<String, List<String>>? hea
     ResponseBody.fromBytes(const GbkCodec(allowInvalid: true).encode(html), status, headers: headers ?? const {});
 
 void main() {
+  test('一枚取消令牌完成多次等待后只保留一个底层监听，取消只通知仍在途的请求', () async {
+    final token = _CountingToken();
+    var cancelled = 0;
+    for (var i = 0; i < 100; i++) {
+      expect(await waitWithCancel(Future.value(i), token, onCancel: () => cancelled++), i);
+    }
+    final active = Completer<void>();
+    final result = waitWithCancel(active.future, token, onCancel: () => cancelled++);
+    token.cancel();
+    await expectLater(result, throwsA(isA<DioException>()));
+    active.complete();
+    expect(token.subscriptions, 1);
+    expect(cancelled, 1);
+  });
+
   group('Wenku8Client CF 协调与检测', () {
     test('统一检测 403 与 503 Cloudflare 挑战页，但普通 503 维护页与 nginx 403 仍按 HTTP 异常处理', () async {
       var step = 0;

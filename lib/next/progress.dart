@@ -124,12 +124,24 @@ class ReadingProgress {
     final box = _activeBox();
     if (box == null || _dirty.isEmpty) return;
     final batch = <String, List<Object>>{};
-    for (final e in _dirty.entries) {
+    final pending = Map.of(_dirty);
+    _dirty.clear();
+    for (final e in pending.entries) {
+      if (_readBox(box, e.key).lastRead > e.value.ts) continue;
       final list = <Object>[e.value.cid, e.value.offset, e.value.ts];
       batch['progress:${e.key}'] = list;
       _cached[e.key] = (raw: list, progress: ReadingProgress(e.value.cid, e.value.offset), lastRead: e.value.ts);
     }
-    _dirty.clear();
-    await box.putAll(batch);
+    if (batch.isEmpty) return;
+    try {
+      await box.putAll(batch);
+    } catch (_) {
+      if (identical(_activeBox(), box)) {
+        for (final e in pending.entries) {
+          if (_readBox(box, e.key).lastRead < e.value.ts) _dirty.putIfAbsent(e.key, () => e.value);
+        }
+      }
+      rethrow;
+    }
   }
 }
