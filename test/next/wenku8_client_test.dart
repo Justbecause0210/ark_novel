@@ -438,6 +438,103 @@ void main() {
       await Hive.box('session').clear();
     });
 
+    test('大量番外在后台补齐，先返回主系列，完整刷新后才写长 TTL', () async {
+      final box = Hive.box('session');
+      await box.put('lib:books', {'extra': {'title': '测试', 'img': '', 'cats': const <String>[], 'done': false}});
+      final release = Completer<void>();
+      final adapter = _CallbackAdapter((options, _) async {
+        final path = options.uri.path;
+        final Object data;
+        if (path.endsWith('search/subjects')) {
+          data = {'data': [{'id': 1, 'name': '主系列', 'platform': '小说', 'series': true}]};
+        } else if (path.endsWith('1/subjects')) {
+          data = [
+            {'id': 2, 'name': '卷一', 'relation': '单行本', 'images': {'large': 'cover'}},
+            for (var i = 10; i < 15; i++) {'id': i, 'type': 1, 'relation': '番外篇'},
+          ];
+        } else {
+          await release.future;
+          data = {'name': '番外', 'platform': '小说', 'images': {'large': 'cover'}};
+        }
+        return ResponseBody.fromString(jsonEncode(data), 200, headers: {'content-type': ['application/json']});
+      });
+      final bgm = BangumiCovers(Dio()..httpClientAdapter = adapter);
+      final main = await bgm.series('extra');
+      expect(main!.vols.single.name, '卷一');
+      expect(box.get('bgm:extra')['t'], 0);
+      final refreshed = box.watch(key: 'bgm:extra').firstWhere((event) => event.value['t'] > 0);
+      release.complete();
+      await refreshed;
+      expect(BangumiCovers.saved('extra')!.extras, hasLength(5));
+    });
+
+    test('四槽占满后发生 429，排队请求在冷却结束才派发，取消的请求不派发', () async {
+      final releaseOthers = Completer<void>();
+      final full = Completer<void>();
+      final clock = Stopwatch()..start();
+      final first = <int, Duration>{};
+      Duration? limitedAt;
+      final adapter = _CallbackAdapter((options, _) async {
+        final id = int.parse(options.uri.pathSegments.last);
+        final initial = !first.containsKey(id);
+        first.putIfAbsent(id, () => clock.elapsed);
+        if (first.length == 4 && !full.isCompleted) full.complete();
+        if (id == 1 && initial) {
+          await full.future;
+          limitedAt = clock.elapsed;
+          return ResponseBody.fromString('limited', 429);
+        }
+        if (id <= 4 && initial) await releaseOthers.future;
+        return ResponseBody.fromString('{}', 200, headers: {'content-type': ['application/json']});
+      });
+      const pause = Duration(milliseconds: 250);
+      final bgm = BangumiCovers(Dio()..httpClientAdapter = adapter, rateLimitBase: pause);
+      final token = CancelToken();
+      Future<BgmCharacter> get(int i, [CancelToken? t]) => bgm.characterDetail(BgmCharacter(id: i, name: '角色'), cancelToken: t);
+      final jobs = [for (var i = 1; i <= 5; i++) get(i)];
+      final cancelled = expectLater(get(6, token), throwsA(isA<DioException>()));
+      await full.future;
+      token.cancel();
+      await cancelled;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      releaseOthers.complete();
+      await Future.wait(jobs);
+      expect(first.containsKey(6), isFalse);
+      expect(first[5]! - limitedAt!, greaterThanOrEqualTo(pause));
+    });
+
+    test('补充动画角色失败或取消时保留原有角色缓存时间', () async {
+      final box = Hive.box('session');
+      for (final cancel in [false, true]) {
+        final aid = 'partial-$cancel';
+        await box.put('bgm:$aid', {'id': 100, 'name': '主系列', 'vols': [], 'x': [], 't': DateTime.now().millisecondsSinceEpoch});
+        await box.put('bgm_chars:$aid', {'list': [], 't': 1});
+        final anime = Completer<void>();
+        final token = CancelToken();
+        final adapter = _CallbackAdapter((options, cancelFuture) async {
+          final path = options.uri.path;
+          if (path.endsWith('101/characters')) {
+            anime.complete();
+            if (cancel) await cancelFuture;
+            return ResponseBody.fromString('failed', 500);
+          }
+          final list = path.endsWith('/subjects') ? [{'id': 101, 'relation': '动画', 'type': 2}] : [{'id': 1, 'name': '小说角色'}];
+          return ResponseBody.fromString(jsonEncode(list), 200, headers: {'content-type': ['application/json']});
+        });
+        final bgm = BangumiCovers(Dio()..httpClientAdapter = adapter);
+        final chars = bgm.characters(aid, forceRefresh: true, cancelToken: token);
+        await anime.future;
+        if (cancel) {
+          token.cancel();
+          await expectLater(chars, throwsA(isA<DioException>()));
+        } else {
+          expect((await chars).single.id, 1);
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(box.get('bgm_chars:$aid')['t'], 1);
+      }
+    });
+
     test('全局并发上限最多 2 书 / 4 请求，429 自动退避重试，单条外传失败不丢弃主系列结果', () async {
       await Hive.box('session').put('lib:books', {
         for (var i = 1; i <= 4; i++) '$i': {'title': '测试轻小说$i', 'img': '', 'cats': const <String>[], 'done': false},
@@ -499,6 +596,9 @@ void main() {
 
       expect(hit429Once, isTrue);
       expect(maxActive, lessThanOrEqualTo(4));
+      for (var i = 1; i <= 4; i++) {
+        expect(Hive.box('session').get('bgm:$i')['t'], 0);
+      }
       for (final s in results) {
         expect(s, isNotNull);
         expect(s!.vols.length, 1);

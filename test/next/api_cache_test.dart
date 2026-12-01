@@ -125,19 +125,24 @@ void main() {
     await api.addToBookshelf('1');
   });
 
-  test('写书架触发验证时 WebView 仅加载只读页面，通过后在 Dio 上重新提交', () async {
+  test('写书架和投票遇到挑战或 429，每次操作只发送一次', () async {
     const base = 'https://www.wenku8.net';
     final urls = Wenku8Urls(base, CharsetType.gbk);
     final browser = <String>[];
     final client = Wenku8Client(baseUrl: () => base, charset: () => CharsetType.gbk, headers: const {},
-      dio: Dio()..httpClientAdapter = adapter,
+      dio: Dio()..httpClientAdapter = adapter, rateLimitPause: Duration.zero,
       challengeFallback: (url, {referer}) async {
         browser.add(url);
         return fixture('bookshelf.html');
       });
-    adapter.responses.addAll([(403, 'cf'), (403, 'cf'), (200, '<title>操作成功</title>')]);
-    await Api(client, urls, base, 'account').addToBookshelf('77');
-    expect(browser, [urls.bookshelf(0)]);
+    final api = Api(client, urls, base, 'account');
+    for (final action in [() => api.addToBookshelf('77'), () => api.vote('77')]) {
+      adapter.responses.add((403, 'cf'));
+      await expectLater(action(), throwsA(isA<Cloudflare403Exception>()));
+      adapter.responses.add((429, 'rate limit'));
+      await expectLater(action(), throwsA(isA<Wenku8HttpException>().having((e) => e.status, 'status', 429)));
+    }
+    expect(browser, isEmpty);
     expect(adapter.responses, isEmpty);
   });
 

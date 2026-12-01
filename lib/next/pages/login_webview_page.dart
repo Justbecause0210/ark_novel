@@ -11,6 +11,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/wenku8/wenku8_client.dart';
 import '../../models/common/wenku8_node.dart';
+import '../image_cache.dart';
 import '../session.dart';
 import '../web_fetch.dart';
 import '../text.dart';
@@ -256,6 +257,7 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
       final cookies = await _cookiesOf(effective);
       final origin = effective.origin;
       final result = WebSessionResult(cookies.map((e) => '${e.name}=${e.value}').join(';'), _ua, origin: origin);
+      if (!widget.isLogin && mounted) ref.read(imageStoreProvider).clearChallengeCooldown(origin);
       if (widget.onDone != null) {
         await widget.onDone!(result);
       } else if (mounted) {

@@ -163,6 +163,7 @@ class Wenku8Client {
   /// [referer] 给目录、正文请求带上来源页，和浏览器行为一致。
   /// [cancelToken] 支持在排队或传输阶段取消请求，释放节流槽位。
   /// [retryTransient] 为 true 时对幂等 GET 的瞬态连接错误/502/504 最多重试 1 次（绝不重试 403/CF/4xx），并发相同 `(url, referer)` 自动去重合并。
+  /// 写操作指定 retryTransient: false，同时关闭 429 重试、去重及网页重放。
   /// [allowChallengeFallback] 为 false（如阅读器后台章节预加载）时遇到 403/CF 直接快速失败，绝不静默拉起无头 WebView。
   Future<String> getPage(
     String url, {
@@ -179,7 +180,7 @@ class Wenku8Client {
     final currentCharset = charset();
     final target = charsetParam || currentCharset != CharsetType.gbk ? Wenku8Charset.withCharsetParam(url, currentCharset) : url;
     if (!deduplicate || !retryTransient) {
-      return _fetchPage(target, currentCharset, referer, cancelToken, retryTransient: retryTransient, allowChallengeFallback: allowChallengeFallback);
+      return _fetchPage(target, currentCharset, referer, cancelToken, retryTransient: retryTransient, allowChallengeFallback: retryTransient && allowChallengeFallback);
     }
 
     final key = (target, referer);
@@ -300,8 +301,10 @@ class Wenku8Client {
     _hostChallenges[host] = owner.gate;
     String html;
     try {
+      if (cancelToken?.cancelError case final error?) throw error;
       _fallbackCount++;
-      html = await fallback(target, referer: referer);
+      final task = withChallengeCancel(cancelToken, () => fallback(target, referer: referer));
+      html = cancelToken == null ? await task : await waitWithCancel(task, cancelToken);
       _hostClearedAt[host] = DateTime.now();
       _hostFailedAt.remove(host);
     } on DioException catch (err) {
@@ -315,6 +318,7 @@ class Wenku8Client {
         final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false);
         return Wenku8Charset.decode(bytes, currentCharset);
       } catch (_) {
+        if (cancelToken?.cancelError case final error?) throw error;
         // 重试失败则回退到 fallback 拿到的页面，避免掩盖原始状态
       }
     }
@@ -346,7 +350,7 @@ class Wenku8Client {
         );
         return await _followRedirect(response, cancelToken: cancelToken, extra: extra);
       } on Wenku8HttpException catch (e) {
-        if (e.status == 429 && ++rateLimitTries < 3 && cancelToken?.isCancelled != true) {
+        if (retryTransient && e.status == 429 && ++rateLimitTries < 3 && cancelToken?.isCancelled != true) {
           continue;
         }
         if (retryTransient && (e.status == 502 || e.status == 504) && ++transientTries <= 1 && cancelToken?.isCancelled != true) {
@@ -557,6 +561,11 @@ class _CloudflareInterceptor extends Interceptor {
 }
 
 const _backgroundKey = #wenku8Background;
+
+/// 让现有的网页验证回调把取消令牌传给无头队列，包括异步准备后的调用。
+T withChallengeCancel<T>(CancelToken? token, T Function() body) => runZoned(body, zoneValues: {_challengeCancelKey: token});
+final _challengeCancelKey = Object();
+CancelToken? get challengeCancelToken => Zone.current[_challengeCancelKey] as CancelToken?;
 
 /// [body] 里发的请求算后台任务（检查更新、取详情、取封面）：排在用户正在等的请求后面，发得也更慢。
 T runInBackground<T>(T Function() body) => runZoned(body, zoneValues: {_backgroundKey: true});

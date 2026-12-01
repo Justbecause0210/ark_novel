@@ -264,18 +264,9 @@ class Api {
       }
     }
 
-    final prev = _searchLock;
-    final Future<PageResult> future;
-    if (cancelToken == null) {
-      future = prev.then((_) => run());
-    } else {
-      future = () async {
-        await waitWithCancel(prev, cancelToken);
-        return run();
-      }();
-    }
-    _searchLock = future.then((_) {}, onError: (_) {});
-    return future;
+    final future = _searchLock.then((_) => run());
+    _searchLock = future.then<void>((_) {}, onError: (_) {});
+    return cancelToken == null ? future : waitWithCancel(future, cancelToken);
   }
 
   Future<PageResult> _search(String keyword, {required bool byAuthor, required int page, CancelToken? cancelToken}) async {
@@ -346,20 +337,12 @@ class Api {
   Future<void> removeFromBookshelf(String bid) => _writeShelf(_urls.removeFromBookshelf(bid));
 
   Future<void> _writeShelf(String url) => _withShelfSession((token) async {
-    // WebView 的导航无法由 Dio 令牌中断。用无副作用的书架页完成验证，随后还在原账号才重试原生写请求。
-    Future<String> send() => _client.getPage(url, charsetParam: false, retryTransient: false, allowChallengeFallback: false, cancelToken: token);
-    String html;
+    final String html;
     try {
-      html = await send();
-    } catch (e) {
-      if (!isCloudflare(e) || _client.challengeFallback == null || token?.isCancelled == true) rethrow;
-      try {
-        await _client.getPage(_urls.bookshelf(0), charsetParam: false, deduplicate: false, cancelToken: token);
-        html = await send();
-      } catch (error) {
-        if (token?.isCancelled != true && isCloudflare(error)) onCloudflare?.call();
-        rethrow;
-      }
+      html = await _client.getPage(url, charsetParam: false, retryTransient: false, cancelToken: token);
+    } catch (error) {
+      if (token?.isCancelled != true && isCloudflare(error)) onCloudflare?.call();
+      rethrow;
     }
     if (token?.cancelError case final error?) throw error;
     _checkAction(html, confirmShelf: true);

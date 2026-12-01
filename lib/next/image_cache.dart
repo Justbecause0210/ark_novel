@@ -14,7 +14,9 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../common/cancel_listener.dart';
 import '../common/image_url_helper.dart';
+import '../data/wenku8/wenku8_client.dart' show withChallengeCancel;
 import '../models/custom_exception.dart';
 import 'app_prefs.dart';
 import 'cache.dart';
@@ -23,6 +25,12 @@ import 'library.dart';
 import 'meta_cache.dart';
 import 'session.dart';
 import 'volumes.dart';
+
+class _ImageChallenge {
+  final token = CancelToken();
+  int waiters = 0;
+  late final Future<Uint8List?> result;
+}
 
 /// 图片缓存：内存里最多留 [_memBytes] 字节（LRU），磁盘上长期保留，断网后封面和插图还能显示。
 /// 网页预览不用它（直接走转发程序）。
@@ -53,7 +61,7 @@ class ImageStore {
   final _thumbCalledLoad = <String>{};
   final _unbakedThumbs = <String>{};
   final _recentNetworkHits = <String>{}; // 记录最近由网络新下载完成的规范 URL，仅网络图做短淡入，磁盘秒命中直接显示
-  final _hostChallenges = <String, Future<Uint8List?>>{}; // 同一个图床域名并发被拦时只拉起一次无头网页过盾
+  final _hostChallenges = <String, _ImageChallenge>{}; // 同一个图床域名并发被拦时只拉起一次无头网页过盾
   final _hostClearedAt = <String, DateTime>{};
   final _hostFailedAt = <String, DateTime>{};
   static const _challengeCooldown = Duration(seconds: 60);
@@ -521,6 +529,7 @@ class ImageStore {
     final token = _cancelTokens.remove(url);
     _inflightRefs.remove(url);
     if (c != null) {
+      token?.cancel();
       _inflight.remove(url); // 马上又滑回来时重新排队，别拿到这个被取消的结果
       c.completeError(const ImageCancelled());
       return;
@@ -582,45 +591,68 @@ class ImageStore {
     return data;
   }
 
-  Future<List<int>> _downloadViaChallenge(String targetUrl, ImageChallengeFallback challenge, DateTime requestStarted, {CancelToken? cancelToken}) async {
-    final host = Uri.tryParse(targetUrl)?.host.toLowerCase() ?? '';
+  void clearChallengeCooldown(String hostOrUrl) {
+    final host = Uri.tryParse(hostOrUrl)?.host ?? '';
+    _hostFailedAt.remove((host.isEmpty ? hostOrUrl : host).toLowerCase());
+  }
+
+  Future<List<int>> _downloadViaChallenge(String url, String targetUrl, ImageChallengeFallback challenge, DateTime requestStarted,
+      {required CancelToken cancelToken, required bool lowPriority}) async {
+    Future<List<int>> retry() async {
+      if (cancelToken.isCancelled) throw const ImageCancelled();
+      await _slot(url, lowPriority: lowPriority);
+      try {
+        if (cancelToken.isCancelled) throw const ImageCancelled();
+        return await _download(targetUrl, cancelToken: cancelToken);
+      } finally {
+        _release();
+      }
+    }
+
+    final host = Uri.parse(targetUrl).host.toLowerCase();
     final clearedAt = _hostClearedAt[host];
-    // 在本次请求发出之后才刚过完盾：cookie jar 已刷新，先直接重试一次，不必再开网页
     if (clearedAt != null && !clearedAt.isBefore(requestStarted)) {
       try {
-        return await _download(targetUrl, cancelToken: cancelToken);
+        return await retry();
       } catch (e) {
         if (!_isChallengeError(e)) rethrow;
       }
     }
-    final running = _hostChallenges[host];
-    if (running != null) {
-      await running;
-      return _download(targetUrl, cancelToken: cancelToken);
-    }
+    if (cancelToken.isCancelled) throw const ImageCancelled();
     final failedAt = _hostFailedAt[host];
     if (failedAt != null && DateTime.now().difference(failedAt) < _challengeCooldown) {
       throw CloudflareChallengeException(requestOptions: RequestOptions(path: targetUrl));
     }
-    final f = challenge(targetUrl);
-    _hostChallenges[host] = f;
-    try {
-      final bytes = await f;
-      if (bytes != null && bytes.isNotEmpty) {
-        if (!isValidImageBytes(bytes)) throw StateError('invalid image response');
+    final existing = _hostChallenges[host];
+    final leader = existing == null || existing.token.isCancelled;
+    final entry = leader ? _ImageChallenge() : existing;
+    if (leader) {
+      _hostChallenges[host] = entry;
+      entry.result = Future.sync(() => withChallengeCancel(entry.token, () => challenge(targetUrl))).then((bytes) {
+        if (entry.token.cancelError case final error?) throw error;
+        if (bytes != null && bytes.isNotEmpty && !isValidImageBytes(bytes)) throw StateError('invalid image response');
         _hostFailedAt.remove(host);
         _hostClearedAt[host] = DateTime.now();
         return bytes;
-      }
-      final retry = await _download(targetUrl, cancelToken: cancelToken);
-      _hostFailedAt.remove(host);
-      _hostClearedAt[host] = DateTime.now();
-      return retry;
-    } catch (_) {
-      _hostFailedAt[host] = DateTime.now();
-      rethrow;
+      }).catchError((Object error) {
+        if (!entry.token.isCancelled) _hostFailedAt[host] = DateTime.now();
+        throw error;
+      }).whenComplete(() {
+        if (identical(_hostChallenges[host], entry)) _hostChallenges.remove(host);
+      });
+    }
+    entry.waiters++;
+    try {
+      final bytes = await waitWithCancel(entry.result, cancelToken);
+      if (leader && bytes != null && bytes.isNotEmpty) return bytes;
     } finally {
-      if (identical(_hostChallenges[host], f)) unawaited(_hostChallenges.remove(host));
+      if (--entry.waiters == 0 && identical(_hostChallenges[host], entry)) entry.token.cancel();
+    }
+    try {
+      return await retry();
+    } catch (error) {
+      if (leader && !cancelToken.isCancelled && _isChallengeError(error)) _hostFailedAt[host] = DateTime.now();
+      rethrow;
     }
   }
 
@@ -690,14 +722,14 @@ class ImageStore {
         }
         if (_isChallengeError(primaryErr!)) {
           try {
-            data = await _downloadViaChallenge(url, challenge, started, cancelToken: cancelToken);
+            data = await _downloadViaChallenge(url, url, challenge, started, cancelToken: cancelToken, lowPriority: lowPriority);
           } catch (_) {
             if (cancelToken.isCancelled) throw const ImageCancelled();
             if (altErr == null || !_isChallengeError(altErr)) rethrow;
-            data = await _downloadViaChallenge(alt, challenge, altStarted!, cancelToken: cancelToken);
+            data = await _downloadViaChallenge(url, alt, challenge, altStarted!, cancelToken: cancelToken, lowPriority: lowPriority);
           }
         } else if (altErr != null && _isChallengeError(altErr)) {
-          data = await _downloadViaChallenge(alt, challenge, altStarted!, cancelToken: cancelToken);
+          data = await _downloadViaChallenge(url, alt, challenge, altStarted!, cancelToken: cancelToken, lowPriority: lowPriority);
         } else {
           final err = altErr ?? primaryErr;
           if (!hasAlt || (_isDeterministicFailure(primaryErr) && altErr != null && _isDeterministicFailure(altErr))) {

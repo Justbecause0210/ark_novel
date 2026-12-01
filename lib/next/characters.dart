@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -8,6 +9,7 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../common/cancel_listener.dart';
 import 'bangumi.dart';
 import 'files.dart';
 import 'progress.dart';
@@ -931,11 +933,27 @@ class MoegirlApi {
   }
 
   /// 按简体中文名查询萌娘百科纯文本中文首段。
-  Future<String?> fetchIntro(String title) async {
+  Future<String?> fetchIntro(String title, {CancelToken? cancelToken, Duration? timeout}) async {
+    if (cancelToken?.cancelError case final error?) throw error;
+    if (timeout == null) return _fetchIntro(title, cancelToken);
+    final token = CancelToken();
+    final detach = cancelToken == null ? null : listenForCancel(cancelToken, (e) => token.cancel(e.error));
+    try {
+      return await _fetchIntro(title, token).timeout(timeout, onTimeout: () {
+        token.cancel('获取简介超时');
+        throw TimeoutException('获取简介超时', timeout);
+      });
+    } finally {
+      detach?.call();
+    }
+  }
+
+  Future<String?> _fetchIntro(String title, CancelToken? token) async {
     final trimmed = title.trim();
     if (trimmed.isEmpty) return null;
     final res = await _dio.get<Map>(
       'https://zh.moegirl.org.cn/api.php',
+      cancelToken: token,
       queryParameters: {
         'action': 'query',
         'titles': trimmed,
@@ -946,6 +964,7 @@ class MoegirlApi {
         'format': 'json',
       },
     );
+    if (res.data?['query'] is! Map || (res.data!['query'] as Map)['pages'] is! Map) throw const FormatException('萌娘百科返回了无效的查询结果');
     return parseExtract(res.data);
   }
 }

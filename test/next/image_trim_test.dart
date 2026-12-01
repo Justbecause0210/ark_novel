@@ -354,6 +354,46 @@ void main() {
     expect(await store.cached('https://pic.wenku8.com/pictures/1/1/bad.jpg'), isNull);
   });
 
+  test('十个同域请求完成验证后仍共用六个下载槽，取消等待者不会重试', () async {
+    final dir = await Directory.systemTemp.createTemp('imgstore_slots');
+    addTearDown(() => dir.delete(recursive: true));
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
+    final verify = Completer<void>();
+    final allBlocked = Completer<void>();
+    var blocked = 0;
+    var active = 0;
+    var peak = 0;
+    var retries = 0;
+    final net = _FakeAdapter((o) async {
+      if (!verify.isCompleted) {
+        if (++blocked == 11) allBlocked.complete();
+        return ResponseBody.fromBytes([], 403);
+      }
+      retries++;
+      active++;
+      if (active > peak) peak = active;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      active--;
+      return ResponseBody.fromBytes(_jpeg(1), 200);
+    });
+    final c = ProviderContainer(overrides: [
+      imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net),
+      imageChallengeProvider.overrideWithValue((url) async { await verify.future; return null; }),
+    ]);
+    addTearDown(c.dispose);
+    final store = c.read(imageStoreProvider);
+    final urls = List.generate(11, (i) => 'https://images.example.org/$i.jpg');
+    final jobs = urls.map(store.load).toList();
+    await allBlocked.future;
+    final cancelled = expectLater(jobs.last, throwsA(isA<ImageCancelled>()));
+    store.cancel(urls.last);
+    await cancelled;
+    verify.complete();
+    await Future.wait(jobs.take(10));
+    expect(retries, 10);
+    expect(peak, inInclusiveRange(1, 6));
+  });
+
   test('图床 challenge 失败后进入冷却窗口，冷却期内同域名不重复拉起过盾', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_cooldown');
@@ -377,6 +417,9 @@ void main() {
     await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/a.jpg'), throwsA(isA<CloudflareChallengeException>()));
     await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/b.jpg'), throwsA(isA<CloudflareChallengeException>()));
     expect(challengeCalls, 1);
+    store.clearChallengeCooldown('https://pic.wenku8.com');
+    await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/b.jpg'), throwsA(isA<CloudflareChallengeException>()));
+    expect(challengeCalls, 2);
   });
 
   test('后台 prefetch 撞 403 不拉起无头 WebView 过盾，前景 load 仍正常触发过盾', () async {
