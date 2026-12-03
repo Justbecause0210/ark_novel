@@ -51,6 +51,20 @@ void main() {
   Future<Content?> loader(String aid, String cid) async => store[cid];
   bool isCached(String aid, String cid) => store.containsKey(cid);
 
+  test('超大章独占批次，长正则命中保留完整位置与长度', () async {
+    final progress = <int>[];
+    final long = '甲' * (300 << 10);
+    final result = await BookSearchEngine.search(aid: 'a', catalogue: catalogue, query: '甲+', isRegex: true,
+      isCached: (_, cid) => cid != 'c4', chapterLoader: (_, cid) async => Content(text: cid == 'c2' ? long : '短章', images: []),
+      onProgress: (p) => progress.add(p.scannedChapters));
+    expect(progress, [1, 2, 3]);
+    final hit = result.hits.single;
+    expect(hit.offset, 2);
+    expect(hit.matchLength, long.length);
+    expect(hit.snippet.length, lessThanOrEqualTo(258));
+    expect(hit.snippet.substring(hit.highlightStart, hit.highlightEnd), startsWith('甲'));
+  });
+
   group('formatChapterText 与 extractSnippet 偏移准确性', () {
     test('formatChapterText 与阅读器 formatChapter 输出完全一致', () {
       const sample = '  第一段　ＡＢＣ１２３\n\n   第二段测试  \n第三段';

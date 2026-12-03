@@ -10,6 +10,7 @@ import '../main.dart' show evictInactiveImageCache;
 import '../motion.dart';
 import '../text.dart';
 import '../widgets.dart';
+import 'reader_bg.dart';
 
 class _ViewerCurveAnimatable extends Animatable<double> {
   const _ViewerCurveAnimatable(this.animation, {required this.curve, required this.reverseCurve});
@@ -297,7 +298,7 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> with SingleTicke
   @override
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
-    final viewerBox = Size(mq.size.width * 1.8, mq.size.height * 1.8);
+    final viewerBox = mq.size * (1.8 * mq.devicePixelRatio);
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: widget.onTap,
@@ -309,12 +310,26 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> with SingleTicke
         minScale: 1.0,
         maxScale: 5.0,
         child: Center(
-          child: NetImage(
-            widget.url,
-            fit: BoxFit.contain,
-            decodeSize: viewerBox,
-            maxDecodeWidth: 2048,
-          ),
+          child: Consumer(builder: (_, ref, _) {
+            final source = splitCrop(widget.url);
+            final ImageProvider provider;
+            if (isWebPreview) {
+              final box = readerDecodeTarget(viewerBox, viewerBox, fit: BoxFit.contain);
+              provider = ResizeImage(NetworkImage(displayImageUrl(source.url)), width: box.width.toInt(), height: box.height.toInt(), policy: ResizeImagePolicy.fit);
+            } else {
+              final bytes = ref.watch(imageBytesProvider(widget.url)).value;
+              if (bytes == null) return const SizedBox.shrink();
+              provider = ReaderBudgetImage.bytes(bytes, viewerBox);
+            }
+            final image = Image(image: provider, fit: BoxFit.contain, gaplessPlayback: true, errorBuilder: (_, _, _) => const SizedBox.shrink());
+            final crop = source.crop;
+            if (crop == null) return image;
+            double align(double start, double length) => length >= 1 ? 0 : start * 2 / (1 - length) - 1;
+            return FittedBox(fit: BoxFit.contain, clipBehavior: Clip.hardEdge, child: ClipRect(child: Align(
+              alignment: Alignment(align(crop.left, crop.width), align(crop.top, crop.height)),
+              widthFactor: crop.width, heightFactor: crop.height, child: image,
+            )));
+          }),
         ),
       ),
     );

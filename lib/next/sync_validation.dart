@@ -1,5 +1,17 @@
 import 'app_prefs.dart';
 
+bool validVolume(Object? v) => v is Map && v['t'] is String && v['c'] is List && (v['c'] as List).every((c) => c is String) && (v['i'] == null || v['i'] is String);
+
+bool validRule(Object? v) => v is Map && v['p'] is String && v['r'] is String && v['e'] is bool &&
+    const ['n', 'id', 'a'].every((k) => v[k] == null || v[k] is String) &&
+    const ['k', 'c', 'ts'].every((k) => v[k] == null || v[k] is int);
+
+bool validUpdate(Object? v) => v is Map && const ['aid', 'cid', 'title', 'img', 'chapter'].every((k) => v[k] is String) &&
+    v['time'] is int && (v['time'] as int) >= -8640000000000000 && (v['time'] as int) <= 8640000000000000;
+
+Iterable<Map> validRows(Object? raw, bool Function(Object?) valid) =>
+    raw is List ? raw.whereType<Map>().where(valid) : const <Map>[];
+
 /// 同步文件是外部输入。先检查整份快照的身份和统计，错误时不写任何本机数据。
 /// v1/v2 的旧快照允许没有 at；新快照必须有时间，不能绕过过期判断。
 void validateSyncSnapshot(Map<String, dynamic> remote) {

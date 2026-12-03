@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app_prefs.dart';
 import 'cache.dart';
+import 'characters.dart';
 import 'data.dart';
 import 'env.dart';
 import 'hant.dart';
@@ -94,6 +95,7 @@ class _NextAppState extends ConsumerState<NextApp> with WidgetsBindingObserver {
       }
       ref.read(imageStoreProvider).onMemoryPressure();
       ReadingProgress.flush().ignore();
+      BookCharacters.clearMemoryCache();
       MetaCache.evictMemory();
       Volumes.evictMemory();
       ReadState.evictMemory();
@@ -114,6 +116,7 @@ class _NextAppState extends ConsumerState<NextApp> with WidgetsBindingObserver {
   void didHaveMemoryPressure() {
     ref.read(imageStoreProvider).onMemoryPressure();
     PaintingBinding.instance.imageCache.clear();
+    BookCharacters.clearMemoryCache();
     MetaCache.evictMemory();
     Volumes.evictMemory();
     ReadState.evictMemory();

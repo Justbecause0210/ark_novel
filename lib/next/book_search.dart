@@ -245,8 +245,8 @@ String formatChapterText(String raw) {
 }) {
   final start = matchStart.clamp(0, text.length);
   final end = (start + matchLength).clamp(start, text.length);
-  final rawStart = math.max(0, start - contextBefore);
-  final rawEnd = math.min(text.length, end + contextAfter);
+  final rawStart = math.max(0, start - contextBefore.clamp(0, 64));
+  final rawEnd = math.min(text.length, math.min(start + 192, end + contextAfter.clamp(0, 64)));
 
   final buf = StringBuffer();
   if (rawStart > 0) buf.write('…');
@@ -689,6 +689,8 @@ class BookSearchEngine {
     final maxBatch = yieldEvery > 0 ? yieldEvery.clamp(1, 16) : 10;
     var batchLimit = math.min(2, maxBatch);
     var batchSeq = 0;
+    const maxBatchChars = 256 << 10;
+    var batchChars = 0;
     final batch = <_SearchChapterInput>[];
     // 预启动后台 Worker，与首批章节磁盘 I/O 并行重叠，减少首屏命中等待时间
     Future<SendPort?>? workerFuture;
@@ -702,6 +704,7 @@ class BookSearchEngine {
 
       final payload = List<_SearchChapterInput>.of(batch);
       batch.clear();
+      batchChars = 0;
 
       final seq = ++batchSeq;
       pendingSeq = seq;
@@ -749,18 +752,22 @@ class BookSearchEngine {
       for (final (volTitle, cid, chTitle) in targets) {
         if (cancelToken?.isCancelled == true) return buildResult(cancelled: true);
 
+        final _SearchChapterInput chapter;
         if (currentCid == cid && currentChapterText != null) {
           workerFuture ??= ensureWorker();
-          batch.add((volTitle: volTitle, cid: cid, chapterTitle: chTitle, text: currentChapterText, alreadyFormatted: true));
+          chapter = (volTitle: volTitle, cid: cid, chapterTitle: chTitle, text: currentChapterText, alreadyFormatted: true);
         } else {
           if (!hasChapter(aid, cid)) continue;
           workerFuture ??= ensureWorker();
           final content = await loadChapter(aid, cid);
           if (cancelToken?.isCancelled == true) return buildResult(cancelled: true);
-          batch.add((volTitle: volTitle, cid: cid, chapterTitle: chTitle, text: content?.text ?? '', alreadyFormatted: false));
+          chapter = (volTitle: volTitle, cid: cid, chapterTitle: chTitle, text: content?.text ?? '', alreadyFormatted: false);
         }
 
-        if (batch.length >= batchLimit) {
+        if (batch.isNotEmpty && batchChars + chapter.text.length > maxBatchChars && !await flushBatch()) break;
+        batch.add(chapter);
+        batchChars += chapter.text.length;
+        if (batch.length >= batchLimit || batchChars >= maxBatchChars) {
           final keepGoing = await flushBatch();
           if (cancelToken?.isCancelled == true) return buildResult(cancelled: true);
           if (workerFailed) return buildResult(error: '后台检索异常中断');

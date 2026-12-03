@@ -7,8 +7,12 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'library.dart';
 import 'meta_cache.dart';
+import 'stats.dart';
 import 'sync.dart';
+import 'sync_merge.dart';
+import 'sync_validation.dart';
 
 /// 完整备份：一个 zip，里面是本地数据库里除登录信息外的全部键（`data.json`），加上自选的头像和字体（`files/`）。
 /// 封面、缓存的正文能重新下载，不进备份，恢复时也不动。
@@ -55,7 +59,7 @@ class Backup {
     'unlock:addon',
   };
 
-  /// 设备私有键：不进备份，恢复时也不覆盖/删除本机。
+  /// 不随备份迁移的键；恢复书架时单独重置账号绑定与操作队列。
   static bool _isLocal(String k) => _localKeys.contains(k) || k.startsWith('cf:') || k.startsWith('unlock:txt:');
 
   /// 可再生缓存键：新导出排除出备份（缩小体积），旧备份里若带有则仍兼容恢复（下次启动自动迁入 `meta_cache`）。
@@ -69,8 +73,9 @@ class Backup {
 
   static Map<String, dynamic> makeData() => {
     'backup': 3,
+    'at': DateTime.now().millisecondsSinceEpoch,
     'device': Sync.deviceId,
-    'box': {for (final k in _box.keys.whereType<String>().where((k) => !_isLocal(k) && !_isCache(k))) k: _box.get(k)},
+    'box': {for (final k in _box.keys.whereType<String>().where((k) => !_isLocal(k) && !_isCache(k) && !LibraryStore.isBookPatch(k))) k: k == 'lib:books' ? LibraryStore.snapshot() : _box.get(k)},
   };
 
   static String make() => jsonEncode(makeData());
@@ -95,6 +100,8 @@ class Backup {
     await compute((a) => unpack(a.zip, a.dir), (zip: zip, dir: dir));
     await Hive.close();
   }
+
+  static Future<bool> hasPending(String supportDir) => Directory(p.join(supportDir, _pending)).exists();
 
   static Future<void> applyPending() async => apply(await _supportDir());
 
@@ -149,8 +156,13 @@ class Backup {
           final dest = File(p.join(tmp.path, f.name));
           await dest.parent.create(recursive: true);
           final output = OutputFileStream(dest.path);
-          f.writeContent(output);
-          await output.close();
+          try {
+            f.writeContent(output);
+          } finally {
+            await output.close();
+          }
+          final crc = await dest.openRead().fold<int>(0, (sum, bytes) => getCrc32(bytes, sum));
+          if (await dest.length() != f.size || crc != f.crc32) throw const FormatException('备份文件内容损坏');
         }
       } finally {
         await input.close();
@@ -164,7 +176,7 @@ class Backup {
         await Directory(p.join(tmp.path, 'files', d)).create(recursive: true);
       }
       final pending = Directory(p.join(supportDir, _pending));
-      if (await pending.exists()) await pending.delete(recursive: true);
+      if (await pending.exists()) throw StateError('上一次备份恢复尚未结束，请重启后再导入');
       await tmp.rename(pending.path);
     } catch (_) {
       if (await tmp.exists()) await tmp.delete(recursive: true);
@@ -172,48 +184,166 @@ class Backup {
     }
   }
 
-  /// 换上待恢复的备份。必须在打开数据库之前调用；中途被杀掉的话，下次启动接着做，结果一样。
+  // ready 只在新数据库已关闭并读回后发布。附件先换，最后一次同卷文件改名提交数据库。
+  // ready 存在且 staged/session.hive 已消失表示提交成功，即使进程还没来得及清理现场。
   static Future<void> apply(String supportDir) async {
     final pending = Directory(p.join(supportDir, _pending));
+    final retired = Directory(p.join(supportDir, '${_pending}_finished'));
+    if (await retired.exists()) await retired.delete(recursive: true);
     if (!await pending.exists()) return;
-    final Map m;
-    final Map<String, dynamic> saved;
+    final ready = File(p.join(pending.path, 'ready'));
+    final prepared = await ready.exists();
+    final live = await Hive.openBox('session');
+    final database = File(live.path!);
+    final stage = Directory(p.join(database.parent.path, 'ark_restore_staging'));
+    final staged = File(p.join(stage.path, p.basename(database.path)));
+    final Map<dynamic, dynamic> local;
     try {
-      m = jsonDecode(await File(p.join(pending.path, 'data.json')).readAsString()) as Map;
-      saved = Map<String, dynamic>.from(m['box'] as Map);
-    } catch (_) {
-      // 待恢复文件已损坏：删掉它，避免每次启动反复进错误页无法自愈
-      await pending.delete(recursive: true);
-      rethrow;
+      local = {if (!prepared) for (final k in live.keys) if (k is! String || _isLocal(k)) k: live.get(k)};
+    } finally {
+      await live.close();
     }
-    for (final d in _dirs) {
+
+    if (!prepared) {
+      try {
+        await _prepareDatabase(pending, stage, supportDir, local);
+      } catch (_) {
+        // 未发布 ready，正式库与附件尚未变动。
+        if (await stage.exists()) await stage.delete(recursive: true);
+        rethrow;
+      }
+      final dirs = <String>[];
+      for (final d in _dirs) {
+        // 兼容旧版本恢复中断时已经移走的目录。
+        if (await Directory(p.join(pending.path, 'files', d)).exists()) dirs.add(d);
+      }
+      final temp = await File('${ready.path}.tmp').writeAsString(jsonEncode(dirs), flush: true);
+      await temp.rename(ready.path);
+    }
+    if (await staged.exists()) {
+      final dirs = _attachmentDirs(await ready.readAsString());
+      try {
+        await Directory(p.join(pending.path, 'previous')).create(recursive: true);
+        for (final d in dirs) {
+          final src = Directory(p.join(pending.path, 'files', d));
+          if (!await src.exists()) continue;
+          final dest = Directory(p.join(supportDir, d));
+          if (await dest.exists()) await dest.rename(p.join(pending.path, 'previous', d));
+          await src.rename(dest.path);
+        }
+        await staged.rename(database.path);
+      } catch (_) {
+        await _rollbackAttachments(pending, supportDir, dirs);
+        rethrow;
+      }
+    }
+    // 先把整个日志移出启动路径，再递归删除。清理被打断也不会重复应用。
+    if (await stage.exists()) await stage.delete(recursive: true);
+    await pending.rename(retired.path);
+    await retired.delete(recursive: true);
+  }
+
+  static List<String> _attachmentDirs(String json) {
+    final dirs = jsonDecode(json);
+    if (dirs is! List || dirs.any((d) => !_dirs.contains(d))) throw const FormatException('恢复日志损坏');
+    return dirs.cast<String>();
+  }
+
+  static Future<void> _prepareDatabase(Directory pending, Directory stage, String supportDir, Map<dynamic, dynamic> local) async {
+    final data = jsonDecode(await File(p.join(pending.path, 'data.json')).readAsString());
+    if (data is! Map || data['backup'] != 3 || data['box'] is! Map) throw const FormatException('不是有效的备份文件');
+    final saved = Map<String, dynamic>.from(data['box'] as Map);
+    final from = data['device'] ?? saved['sync:device'];
+    saved.removeWhere((k, _) => _isLocal(k) || LibraryStore.isBookPatch(k));
+    // bid 和待推送操作属于网站账号，恢复后首次拉取按 aid 重新绑定。
+    if (saved['lib:books'] case final Map books) {
+      for (final book in books.values.whereType<Map>()) {
+        book.remove('bid');
+      }
+    }
+    local.removeWhere((k, _) => const {'lib:imported', 'lib:ops', 'lib:opsFor', 'lib:shelves'}.contains(k));
+    saved.remove('lib:sync');
+    final timestamp = data['at'];
+    if (timestamp != null && (timestamp is! int || timestamp <= 0)) throw const FormatException('备份时间无效');
+    // 未标时间的早期 ZIP 同样无法证明其中的数据仍受云端墓碑保护。
+    final at = timestamp as int? ?? 1;
+    final last = local['sync:last'] as int? ?? 0;
+    if ((last > 0 && at < last) || (last == 0 && at < SyncMerge.tombCutoff)) local['sync:last'] = at;
+    for (final k in saved.keys) {
+      if (utf8.encode(k).length > 255) throw const FormatException('备份中的数据键过长');
+    }
+    for (final (key, dir) in const [('avatar', 'avatar'), ('font:path', 'font'), ('reader_bg:path', 'reader_bg')]) {
+      if (saved[key] case final String v when v.isNotEmpty) saved[key] = p.join(supportDir, dir, p.basename(v));
+    }
+    if (await stage.exists()) await stage.delete(recursive: true);
+    final box = await Hive.openBox('session', path: stage.path);
+    try {
+      await box.putAll({...saved, ...local, 'sync:restoreGeneration': ((local['sync:restoreGeneration'] as int?) ?? 0) + 1});
+      await ReadingStats.recoverPendingPurge();
+      final own = local['sync:device'];
+      if (from is String && from != own) {
+        await Sync.adoptLocalStatsAs(from, snapshotAt: data['at'] as int?);
+        if (own is String) await Sync.restoreOwnStatsFromSynced(own);
+      }
+      await box.flush();
+    } finally {
+      await box.close();
+    }
+    final checked = await Hive.openBox('session', path: stage.path, crashRecovery: false);
+    try {
+      for (final key in checked.keys.whereType<String>()) {
+        final valid = key.startsWith('vols:') ? validVolume : switch (key) {'rules' => validRule, 'updates' => validUpdate, _ => null};
+        if (valid == null) continue;
+        final rows = checked.get(key);
+        if (rows is! List || !rows.every(valid)) throw FormatException('备份中的 $key 数据无效');
+      }
+      for (final entry in ((checked.get('lib:books') as Map?) ?? const {}).entries) {
+        final book = LibBook.fromMap(entry.value as Map);
+        if (book.aid != entry.key || (entry.value['cats'] as List?)?.any((c) => c is! String) == true) throw const FormatException('备份中的书架数据无效');
+      }
+      for (final cat in (checked.get('lib:cats') as List?) ?? const []) {
+        if (cat is! Map || cat['id'] is! String || cat['name'] is! String || (cat['ts'] != null && cat['ts'] is! int)) {
+          throw const FormatException('备份中的书架分类无效');
+        }
+      }
+      for (final k in checked.keys.whereType<String>().where((k) => k.startsWith('progress:'))) {
+        final v = checked.get(k);
+        if (v is! List || v.length < 2 || v[0] is! String || v[1] is! int || (v.length >= 3 && v[2] is! int)) {
+          throw const FormatException('备份中的阅读进度无效');
+        }
+      }
+    } finally {
+      await checked.close();
+    }
+  }
+
+  static Future<void> _rollbackAttachments(Directory pending, String supportDir, List<String> dirs) async {
+    for (final d in dirs.reversed) {
       final src = Directory(p.join(pending.path, 'files', d));
-      if (!await src.exists()) continue;
       final dest = Directory(p.join(supportDir, d));
-      if (await dest.exists()) await dest.delete(recursive: true);
-      await src.rename(dest.path);
+      final old = Directory(p.join(pending.path, 'previous', d));
+      if (!await src.exists()) await dest.rename(src.path);
+      if (await old.exists()) await old.rename(dest.path);
     }
-    // 备份是哪台设备的（旧版备份记在 box 的 sync:device 里）
-    final from = m['device'] ?? saved['sync:device'];
-    saved.removeWhere((k, _) => _isLocal(k));
-    // 这些存的是绝对路径，换设备、换包名后要指到新位置
-    if (saved['avatar'] case final String v when v.isNotEmpty) saved['avatar'] = p.join(supportDir, 'avatar', p.basename(v));
-    if (saved['font:path'] case final String v when v.isNotEmpty) saved['font:path'] = p.join(supportDir, 'font', p.basename(v));
-    if (saved['reader_bg:path'] case final String v when v.isNotEmpty) saved['reader_bg:path'] = p.join(supportDir, 'reader_bg', p.basename(v));
-    final box = await Hive.openBox('session');
-    await box.deleteAll(box.keys.whereType<String>().where((k) => !_isLocal(k)).toList());
-    // 旧 ETag 只证明恢复前已合并过；恢复后重新拉取相同文件。
-    saved['sync:restoreGeneration'] = ((box.get('sync:restoreGeneration') as int?) ?? 0) + 1;
-    await box.putAll(saved);
-    final own = box.get('sync:device');
-    // 恢复的是别的设备（或重装前的本机）的备份：统计记到那台设备名下，和它同步来的统计不会重复相加；
-    // 若那份备份里原本同步保存了本机（own）的历史统计，还原回本机 stats:*，防止下次同步上传空统计把云端清零。
-    if (from is String && from != own) {
-      await Sync.adoptLocalStatsAs(from);
-      if (own is String) await Sync.restoreOwnStatsFromSynced(own);
+  }
+
+  /// 用户主动放弃恢复。未提交时先还原附件；已提交时保留新的整套数据。
+  static Future<void> discardPending(String supportDir) async {
+    final pending = Directory(p.join(supportDir, _pending));
+    if (!await pending.exists()) return;
+    final live = await Hive.openBox('session');
+    final database = File(live.path!);
+    await live.close();
+    final stage = Directory(p.join(database.parent.path, 'ark_restore_staging'));
+    final ready = File(p.join(pending.path, 'ready'));
+    if (await ready.exists() && await File(p.join(stage.path, p.basename(database.path))).exists()) {
+      await _rollbackAttachments(pending, supportDir, _attachmentDirs(await ready.readAsString()));
     }
-    await box.close(); // 重新打开时读到的才和平时的类型一样
-    await pending.delete(recursive: true);
+    final retired = Directory(p.join(supportDir, '${_pending}_finished'));
+    if (await retired.exists()) await retired.delete(recursive: true);
+    if (await stage.exists()) await stage.delete(recursive: true);
+    await pending.rename(retired.path);
+    await retired.delete(recursive: true);
   }
 
   // ---- 旧版的 JSON 备份（backup: 2）----
@@ -240,14 +370,14 @@ class Backup {
       final k = e.key as String;
       if (!_wanted(k)) continue;
       if (k == 'lib:books') {
-        final mine = Map.of((_box.get(k) as Map?) ?? const {});
+        final mine = LibraryStore.snapshot();
         for (final b in (e.value as Map).entries) {
           if (!mine.containsKey(b.key) && !Sync.isDeleted('lib:${b.key}', ((b.value as Map)['added'] as int?) ?? 0)) {
-            mine[b.key] = b.value;
+            mine[b.key as String] = b.value as Map;
             books++;
           }
         }
-        await _box.put(k, mine);
+        await LibraryStore.putMerged({k: mine});
       } else if (k == 'lib:cats') {
         final mine = ((_box.get(k) as List?) ?? const []).cast<Map>().toList();
         final ids = mine.map((c) => c['id']).toSet();

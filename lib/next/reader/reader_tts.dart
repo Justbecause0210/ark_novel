@@ -115,7 +115,13 @@ abstract interface class TtsNoticePort {
 
 /// 默认实现：对接 [TtsNotice]。
 class SystemTtsNoticePort implements TtsNoticePort {
-  TtsNotice? _notice;
+  SystemTtsNoticePort({this.initialize = TtsNotice.get});
+  final Future<TtsNotice?> Function() initialize;
+  final Object _owner = Object();
+  int _generation = -1;
+  int _revision = 0;
+
+  void begin() => _generation = TtsNotice.claim(_owner);
 
   @override
   Future<void> show({
@@ -129,8 +135,11 @@ class SystemTtsNoticePort implements TtsNoticePort {
     required VoidCallback onNext,
     required VoidCallback onPrev,
   }) async {
-    final n = _notice = await TtsNotice.get();
-    if (n == null) return;
+    final generation = _generation;
+    final revision = ++_revision;
+    final n = await initialize();
+    if (n == null || !TtsNotice.owns(_owner, generation) || revision != _revision) return;
+    TtsNotice.bind(n);
     n
       ..onPlay = onPlay
       ..onPause = onPause
@@ -141,12 +150,12 @@ class SystemTtsNoticePort implements TtsNoticePort {
   }
 
   @override
-  Future<void> hide() async {
-    await _notice?.hide();
-  }
+  Future<void> hide() => TtsNotice.release(_owner, _generation);
 
   @override
-  void clearCallbacks() => _notice?.clearCallbacks();
+  void clearCallbacks() {
+    _revision++;
+  }
 }
 
 /// 阅读器朗读状态机：管理按句切分与续读、暂停/继续状态同步、通知栏控制、定时停止、
@@ -236,6 +245,14 @@ class ReaderTtsController {
   int _lastPageOffset = -1;
   Timer? _turnTimer;
   bool _disposed = false;
+  int _noticeGeneration = 0;
+
+  void _clearChapter() {
+    _ttsText = '';
+    _segs = const [];
+    _si = 0;
+    _lastPageOffset = -1;
+  }
 
   bool get isSpeaking => active.value;
   bool get isPaused => paused.value;
@@ -288,9 +305,15 @@ class ReaderTtsController {
         await _speakNext();
         return true;
       }
+      if (isSpeaking) {
+        await stop();
+      } else {
+        _clearChapter();
+      }
       return false;
     }
-    _requestNotificationPermission();
+    final session = ++_noticeGeneration;
+    if (_notice case final SystemTtsNoticePort port) port.begin();
     final at = fromStart ? 0 : fromOffset;
     _si = _segs.indexWhere((e) => e.$2 > at);
     if (_si < 0) _si = _segs.length - 1;
@@ -299,10 +322,16 @@ class ReaderTtsController {
     active.value = true;
     paused.value = false;
     if (!wasListening) onListeningChanged?.call();
-    unawaited(refreshNotice());
-    await applyPrefs();
-    if (gen != _speakGen || _disposed || !isSpeaking || isPaused) return true;
-    await _speakNext();
+    try {
+      _requestNotificationPermission();
+      unawaited(refreshNotice());
+      await applyPrefs();
+      if (gen != _speakGen || _disposed || !isSpeaking || isPaused) return true;
+      await _speakNext();
+    } catch (_) {
+      if (!_disposed && session == _noticeGeneration) await stop();
+      rethrow;
+    }
     return true;
   }
 
@@ -324,8 +353,9 @@ class ReaderTtsController {
 
   Future<void> refreshNotice() async {
     if (_disposed || !isSpeaking) return;
+    final session = _noticeGeneration;
     final meta = await resolveNoticeMeta?.call();
-    if (_disposed || !isSpeaking || meta == null) return;
+    if (_disposed || !isSpeaking || session != _noticeGeneration || meta == null) return;
     await _notice.show(
       book: meta.book,
       chapter: meta.chapter,
@@ -460,26 +490,30 @@ class ReaderTtsController {
 
   Future<void> stop() async {
     if (_disposed) return;
+    _noticeGeneration++;
+    _clearChapter();
     final wasActive = isSpeaking;
     final wasListening = isListening;
     _speakGen++;
     _startingSpeech = false;
     _turnTimer?.cancel();
+    _notice.clearCallbacks();
+    final hiding = wasActive ? _notice.hide() : null;
     paused.value = false;
     sleepState.value = const TtsSleepState.off();
     highlight.value = null;
     active.value = false;
+    final stopping = _engine?.stop();
     if (wasListening || wasActive) onListeningChanged?.call();
-    final eng = _engine;
-    if (eng != null) await eng.stop();
-    _notice.clearCallbacks();
-    if (wasActive) await _notice.hide();
+    await Future.wait([?stopping, ?hiding]);
   }
 
   Future<List<TtsVoice>> zhVoices() => _ensureEngine().zhVoices();
 
   void dispose() {
     if (_disposed) return;
+    _noticeGeneration++;
+    _clearChapter();
     final wasActive = isSpeaking;
     _disposed = true;
     _speakGen++;

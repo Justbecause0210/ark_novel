@@ -1,9 +1,46 @@
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ark_novel/models/common/wenku8_node.dart';
 import 'package:ark_novel/next/pages/login_webview_page.dart';
 import 'package:ark_novel/next/web_fetch.dart';
 
+class _Cookies extends Fake implements CookieManager {
+  final writes = <(String, String)>[];
+  final reads = <String>[];
+  final deletes = <(String, String, String?, String?)>[];
+
+  @override
+  dynamic noSuchMethod(Invocation call) {
+    final args = call.namedArguments;
+    final url = (args[#url] as WebUri).origin;
+    if (call.memberName == #getCookies) {
+      reads.add(url);
+      return Future.value([Cookie(name: 'jieqiUserInfo', domain: Uri.parse(url).host.substring(3), path: '/'), Cookie(name: 'cf_clearance')]);
+    }
+    final name = args[#name] as String;
+    if (call.memberName == #setCookie) writes.add((url, name));
+    if (call.memberName == #deleteCookie) deletes.add((url, name, args[#domain] as String?, args[#path] as String?));
+    return Future.value(true);
+  }
+}
+
 void main() {
+  test('系统 Cookie 写入只接受两个官方 HTTPS origin 和登录字段', () async {
+    final cm = _Cookies();
+    await syncWebViewLoginCookies('jieqiUserInfo=x;cf_clearance=y', [
+      'https://www.wenku8.net/path', 'https://www.wenku8.cc', 'https://www.wenku8.net:443/',
+      'https://evil.test', 'https://sub.wenku8.cc', 'http://www.wenku8.cc', 'https://www.wenku8.net:8443',
+    ], manager: cm);
+    expect(cm.writes, [('https://www.wenku8.net', 'jieqiUserInfo'), ('https://www.wenku8.cc', 'jieqiUserInfo')]);
+  });
+
+  test('退出及登录前的清理按镜像逐个删除登录字段，保留验证字段', () async {
+    final cm = _Cookies();
+    await clearWebViewLoginCookies(manager: cm);
+    expect(cm.reads, ['https://www.wenku8.net', 'https://www.wenku8.cc']);
+    expect(cm.deletes, [for (final origin in cm.reads) (origin, 'jieqiUserInfo', Uri.parse(origin).host.substring(3), '/')]);
+  });
+
   test('自动填表只认同一站点和它的子域名，不认只是后缀相同的域名', () {
     expect(isSameSite('wenku8.net', 'wenku8.net'), true);
     expect(isSameSite('www.wenku8.net', 'wenku8.net'), true);

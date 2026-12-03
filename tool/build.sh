@@ -28,7 +28,7 @@ shift || true
 case "$cmd" in
   check)
     "$FLUTTER" analyze
-    "$FLUTTER" test
+    "$FLUTTER" test --no-pub
     ;;
   android)
     "$FLUTTER" build apk --release \

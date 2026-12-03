@@ -1230,14 +1230,14 @@ class _DownloadRow extends ConsumerWidget {
       children: [
         Expanded(
           child: Text(
-            running ? '正在缓存 $cached/${chapters.length}' : (task?.error ?? '已缓存 $cached/${chapters.length} 章'),
+            running ? '正在缓存 $cached/${chapters.length}' : (task?.error ?? '已缓存正文 $cached/${chapters.length} 章'),
             style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
           ),
         ),
         if (running)
           TextButton(onPressed: () => ref.read(downloadProvider.notifier).cancel(aid), child: const Text('暂停'))
         else ...[
-          TextButton(onPressed: cached >= chapters.length ? null : () => ref.read(downloadProvider.notifier).start(aid, title, chapters, img: data.detail.imgUrl), child: const Text('缓存全本')),
+          TextButton(onPressed: () => ref.read(downloadProvider.notifier).start(aid, title, chapters, img: data.detail.imgUrl), child: Text(cached >= chapters.length ? '检查并补齐' : '缓存全本')),
           if (cached > 0)
             TextButton(onPressed: () => showExportBookDialog(context, ref, aid: aid, novel: data), child: const Text('导出')),
           TextButton(onPressed: () => context.push(Routes.cacheBook(aid)), child: const Text('管理')),

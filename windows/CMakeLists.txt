@@ -60,6 +60,9 @@ set(CMAKE_DISABLE_FIND_PACKAGE_JNI TRUE)
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)
+if(MSVC AND TARGET flutter_inappwebview_windows_plugin)
+  target_compile_options(flutter_inappwebview_windows_plugin PRIVATE /MP)
+endif()
 
 
 # === Installation ===

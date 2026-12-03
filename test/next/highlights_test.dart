@@ -19,6 +19,17 @@ void main() {
     if (await dir.exists()) await dir.delete(recursive: true);
   });
 
+  test('划线删除开始后立即可见墓碑，并发合并旧设备的副本不会复活', () async {
+    final entry = await HighlightStore.add(aid: '1', cid: '2', chapter: '章', start: 0, end: 1, quote: '字');
+    final removing = HighlightStore.remove(entry.id);
+    expect(SyncMerge.tombs(), contains('hl:${entry.id}'));
+    await Future.wait([
+      removing,
+      SyncMerge.merge({'v': 1, 'device': 'other', 'highlights': [entry.toMap()]}, deviceId: 'mine'),
+    ]);
+    expect(HighlightStore.byId(entry.id), isNull);
+  });
+
   test('HighlightStore CRUD, ordering, tombstone, and Markdown export', () async {
     final h1 = await HighlightStore.add(
       aid: '100',

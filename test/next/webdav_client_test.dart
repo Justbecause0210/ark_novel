@@ -6,6 +6,7 @@ import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/meta_cache.dart';
 import 'package:ark_novel/next/sync.dart';
+import 'package:ark_novel/next/stats.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -29,6 +30,7 @@ class _MockAdapter implements HttpClientAdapter {
 
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    expect(options.followRedirects, isFalse, reason: options.method);
     final chunks = <int>[];
     if (requestStream != null) {
       await for (final chunk in requestStream) {
@@ -78,7 +80,7 @@ void main() {
   _MockAdapter fixedDav(Map<String, Uint8List> files) => _MockAdapter((req) async {
     if (req.method == 'PROPFIND') {
       final rows = files.keys.where((f) => f.endsWith('.json')).map((f) =>
-          '<d:response><d:href>/dav/ArkNovel/$f</d:href><d:propstat><d:prop><d:getetag>fixed</d:getetag></d:prop></d:propstat></d:response>');
+          '<d:response><d:href>/dav/ArkNovel/$f</d:href><d:propstat><d:prop><d:getetag>fixed</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>');
       return _resp(207, body: '<d:multistatus xmlns:d="DAV:">${rows.join()}</d:multistatus>', contentType: 'application/xml');
     }
     final name = req.uri.pathSegments.last;
@@ -88,6 +90,89 @@ void main() {
     }
     final bytes = files[name];
     return bytes == null ? _resp(404) : _resp(200, bytes: bytes);
+  });
+
+  WebDavClient clientFor(_MockAdapter adapter, {String url = 'https://dav.example', bool insecure = false}) =>
+      WebDavClient(baseUrl: url, folder: 'A', user: 'u', password: 'p', dio: mockDio(adapter), allowInsecureHttp: insecure);
+
+  test('只对 HTTPS、确切的回环主机和显式允许的 HTTP 发送认证请求', () async {
+    final adapter = _MockAdapter((_) async => _resp(204));
+    for (final host in ['dav.example', 'localhost.example', '127.0.0.1.example', '127.0.0.2', 'localhost@dav.example']) {
+      await expectLater(clientFor(adapter, url: 'http://$host').putJson('a', '{}'), throwsA(isA<SyncException>()));
+    }
+    await expectLater(clientFor(adapter, url: 'ftp://localhost', insecure: true).putJson('a', '{}'), throwsA(isA<SyncException>()));
+    expect(adapter.requests, isEmpty);
+    for (final host in ['localhost', '127.0.0.1', '[::1]']) {
+      await clientFor(adapter, url: 'http://$host').putJson('a', '{}');
+    }
+    await clientFor(adapter, url: 'http://dav.example', insecure: true).putJson('a', '{}');
+    expect(adapter.requests.map((r) => r.headers['Authorization']), everyElement('Basic dTpw'));
+  });
+
+  test('HTTPS 返回降级 Location 时停止，即使显式允许 HTTP', () async {
+    final adapter = _MockAdapter((_) async => ResponseBody.fromString('', 302, headers: {'location': ['http://localhost/target']}));
+    final client = clientFor(adapter, insecure: true);
+    await expectLater(client.listJsonFiles(), throwsA(isA<SyncException>()));
+    await expectLater(client.putJson('a', '{}'), throwsA(isA<SyncException>()));
+    expect(adapter.requests.map((r) => r.uri.scheme), ['https', 'https']);
+  });
+
+  test('PROPFIND 必须是合法 DAV 207，多 propstat 只读成功属性', () async {
+    var status = 207;
+    var body = '<multistatus xmlns="DAV:"/>';
+    final client = clientFor(_MockAdapter((_) async => _resp(status, body: body)));
+    expect(await client.listJsonFiles(), isEmpty);
+    await client.ensureDirectory();
+    body = '''<multistatus xmlns="DAV:"><response><href>/peer.json</href>
+      <propstat><status>HTTP/1.1 404 Not Found</status><prop><getetag>wrong</getetag><getlastmodified>bad</getlastmodified></prop></propstat>
+      <propstat><prop><getetag>&quot;ok&quot;</getetag><getcontentlength>12</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat>
+      </response></multistatus>''';
+    final entry = (await client.listJsonFileEntries()).single;
+    expect((entry.etag, entry.contentLength, entry.lastModified), ('"ok"', 12, null));
+    for (final invalid in ['', '<html>portal</html>', '<multistatus/>', '<multistatus xmlns="DAV:">', '<multistatus xmlns="DAV:"><response/></multistatus>']) {
+      body = invalid;
+      await expectLater(client.ensureDirectory(), throwsA(isA<SyncException>()));
+      await expectLater(client.listJsonFiles(), throwsA(isA<SyncException>()));
+    }
+    status = 200;
+    body = '<html>portal</html>';
+    await expectLater(client.listJsonFiles(), throwsA(isA<SyncException>()));
+  });
+
+  test('PUT 拒绝门户与意外状态，GET、MKCOL、DELETE 各按方法检查状态', () async {
+    var status = 200;
+    var body = '';
+    var mime = 'text/plain';
+    final client = clientFor(_MockAdapter((r) async => r.method == 'PROPFIND' ? _resp(404) : _resp(status, body: body, contentType: mime)));
+    for (final code in [200, 201, 204]) {
+      status = code;
+      await client.putJson('a', '{}');
+    }
+    for (final invalid in [(200, 'text/html; charset=UTF-8', ''), (200, 'text/plain', '  <HTML>'), (200, 'text/plain', '<!doctype html>'), (202, 'text/plain', '')]) {
+      (status, mime, body) = invalid;
+      await expectLater(client.putJson('a', '{}'), throwsA(isA<SyncException>()));
+      await expectLater(client.putBytes('a', Uint8List(0)), throwsA(isA<SyncException>()));
+    }
+    status = 204;
+    await expectLater(client.getText('a', what: '读取'), throwsA(isA<SyncException>()));
+    await expectLater(client.getBytes('a'), throwsA(isA<SyncException>()));
+    await expectLater(client.ensureDirectory(), throwsA(isA<SyncException>()));
+    for (final code in [200, 204, 404]) {
+      status = code;
+      await client.delete('a');
+    }
+    status = 405;
+    await expectLater(client.ensureDirectory(), throwsA(isA<SyncException>()));
+    var createdByPeer = false;
+    final race = clientFor(_MockAdapter((r) async {
+      if (r.method == 'MKCOL') {
+        createdByPeer = true;
+        return _resp(405);
+      }
+      return createdByPeer ? _resp(207, body: '<multistatus xmlns="DAV:"/>') : _resp(404);
+    }));
+    await race.ensureDirectory();
+    await expectLater(client.delete('a'), throwsA(isA<SyncException>()));
   });
 
   test('恢复旧备份会重新下载同 ETag 的进度；打开阅读偏好同步也会重放未变快照', () async {
@@ -156,12 +241,67 @@ void main() {
     expect(adapter.requests.where((req) => req.method == 'PUT'), isEmpty);
   });
 
+  test('拉取后导入旧统计，再次命中同一 ETag 时保留最新统计', () async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final fresh = {'v': 3, 'device': 'peer', 'at': now, 'stats': {'chapters': 8}};
+    final adapter = fixedDav({'peer.json': utf8.encode(jsonEncode(fresh))});
+    final dio = mockDio(adapter);
+    await Sync.pullOnly(dio: dio);
+    await Sync.importDecodedBackup({...fresh, 'at': now - 1000, 'stats': {'chapters': 1}});
+    adapter.requests.clear();
+    await Sync.pullOnly(dio: dio);
+    expect(adapter.requests.where((r) => r.method == 'GET'), isEmpty);
+    expect(ReadingStats.chapters, 8);
+  });
+
+  test('仅报告大小的设备快照等长更新仍会重新拉取', () async {
+    var offset = 12;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final adapter = _MockAdapter((req) async {
+      if (req.method == 'PROPFIND') {
+        return _resp(207, body: '<multistatus xmlns="DAV:"><response><href>/peer.json</href><propstat>'
+            '<prop><getcontentlength>100</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>');
+      }
+      return _resp(200, body: jsonEncode({'v': 3, 'at': now, 'device': 'peer', 'progress': {'a': ['c', offset, now + offset]}}));
+    });
+    await Sync.pullOnly(dio: mockDio(adapter));
+    offset = 34;
+    await Sync.pullOnly(dio: mockDio(adapter));
+    expect((box.get('progress:a') as List)[1], 34);
+    expect(adapter.requests.where((r) => r.method == 'GET'), hasLength(2));
+  });
+
+  test('自动同步无变化跳过编码，PUT 中途修改和更改设置会生成新快照', () async {
+    await box.put('sync:device', 'dLocal');
+    final files = <String, Uint8List>{};
+    final dav = fixedDav(files);
+    var changed = false;
+    final adapter = _MockAdapter((req) async {
+      if (!changed && req.method == 'PUT') {
+        changed = true;
+        await box.put('progress:a', ['c', 23, 50]);
+      }
+      return dav.handler(req);
+    });
+    final dio = mockDio(adapter);
+    await Sync.run(dio: dio);
+    await Sync.run(dio: dio, skipUnchangedUpload: true);
+    expect(jsonDecode(utf8.decode(files['dLocal.json']!))['progress']['a'], ['c', 23, 50]);
+    final encodes = Sync.snapshotEncodeCount;
+    await box.put('userHtml', 'updated'); // 与快照无关的本机状态变化
+    await Sync.run(dio: dio, skipUnchangedUpload: true);
+    expect(Sync.snapshotEncodeCount, encodes);
+    await box.put('p.${P.syncReaderPrefs}', true);
+    await Sync.run(dio: dio, skipUnchangedUpload: true);
+    expect(Sync.snapshotEncodeCount, greaterThan(encodes));
+  });
+
   test('WebDavClient.ensureDirectory 404 时逐级 MKCOL 创建嵌套目录，且不关闭外部注入 Dio', () async {
     final created = <String>{};
     final adapter = _MockAdapter((req) async {
       final path = req.uri.path;
       if (req.method == 'PROPFIND') {
-        return created.contains(path) ? _resp(207) : _resp(404);
+        return created.contains(path) ? _resp(207, body: '<multistatus xmlns="DAV:"/>') : _resp(404);
       }
       if (req.method == 'MKCOL') {
         created.add(path);
@@ -226,9 +366,9 @@ void main() {
     final adapter = _MockAdapter((req) async {
       final name = Uri.decodeComponent(req.uri.pathSegments.where((s) => s.isNotEmpty).last);
       if (req.method == 'PROPFIND') {
-        if (req.headers['Depth'] == '0') return _resp(207);
+        if (req.headers['Depth'] == '0') return _resp(207, body: '<multistatus xmlns="DAV:"/>');
         final xml = [
-          '<d:multistatus>',
+          '<d:multistatus xmlns:d="DAV:">',
           for (final f in files.keys) '<d:response><d:href>/dav/ArkNovel/$f</d:href></d:response>',
           '</d:multistatus>',
         ].join();
@@ -297,8 +437,8 @@ void main() {
     final adapter = _MockAdapter((req) async {
       final name = Uri.decodeComponent(req.uri.pathSegments.where((s) => s.isNotEmpty).last);
       if (req.method == 'PROPFIND') {
-        if (req.headers['Depth'] == '0') return _resp(207);
-        final xml = '<d:multistatus><d:response><d:href>/dav/ArkNovel/dRemote.json</d:href></d:response></d:multistatus>';
+        if (req.headers['Depth'] == '0') return _resp(207, body: '<multistatus xmlns="DAV:"/>');
+        final xml = '<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/ArkNovel/dRemote.json</d:href></d:response></d:multistatus>';
         return _resp(207, body: xml, contentType: 'application/xml');
       }
       if (req.method == 'GET') {
@@ -359,7 +499,7 @@ void main() {
                 '<d:getetag>${entry.key == 'dOther.json' ? etag : '"own"'}</d:getetag>'
                 '<d:getlastmodified>Thu, 26 Nov 2026 00:00:00 GMT</d:getlastmodified>'
                 '<d:getcontentlength>${entry.value.length}</d:getcontentlength>'
-                '</d:prop></d:propstat></d:response>',
+                '</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>',
           '</d:multistatus>',
         ].join();
         return _resp(207, body: xml, contentType: 'application/xml');

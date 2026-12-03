@@ -6,11 +6,13 @@ import 'dart:typed_data';
 
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:dio_cookie_manager/dio_cookie_manager.dart';
 
+import '../../common/cancel_listener.dart';
 import '../../models/common/charset_type.dart';
 import '../../models/custom_exception.dart';
+import '../../models/common/wenku8_node.dart';
 import 'wenku8_charset.dart';
 import 'wenku8_exceptions.dart';
 
@@ -44,7 +46,13 @@ class Wenku8Client {
       ..interceptors.add(_CloudflareInterceptor(onChallengeTriggered: _onCfDetected))
       ..interceptors.add(_ThrottleInterceptor(rateLimitPause, challengeGate: _challengeGateFor, cooldownError: _cooldownErrorFor));
     // 浏览器自己管理 cookie，CookieManager 在网页环境会断言失败（网页预览的 cookie 由转发程序保存）
-    if (!kIsWeb) this.dio.interceptors.add(CookieManager(_cookieJar));
+    if (!kIsWeb) this.dio.interceptors.add(_OriginCookieManager(_cookieJar));
+  }
+
+  @visibleForTesting
+  ({DateTime lastDispatch, DateTime pausedUntil}) get throttleTiming {
+    final throttle = dio.interceptors.whereType<_ThrottleInterceptor>().single;
+    return (lastDispatch: throttle._last, pausedUntil: throttle._pausedUntil);
   }
 
   /// 当前节点地址，例如 `https://www.wenku8.net`
@@ -87,14 +95,14 @@ class Wenku8Client {
     }
   }
 
+  @visibleForTesting
+  int get activeChallengeCount => _hostChallenges.length;
+
   Completer<void>? _onCfDetected(String host, RequestOptions options) {
-    if (options.extra['cfFallback'] != true || challengeFallback == null) return null;
-    if (_hostChallenges.containsKey(host)) return null;
-    final gate = Completer<void>();
-    _hostChallenges[host] = gate;
-    options.extra['cfGateOwner'] = gate;
-    options.extra['cfGateHost'] = host;
-    return gate;
+    final owner = options.extra['challengeOwner'];
+    if (options.extra['cfFallback'] != true || owner is! _ChallengeOwner || owner.closed || _hostChallenges.containsKey(host)) return null;
+    owner.host = host;
+    return _hostChallenges[host] = owner.gate;
   }
 
   Future<void>? _challengeGateFor(String host) => _hostChallenges[host]?.future;
@@ -155,6 +163,7 @@ class Wenku8Client {
   /// [referer] 给目录、正文请求带上来源页，和浏览器行为一致。
   /// [cancelToken] 支持在排队或传输阶段取消请求，释放节流槽位。
   /// [retryTransient] 为 true 时对幂等 GET 的瞬态连接错误/502/504 最多重试 1 次（绝不重试 403/CF/4xx），并发相同 `(url, referer)` 自动去重合并。
+  /// 写操作指定 retryTransient: false，同时关闭 429 重试、去重及网页重放。
   /// [allowChallengeFallback] 为 false（如阅读器后台章节预加载）时遇到 403/CF 直接快速失败，绝不静默拉起无头 WebView。
   Future<String> getPage(
     String url, {
@@ -162,6 +171,7 @@ class Wenku8Client {
     String? referer,
     CancelToken? cancelToken,
     bool retryTransient = true,
+    bool deduplicate = true,
     bool allowChallengeFallback = true,
   }) async {
     if (cancelToken?.isCancelled == true) {
@@ -169,8 +179,8 @@ class Wenku8Client {
     }
     final currentCharset = charset();
     final target = charsetParam || currentCharset != CharsetType.gbk ? Wenku8Charset.withCharsetParam(url, currentCharset) : url;
-    if (!retryTransient) {
-      return _fetchPage(target, currentCharset, referer, cancelToken, retryTransient: false, allowChallengeFallback: allowChallengeFallback);
+    if (!deduplicate || !retryTransient) {
+      return _fetchPage(target, currentCharset, referer, cancelToken, retryTransient: retryTransient, allowChallengeFallback: retryTransient && allowChallengeFallback);
     }
 
     final key = (target, referer);
@@ -179,14 +189,12 @@ class Wenku8Client {
       _inflight.remove(key);
       entry = null;
     }
-    if (entry == null && !allowChallengeFallback) {
-      return _fetchPage(target, currentCharset, referer, cancelToken, retryTransient: true, allowChallengeFallback: false);
-    }
     if (entry == null) {
       final internalCancel = CancelToken();
       entry = _InflightGet(internalCancel);
-      _inflight[key] = entry;
-      entry.future = _fetchPage(target, currentCharset, referer, internalCancel, retryTransient: true).whenComplete(() {
+      // 静默预取不占前台单飞条目，避免前台请求继承禁用验证的策略。
+      if (allowChallengeFallback) _inflight[key] = entry;
+      entry.future = _fetchPage(target, currentCharset, referer, internalCancel, retryTransient: true, allowChallengeFallback: allowChallengeFallback).whenComplete(() {
         if (identical(_inflight[key], entry)) _inflight.remove(key);
       });
     }
@@ -199,33 +207,19 @@ class Wenku8Client {
       }
     }
 
-    final done = Completer<String>();
-    var released = false;
-    void releaseWaiter({required bool cancelled}) {
-      if (released) return;
-      released = true;
-      entry!.waiters--;
-      if (cancelled && entry.waiters <= 0 && !entry.internalCancel.isCancelled) {
-        if (identical(_inflight[key], entry)) _inflight.remove(key);
-        entry.internalCancel.cancel(cancelToken.cancelError?.error ?? 'cancelled');
-      }
+    final active = entry;
+    var cancelled = false;
+    try {
+      return await waitWithCancel(active.future, cancelToken, onCancel: () {
+        cancelled = true;
+        if (--active.waiters == 0) {
+          if (identical(_inflight[key], active)) _inflight.remove(key);
+          active.internalCancel.cancel(cancelToken.cancelError?.error);
+        }
+      });
+    } finally {
+      if (!cancelled) active.waiters--;
     }
-
-    unawaited(entry.future.then(
-      (value) {
-        releaseWaiter(cancelled: false);
-        if (!done.isCompleted) done.complete(value);
-      },
-      onError: (Object error, StackTrace stack) {
-        releaseWaiter(cancelled: false);
-        if (!done.isCompleted) done.completeError(error, stack);
-      },
-    ));
-    unawaited(cancelToken.whenCancel.then((err) {
-      releaseWaiter(cancelled: true);
-      if (!done.isCompleted) done.completeError(err);
-    }));
-    return done.future;
   }
 
   Future<String> _fetchPage(
@@ -236,10 +230,8 @@ class Wenku8Client {
     required bool retryTransient,
     bool allowChallengeFallback = true,
   }) async {
-    final targetHost = Uri.tryParse(target)?.host.toLowerCase() ?? '';
     final requestStarted = DateTime.now();
-    final gateBox = <Completer<void>?>[null];
-    final gateHostBox = <String?>[null];
+    final owner = _ChallengeOwner();
     final Uint8List bytes;
     try {
       bytes = await _getRetrying(
@@ -248,30 +240,23 @@ class Wenku8Client {
         cancelToken,
         retryTransient: retryTransient,
         allowChallengeFallback: allowChallengeFallback,
-        gateBox: gateBox,
-        gateHostBox: gateHostBox,
+        owner: owner,
       );
     } on DioException catch (e) {
-      final ownedGate = gateBox[0];
-      // 若经过 301/302 跳转（例如 wenku8.cc -> wenku8.net），实际触发 CF 的是跳转后的域名，门控与冷却必须按该域名一致维护
-      final cfHost = (gateHostBox[0] ?? e.requestOptions.uri.host.toLowerCase()).isNotEmpty
-          ? (gateHostBox[0] ?? e.requestOptions.uri.host.toLowerCase())
-          : targetHost;
+      final cfHost = e.requestOptions.uri.host.toLowerCase();
       // 书架这类页面不出验证，直接 403 拒绝不像浏览器的请求，也交给网页再试
       if (e is! CloudflareChallengeException && e is! Cloudflare403Exception) {
-        _releaseGate(cfHost, ownedGate);
         rethrow;
       }
       final fallback = allowChallengeFallback ? challengeFallback : null;
       if (fallback == null || e.requestOptions.extra['cfCooldownHit'] == true) {
-        _releaseGate(cfHost, ownedGate);
         rethrow;
       }
       final fallbackTarget = e.requestOptions.uri.toString().isNotEmpty ? e.requestOptions.uri.toString() : target;
-      return _handleChallenge(cfHost, fallbackTarget, currentCharset, referer, requestStarted, e, fallback, cancelToken, ownedGate);
-    } catch (_) {
-      _releaseGate(gateHostBox[0] ?? targetHost, gateBox[0]);
-      rethrow;
+      return await _handleChallenge(cfHost, fallbackTarget, currentCharset, referer, requestStarted, fallback, cancelToken, owner);
+    } finally {
+      owner.closed = true;
+      if (owner.host case final host?) _releaseGate(host, owner.gate);
     }
     return Wenku8Charset.decode(bytes, currentCharset);
   }
@@ -282,44 +267,44 @@ class Wenku8Client {
     CharsetType currentCharset,
     String? referer,
     DateTime requestStarted,
-    DioException cfError,
     Future<String> Function(String url, {String? referer}) fallback,
     CancelToken? cancelToken,
-    Completer<void>? ownedGate,
+    _ChallengeOwner owner,
   ) async {
     // 若在本次请求在途期间其他请求已经过完盾，直接用新 cookie 重试一次 Dio，不必再拉起无头浏览器
     final clearedAt = _hostClearedAt[host];
-    if (ownedGate == null && clearedAt != null && !clearedAt.isBefore(requestStarted)) {
-      final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false);
+    if (owner.host == null && clearedAt != null && !clearedAt.isBefore(requestStarted)) {
+      final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false);
       return Wenku8Charset.decode(bytes, currentCharset);
     }
 
     // 已有另一条请求作为该域名的单飞领队：等待它结束后直接走 Dio 重试或快速失败
     final running = _hostChallenges[host];
-    if (running != null && !identical(running, ownedGate)) {
-      _releaseGate(host, ownedGate);
+    if (running != null && !identical(running, owner.gate)) {
       final cancelled = await _waitFutureOrCancel(running.future, cancelToken);
       if (cancelled != null) throw cancelled;
       final failed = _hostFailedAt[host];
       if (failed != null && DateTime.now().difference(failed.$1) < challengeCooldown) {
         throw failed.$2;
       }
-      final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false);
+      final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false);
       return Wenku8Charset.decode(bytes, currentCharset);
     }
 
     // 冷却窗口内不再重复拉起无头 WebView
     final failed = _hostFailedAt[host];
     if (failed != null && DateTime.now().difference(failed.$1) < challengeCooldown) {
-      _releaseGate(host, ownedGate);
       throw failed.$2;
     }
 
-    final gate = ownedGate ?? (_hostChallenges[host] = Completer<void>());
+    owner.host = host;
+    _hostChallenges[host] = owner.gate;
     String html;
     try {
+      if (cancelToken?.cancelError case final error?) throw error;
       _fallbackCount++;
-      html = await fallback(target, referer: referer);
+      final task = withChallengeCancel(cancelToken, () => fallback(target, referer: referer));
+      html = cancelToken == null ? await task : await waitWithCancel(task, cancelToken);
       _hostClearedAt[host] = DateTime.now();
       _hostFailedAt.remove(host);
     } on DioException catch (err) {
@@ -327,14 +312,13 @@ class Wenku8Client {
         _hostFailedAt[host] = (DateTime.now(), err);
       }
       rethrow;
-    } finally {
-      _releaseGate(host, gate);
     }
     if (shouldRetryAfterFallback?.call(html) == true) {
       try {
-        final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false);
+        final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false);
         return Wenku8Charset.decode(bytes, currentCharset);
       } catch (_) {
+        if (cancelToken?.cancelError case final error?) throw error;
         // 重试失败则回退到 fallback 拿到的页面，避免掩盖原始状态
       }
     }
@@ -348,9 +332,8 @@ class Wenku8Client {
     String? referer,
     CancelToken? cancelToken, {
     required bool retryTransient,
-    bool allowChallengeFallback = true,
-    List<Completer<void>?>? gateBox,
-    List<String?>? gateHostBox,
+    required bool allowChallengeFallback,
+    _ChallengeOwner? owner,
   }) async {
     var rateLimitTries = 0;
     var transientTries = 0;
@@ -358,7 +341,7 @@ class Wenku8Client {
       if (cancelToken?.isCancelled == true) {
         throw cancelToken!.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: target), reason: 'cancelled');
       }
-      final extra = <String, dynamic>{'cfFallback': allowChallengeFallback && challengeFallback != null};
+      final extra = <String, dynamic>{'cfFallback': allowChallengeFallback && challengeFallback != null, if (allowChallengeFallback) 'challengeOwner': owner};
       try {
         final response = await dio.get(
           target,
@@ -367,7 +350,7 @@ class Wenku8Client {
         );
         return await _followRedirect(response, cancelToken: cancelToken, extra: extra);
       } on Wenku8HttpException catch (e) {
-        if (e.status == 429 && ++rateLimitTries < 3 && cancelToken?.isCancelled != true) {
+        if (retryTransient && e.status == 429 && ++rateLimitTries < 3 && cancelToken?.isCancelled != true) {
           continue;
         }
         if (retryTransient && (e.status == 502 || e.status == 504) && ++transientTries <= 1 && cancelToken?.isCancelled != true) {
@@ -376,10 +359,6 @@ class Wenku8Client {
         }
         rethrow;
       } on DioException catch (e) {
-        final owner = e.requestOptions.extra['cfGateOwner'];
-        if (owner is Completer<void> && gateBox != null) gateBox[0] = owner;
-        final gateHost = e.requestOptions.extra['cfGateHost'];
-        if (gateHost is String && gateHostBox != null) gateHostBox[0] = gateHost;
         if (e is CloudflareChallengeException || e is Cloudflare403Exception) rethrow;
         if (retryTransient && _isTransientDioError(e) && ++transientTries <= 1 && cancelToken?.isCancelled != true) {
           await _delayOrCancel(transientRetryDelay, cancelToken);
@@ -432,10 +411,8 @@ class Wenku8Client {
     if (status >= 400) throw Wenku8HttpException(status);
   }
 
-  static bool _isMainSiteHost(String host) {
-    final h = host.toLowerCase();
-    return h == 'wenku8.net' || h.endsWith('.wenku8.net') || h == 'wenku8.cc' || h.endsWith('.wenku8.cc');
-  }
+  static bool isTrustedLoginOrigin(Uri uri) =>
+      uri.scheme == 'https' && uri.host.isNotEmpty && uri.userInfo.isEmpty && Wenku8Node.values.any((node) => node.node == uri.origin);
 
   /// wenku8 会用 3xx 跳转（例如跳到登录页）。dio 关闭了自动跳转，这里手动跟随，
   /// 好让解析层拿到最终页面并判断出"未登录"等情况。
@@ -450,8 +427,13 @@ class Wenku8Client {
       final location = current.headers.value('location')?.trim();
       if (location == null || location.isEmpty) break;
       var target = current.requestOptions.uri.resolve(location);
-      if (target.scheme == 'http' && _isMainSiteHost(target.host)) {
+      if (target.scheme == 'http' && isTrustedLoginOrigin(target.replace(scheme: 'https'))) {
         target = target.replace(scheme: 'https');
+      }
+      // 网页预览通过同源转发；原生认证请求只跟随两个官方 HTTPS 镜像。
+      final previewRedirect = kIsWeb && (target.isScheme('http') || target.isScheme('https')) && target.userInfo.isEmpty && target.origin == Uri.parse(baseUrl()).origin;
+      if (!isTrustedLoginOrigin(target) && !previewRedirect) {
+        throw const FormatException('已拦截指向非可信站点的跳转');
       }
       if (submitting && target.path.toLowerCase().endsWith('/login.php')) throw const Wenku8UnexpectedPageException('登录已失效，请重新登录后再提交');
       // 307/308 要保留 POST 方法和请求体，不能改成 GET，也不自动重发可能已有副作用的请求。
@@ -466,6 +448,30 @@ class Wenku8Client {
   }
 }
 
+/// 手动处理跳转时，Set-Cookie 只属于签发它的响应。默认插件还会复制到 Location。
+class _OriginCookieManager extends CookieManager {
+  _OriginCookieManager(super.cookieJar);
+
+  @override
+  Future<void> saveCookies(Response response) {
+    final status = response.statusCode ?? 0;
+    final cookies = response.headers['set-cookie'];
+    if (status < 300 || status >= 400 || cookies == null) return super.saveCookies(response);
+    return super.saveCookies(Response<void>(
+      requestOptions: response.requestOptions,
+      redirects: response.redirects,
+      statusCode: status,
+      headers: Headers.fromMap({'set-cookie': cookies}),
+    ));
+  }
+}
+
+class _ChallengeOwner {
+  late final gate = Completer<void>();
+  String? host;
+  bool closed = false;
+}
+
 class _InflightGet {
   _InflightGet(this.internalCancel);
 
@@ -477,19 +483,7 @@ class _InflightGet {
 Future<DioException?> _waitFutureOrCancel(Future<void> future, CancelToken? cancelToken) {
   if (cancelToken == null) return future.then((_) => null);
   if (cancelToken.isCancelled) return Future.value(cancelToken.cancelError);
-  final done = Completer<DioException?>();
-  unawaited(future.then(
-    (_) {
-      if (!done.isCompleted) done.complete(null);
-    },
-    onError: (_) {
-      if (!done.isCompleted) done.complete(null);
-    },
-  ));
-  unawaited(cancelToken.whenCancel.then((err) {
-    if (!done.isCompleted) done.complete(err);
-  }));
-  return done.future;
+  return waitWithCancel(future, cancelToken).then<DioException?>((_) => null, onError: (Object e) => e is DioException ? e : null);
 }
 
 Future<void> _delayOrCancel(Duration delay, CancelToken? cancelToken) async {
@@ -568,6 +562,11 @@ class _CloudflareInterceptor extends Interceptor {
 
 const _backgroundKey = #wenku8Background;
 
+/// 让现有的网页验证回调把取消令牌传给无头队列，包括异步准备后的调用。
+T withChallengeCancel<T>(CancelToken? token, T Function() body) => runZoned(body, zoneValues: {_challengeCancelKey: token});
+final _challengeCancelKey = Object();
+CancelToken? get challengeCancelToken => Zone.current[_challengeCancelKey] as CancelToken?;
+
 /// [body] 里发的请求算后台任务（检查更新、取详情、取封面）：排在用户正在等的请求后面，发得也更慢。
 T runInBackground<T>(T Function() body) => runZoned(body, zoneValues: {_backgroundKey: true});
 
@@ -643,7 +642,9 @@ class _ThrottleInterceptor extends Interceptor {
     }
 
     options.extra['throttled'] = true;
-    unawaited(options.cancelToken?.whenCancel.whenComplete(() => _release(options)));
+    if (options.cancelToken case final token?) {
+      options.extra['detachThrottleCancel'] = listenForCancel(token, (_) => _release(options));
+    }
     handler.next(options);
   }
 
@@ -654,16 +655,18 @@ class _ThrottleInterceptor extends Interceptor {
     queue.add(turn);
     if (!isBg && _wake != null && !_wake!.isCompleted) _wake!.complete();
     final cancelToken = options.cancelToken;
-    if (cancelToken != null) {
-      unawaited(cancelToken.whenCancel.then((_) {
-        if (!turn.isCompleted) {
-          queue.remove(turn);
-          turn.complete(false);
-        }
-      }));
-    }
+    final detach = cancelToken == null ? null : listenForCancel(cancelToken, (_) {
+      if (!turn.isCompleted) {
+        queue.remove(turn);
+        turn.complete(false);
+      }
+    });
     unawaited(_dispatch());
-    return turn.future;
+    try {
+      return await turn.future;
+    } finally {
+      detach?.call();
+    }
   }
 
   /// 等到能发了放行一个；它的响应回来（[_release]）才放下一个。
@@ -705,6 +708,7 @@ class _ThrottleInterceptor extends Interceptor {
 
   void _release(RequestOptions options) {
     if (options.extra.remove('throttled') != true) return;
+    (options.extra.remove('detachThrottleCancel') as void Function()?)?.call();
     _busy = false;
     // 用 microtask 派发下一条：确保 CookieManager.onResponse 保存完 Set-Cookie 或外层 CF 逻辑先接管
     Future.microtask(_dispatch);

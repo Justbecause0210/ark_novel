@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ark_novel/common/cancel_listener.dart';
 import 'package:ark_novel/data/wenku8/wenku8_client.dart';
 import 'package:ark_novel/data/wenku8/wenku8_exceptions.dart';
 import 'package:ark_novel/models/common/charset_type.dart';
@@ -12,6 +13,16 @@ import 'package:dio/dio.dart';
 import 'package:enough_convert/enough_convert.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+
+class _CountingToken extends CancelToken {
+  int subscriptions = 0;
+
+  @override
+  Future<DioException> get whenCancel {
+    subscriptions++;
+    return super.whenCancel;
+  }
+}
 
 class _CallbackAdapter implements HttpClientAdapter {
   _CallbackAdapter(this.onFetch);
@@ -33,6 +44,21 @@ ResponseBody _gbk(String html, {int status = 200, Map<String, List<String>>? hea
     ResponseBody.fromBytes(const GbkCodec(allowInvalid: true).encode(html), status, headers: headers ?? const {});
 
 void main() {
+  test('一枚取消令牌完成多次等待后只保留一个底层监听，取消只通知仍在途的请求', () async {
+    final token = _CountingToken();
+    var cancelled = 0;
+    for (var i = 0; i < 100; i++) {
+      expect(await waitWithCancel(Future.value(i), token, onCancel: () => cancelled++), i);
+    }
+    final active = Completer<void>();
+    final result = waitWithCancel(active.future, token, onCancel: () => cancelled++);
+    token.cancel();
+    await expectLater(result, throwsA(isA<DioException>()));
+    active.complete();
+    expect(token.subscriptions, 1);
+    expect(cancelled, 1);
+  });
+
   group('Wenku8Client CF 协调与检测', () {
     test('统一检测 403 与 503 Cloudflare 挑战页，但普通 503 维护页与 nginx 403 仍按 HTTP 异常处理', () async {
       var step = 0;
@@ -71,6 +97,23 @@ void main() {
         challengeFallback: (_, {referer}) async => fail('拒绝页不应触发验证'),
       );
       await expectLater(client.getPage('https://www.wenku8.cc/index.php'), throwsA(isA<Wenku8HttpException>().having((e) => e.status, 'status', 403)));
+    });
+
+    test('确认请求再次遇到挑战后返回原登录页，释放门闩并放行下一请求', () async {
+      const origin = 'https://www.wenku8.cc';
+      const login = '<form action="login.php"></form>';
+      final adapter = _CallbackAdapter((options, _) async => options.uri.path == '/next'
+          ? _gbk('ok')
+          : _gbk('challenge', status: 403, headers: {'cf-mitigated': ['challenge']}));
+      final client = Wenku8Client(
+        baseUrl: () => origin, charset: () => CharsetType.gbk, headers: const {}, dio: Dio()..httpClientAdapter = adapter,
+        challengeFallback: (_, {referer}) async => login, shouldRetryAfterFallback: (html) => html == login,
+      );
+      expect(await client.getPage('$origin/user').timeout(const Duration(seconds: 3)), login);
+      expect(client.activeChallengeCount, 0);
+      expect(await client.getPage('$origin/next').timeout(const Duration(seconds: 3)), 'ok');
+      expect(adapter.requests.map((r) => r.extra['cfFallback']), [true, false, true]);
+      expect(client.activeChallengeCount, 0);
     });
 
     test('单域名单飞 CF 协调：并发 3 条请求撞 403 仅拉起 1 次 challengeFallback，其余直接走 Dio 重试成功', () async {
@@ -395,6 +438,103 @@ void main() {
       await Hive.box('session').clear();
     });
 
+    test('大量番外在后台补齐，先返回主系列，完整刷新后才写长 TTL', () async {
+      final box = Hive.box('session');
+      await box.put('lib:books', {'extra': {'title': '测试', 'img': '', 'cats': const <String>[], 'done': false}});
+      final release = Completer<void>();
+      final adapter = _CallbackAdapter((options, _) async {
+        final path = options.uri.path;
+        final Object data;
+        if (path.endsWith('search/subjects')) {
+          data = {'data': [{'id': 1, 'name': '主系列', 'platform': '小说', 'series': true}]};
+        } else if (path.endsWith('1/subjects')) {
+          data = [
+            {'id': 2, 'name': '卷一', 'relation': '单行本', 'images': {'large': 'cover'}},
+            for (var i = 10; i < 15; i++) {'id': i, 'type': 1, 'relation': '番外篇'},
+          ];
+        } else {
+          await release.future;
+          data = {'name': '番外', 'platform': '小说', 'images': {'large': 'cover'}};
+        }
+        return ResponseBody.fromString(jsonEncode(data), 200, headers: {'content-type': ['application/json']});
+      });
+      final bgm = BangumiCovers(Dio()..httpClientAdapter = adapter);
+      final main = await bgm.series('extra');
+      expect(main!.vols.single.name, '卷一');
+      expect(box.get('bgm:extra')['t'], 0);
+      final refreshed = box.watch(key: 'bgm:extra').firstWhere((event) => event.value['t'] > 0);
+      release.complete();
+      await refreshed;
+      expect(BangumiCovers.saved('extra')!.extras, hasLength(5));
+    });
+
+    test('四槽占满后发生 429，排队请求在冷却结束才派发，取消的请求不派发', () async {
+      final releaseOthers = Completer<void>();
+      final full = Completer<void>();
+      final clock = Stopwatch()..start();
+      final first = <int, Duration>{};
+      Duration? limitedAt;
+      final adapter = _CallbackAdapter((options, _) async {
+        final id = int.parse(options.uri.pathSegments.last);
+        final initial = !first.containsKey(id);
+        first.putIfAbsent(id, () => clock.elapsed);
+        if (first.length == 4 && !full.isCompleted) full.complete();
+        if (id == 1 && initial) {
+          await full.future;
+          limitedAt = clock.elapsed;
+          return ResponseBody.fromString('limited', 429);
+        }
+        if (id <= 4 && initial) await releaseOthers.future;
+        return ResponseBody.fromString('{}', 200, headers: {'content-type': ['application/json']});
+      });
+      const pause = Duration(milliseconds: 250);
+      final bgm = BangumiCovers(Dio()..httpClientAdapter = adapter, rateLimitBase: pause);
+      final token = CancelToken();
+      Future<BgmCharacter> get(int i, [CancelToken? t]) => bgm.characterDetail(BgmCharacter(id: i, name: '角色'), cancelToken: t);
+      final jobs = [for (var i = 1; i <= 5; i++) get(i)];
+      final cancelled = expectLater(get(6, token), throwsA(isA<DioException>()));
+      await full.future;
+      token.cancel();
+      await cancelled;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      releaseOthers.complete();
+      await Future.wait(jobs);
+      expect(first.containsKey(6), isFalse);
+      expect(first[5]! - limitedAt!, greaterThanOrEqualTo(pause));
+    });
+
+    test('补充动画角色失败或取消时保留原有角色缓存时间', () async {
+      final box = Hive.box('session');
+      for (final cancel in [false, true]) {
+        final aid = 'partial-$cancel';
+        await box.put('bgm:$aid', {'id': 100, 'name': '主系列', 'vols': [], 'x': [], 't': DateTime.now().millisecondsSinceEpoch});
+        await box.put('bgm_chars:$aid', {'list': [], 't': 1});
+        final anime = Completer<void>();
+        final token = CancelToken();
+        final adapter = _CallbackAdapter((options, cancelFuture) async {
+          final path = options.uri.path;
+          if (path.endsWith('101/characters')) {
+            anime.complete();
+            if (cancel) await cancelFuture;
+            return ResponseBody.fromString('failed', 500);
+          }
+          final list = path.endsWith('/subjects') ? [{'id': 101, 'relation': '动画', 'type': 2}] : [{'id': 1, 'name': '小说角色'}];
+          return ResponseBody.fromString(jsonEncode(list), 200, headers: {'content-type': ['application/json']});
+        });
+        final bgm = BangumiCovers(Dio()..httpClientAdapter = adapter);
+        final chars = bgm.characters(aid, forceRefresh: true, cancelToken: token);
+        await anime.future;
+        if (cancel) {
+          token.cancel();
+          await expectLater(chars, throwsA(isA<DioException>()));
+        } else {
+          expect((await chars).single.id, 1);
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(box.get('bgm_chars:$aid')['t'], 1);
+      }
+    });
+
     test('全局并发上限最多 2 书 / 4 请求，429 自动退避重试，单条外传失败不丢弃主系列结果', () async {
       await Hive.box('session').put('lib:books', {
         for (var i = 1; i <= 4; i++) '$i': {'title': '测试轻小说$i', 'img': '', 'cats': const <String>[], 'done': false},
@@ -456,6 +596,9 @@ void main() {
 
       expect(hit429Once, isTrue);
       expect(maxActive, lessThanOrEqualTo(4));
+      for (var i = 1; i <= 4; i++) {
+        expect(Hive.box('session').get('bgm:$i')['t'], 0);
+      }
       for (final s in results) {
         expect(s, isNotNull);
         expect(s!.vols.length, 1);

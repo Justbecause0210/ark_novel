@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -17,6 +16,26 @@ import 'package:ark_novel/next/pages/library_pages.dart';
 import 'package:ark_novel/next/read_state.dart';
 import 'package:ark_novel/next/session.dart';
 import 'package:ark_novel/next/widgets.dart';
+
+// LazyBox 反序列化这一项时正处于迁移循环中，可精确触发并发读写或一次读取失败。
+class _MigrationProbe {}
+
+class _ProbeAdapter extends TypeAdapter<_MigrationProbe> {
+  const _ProbeAdapter(this.onRead);
+  final void Function() onRead;
+
+  @override
+  int get typeId => 120;
+
+  @override
+  _MigrationProbe read(BinaryReader reader) {
+    onRead();
+    return _MigrationProbe();
+  }
+
+  @override
+  void write(BinaryWriter writer, _MigrationProbe obj) {}
+}
 
 class _FakeApi implements Api {
   _FakeApi(this.handler, {this.cancellableHandler});
@@ -38,15 +57,16 @@ class _FakeImages implements ImageStore {
   int inflight = 0;
   int maxConcurrent = 0;
   final loaded = <String>[];
+  final failOnce = <String>{};
 
   @override
-  Future<Uint8List> load(String rawUrl) async {
+  Future<void> ensureOffline(String rawUrl) async {
     inflight++;
     if (inflight > maxConcurrent) maxConcurrent = inflight;
     loaded.add(rawUrl);
     await Future<void>.delayed(const Duration(milliseconds: 25));
     inflight--;
-    return Uint8List(0);
+    if (failOnce.remove(rawUrl)) throw StateError('offline');
   }
 
   @override
@@ -71,6 +91,52 @@ void main() {
   tearDownAll(() async {
     await Hive.close();
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+  });
+
+  test('迁移失败可重试，迁移中的并发就绪、读、写都等待计数重建', () async {
+    final old = await ChapterCache.ensureTextReady();
+    final idx = Hive.box('chapter_index');
+    await idx.delete('migrated');
+    await old.put('migration:1', {'t': '旧章', 'i': <String>[]});
+    await old.put('meta:migration', {'title': '离线书', 'total': 2});
+    var reads = 0;
+    late Future<LazyBox> retry;
+    late Future<void> concurrent;
+    Hive.registerAdapter(_ProbeAdapter(() {
+      if (++reads == 1) throw StateError('模拟读取旧库失败');
+      expect(idx.get('migrated'), isNull);
+      expect(identical(ChapterCache.ensureTextReady(), retry), isTrue);
+      concurrent = Future.wait([
+        ChapterCache.ensureTextReady().then((_) => expect(idx.get('migrated'), true)),
+        ChapterCache.get('migration', '1').then((v) {
+          expect(idx.get('migrated'), true);
+          expect(v?.text, '旧章');
+        }),
+        ChapterCache.put('migration', '2', Content(text: '新的一章', images: [])).then((ok) {
+          expect(idx.get('migrated'), true);
+          expect(ok, true);
+        }),
+      ]);
+    }));
+    await old.put('zzProbe', _MigrationProbe());
+    final opening = ChapterCache.open();
+    final first = ChapterCache.ensureTextReady();
+    expect(identical(ChapterCache.ensureTextReady(), first), isTrue);
+    await opening;
+    await expectLater(first, throwsStateError);
+    expect(idx.get('migrated'), isNull);
+    expect(old.isOpen, false);
+    retry = ChapterCache.ensureTextReady();
+    final migrated = await retry;
+    await concurrent;
+    expect(reads, 2);
+    expect(ChapterCache.count('migration'), 2);
+    expect(idx.get('migration:1'), 2);
+    expect(idx.get('migration:2'), 4);
+    expect(ChapterCache.metaOf('migration'), ('离线书', 2, '', ''));
+    expect(migrated.containsKey('meta:migration'), false);
+    await migrated.delete('zzProbe');
+    await ChapterCache.remove('migration');
   });
 
   test('压缩存储：新旧格式都能读，旧数据压一遍后内容不变', () async {
@@ -115,6 +181,27 @@ void main() {
     expect(ChapterCache.offlineImages(), isNot(contains('u1')));
   });
 
+  test('清除自动缓存保留离线书和网页时间戳，清掉整本导入记录并作废在途写入', () async {
+    const offline = 'keepBook';
+    const automatic = 'autoBook';
+    addTearDown(() => ChapterCache.remove(offline));
+    final chapter = Content(text: '原文', images: []);
+    await ChapterCache.setMeta(offline, '手动离线', 1, '', 'a');
+    await ChapterCache.put(offline, 'a', chapter);
+    await ChapterCache.put(automatic, 'a', chapter);
+    await ChapterCache.put(automatic, 'b', chapter);
+    final ticket = ChapterCache.ticket(automatic, 'c');
+    await Hive.box('session').put('unlock:txt:$automatic', {'ts': 1});
+    await Hive.box('chapter_index').put('pt|https://example.invalid/a', 1);
+    await ChapterCache.clearAuto();
+    expect(ChapterCache.count(automatic), 0);
+    expect(await ChapterCache.get(automatic, 'a'), isNull);
+    expect(await ChapterCache.put(automatic, 'c', chapter, ticket: ticket), isFalse);
+    expect(ChapterCache.has(offline, 'a'), isTrue);
+    expect(Hive.box('session').containsKey('unlock:txt:$automatic'), isFalse);
+    expect(Hive.box('chapter_index').containsKey('pt|https://example.invalid/a'), isTrue);
+  });
+
   test('已读集合：同一份数据复用，写入后跟着变；返回的是副本', () async {
     await ReadState.setRead('4', ['a'], true);
     expect(ReadState.readCount('4'), 1);
@@ -141,6 +228,71 @@ void main() {
 
     // 删除之后新取的凭证照常能写
     expect(await ChapterCache.put('5', 'b', Content(text: 'b', images: []), ticket: ChapterCache.ticket('5', 'b')), isTrue);
+  });
+
+  test('索引写入失败回滚单章与批量覆盖，章数和热缓存保持一致', () async {
+    const aid = 'rollback';
+    addTearDown(() => ChapterCache.remove(aid));
+    await ChapterCache.put(aid, 'a', Content(text: '旧', images: []));
+    ChapterCache.indexWriter = (_, _) async => throw StateError('索引写入失败');
+    addTearDown(() => ChapterCache.indexWriter = null);
+    await expectLater(ChapterCache.put(aid, 'b', Content(text: '新', images: [])), throwsStateError);
+    await expectLater(ChapterCache.putBatch(aid, {
+      for (final cid in ['a', 'c']) cid: (length: 2, text: '覆盖', images: <String>[], gzipped: null),
+    }), throwsStateError);
+    expect(ChapterCache.count(aid), 1);
+    expect(ChapterCache.length(aid, 'a'), 1);
+    expect((await ChapterCache.get(aid, 'a'))?.text, '旧');
+    ChapterCache.evictMemory();
+    expect((await ChapterCache.get(aid, 'a'))?.text, '旧');
+    expect(await ChapterCache.get(aid, 'b'), isNull);
+    expect(await ChapterCache.get(aid, 'c'), isNull);
+  });
+
+  test('解除固定后批量淘汰 520 页中最早的页面', () async {
+    final pages = await ChapterCache.ensurePagesReady();
+    final idx = Hive.box('chapter_index');
+    final session = Hive.box('session');
+    final keys = [for (var i = 0; i < 520; i++) 'https://example.invalid/reader.php?aid=$i'];
+    await session.put('lib:books', {for (var i = 0; i < keys.length; i++) '$i': {}});
+    await pages.putAll({for (final key in keys) key: '旧页面'});
+    await idx.putAll({for (var i = 0; i < keys.length; i++) 'pt|${keys[i]}': i + 1});
+    await session.delete('lib:books');
+    PageStore.invalidateLooseCount();
+    await PageStore.put('trigger', '新页面');
+    expect(pages.length, 400);
+    expect(keys.where(pages.containsKey), keys.skip(121));
+    expect(idx.containsKey('pt|${keys[120]}'), isFalse);
+  });
+
+  test('旧下载未返回时删除并重下，仅新请求的正文和状态生效', () async {
+    final started = Completer<void>();
+    final finish = Completer<void>();
+    var calls = 0;
+    final c = ProviderContainer(overrides: [
+      apiProvider.overrideWithValue(_FakeApi((_, _) async {
+        if (++calls == 1) {
+          started.complete();
+          await finish.future;
+          return Content(text: '旧', images: []);
+        }
+        return Content(text: '新', images: []);
+      })),
+      imageStoreProvider.overrideWithValue(_FakeImages()),
+    ]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(downloadProvider.notifier);
+    final chapters = [CatChapter(title: '一', cid: '1')];
+    addTearDown(() => ChapterCache.remove('again'));
+    final old = ctrl.start('again', '书', chapters);
+    await started.future;
+    ctrl.forget('again');
+    await ChapterCache.remove('again');
+    final fresh = ctrl.start('again', '书', chapters);
+    finish.complete();
+    await Future.wait([old, fresh]);
+    expect((await ChapterCache.get('again', '1'))?.text, '新');
+    expect(c.read(downloadProvider)['again']?.done, 1);
   });
 
   test('存坏了解压不了的章节当作没缓存，不会一直读失败', () async {
@@ -212,6 +364,50 @@ void main() {
     expect(images.maxConcurrent, 3);
     // 错误文案通过 friendlyError 转换
     expect(c.read(downloadProvider)['errBook']?.error, '请求太频繁了（HTTP 429），请等一会儿再试');
+  });
+
+  test('已预取的图文章节补齐离线插图，失败可重试且只登记成功项', () async {
+    const aid = 'repairImages';
+    await ChapterCache.put(aid, '1', Content(text: '正文', images: ['first.jpg', 'second.jpg']));
+    final images = _FakeImages()..failOnce.add('second.jpg');
+    final c = ProviderContainer(overrides: [
+      apiProvider.overrideWithValue(_FakeApi((_, _) async => throw StateError('不应重复下载正文'))),
+      imageStoreProvider.overrideWithValue(images),
+    ]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(downloadProvider.notifier);
+    final chapters = [CatChapter(title: '1', cid: '1')];
+    await ctrl.start(aid, 'A', chapters);
+    expect(c.read(downloadProvider)[aid]?.error, isNotNull);
+    expect(ChapterCache.offlineImages(), contains('first.jpg'));
+    expect(ChapterCache.offlineImages(), isNot(contains('second.jpg')));
+    await ctrl.start(aid, 'A', chapters);
+    expect(c.read(downloadProvider)[aid]?.error, isNull);
+    expect(ChapterCache.offlineImages(), contains('second.jpg'));
+  });
+
+  test('下载元数据写入失败后可以重试，旧的受限提示正文不会计入离线进度', () async {
+    const aid = 'lockedRetry';
+    final api = _FakeApi((_, _) async => Content(text: '因版权问题，文库不再提供本章。', images: []));
+    final c = ProviderContainer(overrides: [
+      apiProvider.overrideWithValue(api),
+      imageStoreProvider.overrideWithValue(_FakeImages()),
+    ]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(downloadProvider.notifier);
+    final chapter = [CatChapter(title: '一', cid: '1')];
+    await Hive.box('chapter_index').close();
+    try {
+      await ctrl.start(aid, '书', chapter);
+      expect(c.read(downloadProvider)[aid]?.running, isFalse);
+      expect(c.read(downloadProvider)[aid]?.error, isNotNull);
+    } finally {
+      await ChapterCache.open();
+    }
+    await ChapterCache.put(aid, '1', Content(text: '因版权问题，文库不再提供本章。', images: []));
+    await ctrl.start(aid, '书', chapter);
+    expect(c.read(downloadProvider)[aid]?.error, contains('1 章'));
+    expect(ChapterCache.has(aid, '1'), isFalse);
   });
 
   test('图片魔数校验拒绝无效字节，识别 JPEG/PNG/GIF/WebP', () {

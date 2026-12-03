@@ -46,6 +46,24 @@ void main() {
 
   Future<void> writePref(WidgetTester tester, String key, Object? value) => tester.runAsync(() => AppPrefs.write(key, value));
 
+  testWidgets('开锁和独立认证各查询一次设备能力', variant: TargetPlatformVariant.only(TargetPlatform.android), (tester) async {
+    final calls = <String>[];
+    const channel = MethodChannel('plugins.flutter.io/local_auth');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await writePref(tester, P.lock, true);
+    await tester.pumpWidget(wrap(const AppGuard(child: SizedBox())));
+    await tester.pumpAndSettle();
+    expect(calls, ['isDeviceSupported', 'authenticate']);
+    calls.clear();
+    expect(await authenticate('独立验证'), isTrue);
+    expect(calls, ['isDeviceSupported', 'authenticate']);
+  });
+
   testWidgets('未开启应用锁：冷启动直接放行且子页面可交互', variant: TargetPlatformVariant.only(TargetPlatform.android), (tester) async {
     var authCalls = 0;
     var tapped = 0;

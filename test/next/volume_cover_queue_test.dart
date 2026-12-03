@@ -82,6 +82,31 @@ class _FakeImageStore implements ImageStore {
 }
 
 void main() {
+  test('只读查询命中第一卷，缺卷封面时不会安排正式或备用来源', () async {
+    final box = await Hive.openBox('session', bytes: Uint8List(0));
+    addTearDown(Hive.close);
+    await box.putAll({
+      'lib:books': {for (final aid in ['1', '2']) aid: {'aid': aid, 'title': aid, 'img': 'site'}},
+      for (final aid in ['1', '2']) 'vols:$aid': [
+        {'t': '卷一', 'c': <String>[]},
+        {'t': '卷二', 'c': <String>[]},
+      ],
+      'vcover2:1': {'卷二': 'second', '卷一': 'first'},
+    });
+    final api = _FailingApi();
+    final bgm = _FakeBangumi({});
+    final container = ProviderContainer(overrides: [apiProvider.overrideWithValue(api), bangumiProvider.overrideWithValue(bgm)]);
+    addTearDown(container.dispose);
+    final queue = container.read(volumeCoverQueueProvider);
+    expect(queue.cachedBookCover('1', 'site'), 'first');
+    expect(queue.cachedBookCover('2', 'site'), 'site');
+    await Future<void>.delayed(Duration.zero);
+    // 有目录、无插图的卷一旦入队，泵会保存空标记并尝试 Bangumi。
+    expect(Volumes.cover('2', '卷一'), isNull);
+    expect(api.calls, 0);
+    expect(bgm.calls, 0);
+  });
+
   test('封面队列：连着失败 3 本就停，不把整个书架请求一遍', () async {
     final dir = await Directory.systemTemp.createTemp('vqueue');
     addTearDown(() => dir.delete(recursive: true));

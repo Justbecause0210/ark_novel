@@ -59,7 +59,7 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
   bool _batchFetchingCn = false;
   int _batchCnDone = 0;
   int _batchCnTotal = 0;
-  bool _cancelBatchCn = false;
+  CancelToken? _batchToken;
 
   @override
   void initState() {
@@ -71,7 +71,7 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
 
   @override
   void dispose() {
-    _cancelBatchCn = true;
+    _batchToken?.cancel();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -151,31 +151,41 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
       _batchFetchingCn = true;
       _batchCnDone = 0;
       _batchCnTotal = targets.length;
-      _cancelBatchCn = false;
+      _batchToken = CancelToken();
     });
-    final api = ref.read(moegirlApiProvider);
+    final token = _batchToken!;
+    var failures = 0;
     var hits = 0;
-    for (var i = 0; i < targets.length; i += 3) {
-      if (_cancelBatchCn || !mounted) break;
-      final batch = targets.sublist(i, math.min(i + 3, targets.length));
-      final batchUpdates = <String, String>{};
-      await Future.wait(batch.map((c) async {
-        if (_cancelBatchCn) return;
-        try {
-          final intro = await api.fetchIntro(c.name);
-          if (intro != null && intro.isNotEmpty) {
-            batchUpdates[c.id] = intro;
+    final service = ref.listenManual(moegirlApiProvider, (_, _) {});
+    try {
+      for (var i = 0; i < targets.length; i += 3) {
+        if (token.isCancelled || !mounted) break;
+        final batch = targets.sublist(i, math.min(i + 3, targets.length));
+        final batchUpdates = <String, String>{};
+        await Future.wait(batch.map((c) async {
+          if (token.isCancelled) return;
+          try {
+            final intro = await service.read().fetchIntro(c.name, cancelToken: token);
+            if (intro != null && intro.isNotEmpty) {
+              batchUpdates[c.id] = intro;
+            }
+          } catch (_) {
+            if (!token.isCancelled) failures++;
           }
-        } catch (_) {}
-        if (mounted) setState(() => _batchCnDone++);
-      }));
-      if (batchUpdates.isNotEmpty) {
-        hits += await BookCharacters.batchUpdateCnSummaries(widget.aid, batchUpdates, onlyIfEmpty: true);
+          if (mounted) setState(() => _batchCnDone++);
+        }));
+        if (!mounted || token.isCancelled) break;
+        if (batchUpdates.isNotEmpty) {
+          hits += await BookCharacters.batchUpdateCnSummaries(widget.aid, batchUpdates, onlyIfEmpty: true);
+        }
       }
+    } finally {
+      service.close();
+      if (mounted) setState(() => _batchFetchingCn = false);
     }
     if (mounted) {
-      setState(() => _batchFetchingCn = false);
-      _snack(hits > 0 ? '已为 $hits 位人物补全萌娘百科中文简介' : '萌娘百科未匹配到更多中文简介');
+      final status = token.isCancelled ? '已取消' : failures > 0 ? '$failures 位查询失败，可稍后重试' : '查询完成';
+      _snack('$status，已补全 $hits 位人物的简介');
     }
   }
 
@@ -393,7 +403,7 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
                               ),
                               TextButton(
                                 style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                                onPressed: () => setState(() => _cancelBatchCn = true),
+                                onPressed: () => _batchToken?.cancel(),
                                 child: const Text('停止'),
                               ),
                             ],

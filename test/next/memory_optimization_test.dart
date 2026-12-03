@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -104,6 +105,36 @@ void main() {
     trimReaderChapterCache(clearAll: true);
   });
 
+  test('超长和方形图片解码同时受最长边与总像素限制', () {
+    for (final full in [false, true]) {
+      final edge = full ? 2560 : 2048;
+      final maxPixels = full ? 4 << 20 : 2 << 20;
+      for (final (w, h) in [(1000, 16000), (16000, 1000), (9000, 9000)]) {
+        final size = fittedDecodeSize(w, h, Size.infinite, cover: true, full: full);
+        expect(size.width! * size.height!, lessThanOrEqualTo(maxPixels));
+        expect(size.width!, lessThanOrEqualTo(edge));
+        expect(size.height!, lessThanOrEqualTo(edge));
+        expect(size.width! / size.height!, closeTo(w / h, 0.1));
+      }
+    }
+  });
+
+  testWidgets('同 URL 两种解码尺寸分别卸载时只取消对应在途加载', (t) async {
+    final store = _PendingStore();
+    Future<void> show(List<int> sizes) => t.pumpWidget(ProviderScope(
+      overrides: [imageStoreProvider.overrideWithValue(store)],
+      child: MaterialApp(home: Column(children: [
+        for (final size in sizes) NetImage('https://example.com/pending', key: ValueKey(size), decodeSize: Size.square(size.toDouble())),
+      ])),
+    ));
+    await show([50, 200]);
+    expect(store.loads, 2);
+    await show([200]);
+    expect(store.cancels, 1);
+    await show([]);
+    expect(store.cancels, 2);
+  });
+
   testWidgets('NetImage 使用轻量键缓存，不将原始 Uint8List 作为 ImageCache 键实例保存', (t) async {
     final png1x1 = Uint8List.fromList([
       0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -191,4 +222,21 @@ class _FakeStore implements ImageStore {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _PendingStore extends _FakeStore {
+  _PendingStore() : super(Uint8List(0));
+  int loads = 0, cancels = 0;
+
+  @override
+  Uint8List? peek(String rawUrl) => null;
+
+  @override
+  Future<Uint8List> load(String rawUrl) {
+    loads++;
+    return Completer<Uint8List>().future;
+  }
+
+  @override
+  void cancel(String rawUrl) => cancels++;
 }

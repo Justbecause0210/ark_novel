@@ -16,9 +16,16 @@ bool get secureScreenSupported => !kIsWeb && defaultTargetPlatform == TargetPlat
 /// 弹系统的生物识别 / 锁屏密码验证。设备不支持或出错返回 false。
 Future<bool> authenticate(String reason) async {
   try {
-    final auth = LocalAuthentication();
-    if (!await auth.isDeviceSupported()) return false;
-    return await auth.authenticate(localizedReason: reason, persistAcrossBackgrounding: true);
+    if (!await LocalAuthentication().isDeviceSupported()) return false;
+    return await _prompt(reason);
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<bool> _prompt(String reason) async {
+  try {
+    return await LocalAuthentication().authenticate(localizedReason: reason, persistAcrossBackgrounding: true);
   } catch (_) {
     return false;
   }
@@ -101,7 +108,7 @@ class _AppGuardState extends ConsumerState<AppGuard> with WidgetsBindingObserver
     try {
       // 开锁之后系统里关掉了锁屏密码：没法验证了，直接放行，不然再也进不了 App
       final canAuth = widget.canAuth ?? _canAuthenticate;
-      final auth = widget.onAuthenticate ?? authenticate;
+      final auth = widget.onAuthenticate ?? _prompt;
       ok = !await canAuth() || await auth('解锁 Ark Novel');
     } finally {
       _asking = false;

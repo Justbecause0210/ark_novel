@@ -20,6 +20,8 @@ class MetaCache {
   /// 封面颜色轻量内存缓存（最多 400 个 int，仅十余 KB），供界面同步秒读。
   static Map<String, int>? _ccolorCache;
 
+  static Future<void>? _colorLoad;
+
   /// 刚读/刚写的 Bangumi 条目热点小缓存（最多保留 12 条 LRU）。
   static final _hotMaps = <String, Map>{};
 
@@ -57,7 +59,8 @@ class MetaCache {
     if (!identical(_boundBox, cur) || (cur != null && !cur.isOpen)) {
       _gen++;
       _hotMaps.clear();
-      if (cur == null || cur.name != boxName) _ccolorCache = null;
+      _ccolorCache = null;
+      _colorLoad = null;
       _boundBox = cur;
     }
   }
@@ -78,7 +81,7 @@ class MetaCache {
     }
   }
 
-  /// 打开独立缓存 `LazyBox`，一次性将历史 `session` Box 中残留的缓存键静默迁出，并预加载轻量封面色表。
+  /// 打开独立缓存 `LazyBox`，一次性将历史 `session` Box 中残留的缓存键静默迁出。
   static Future<LazyBox> open() async {
     var cache = _tryLazyBox();
     if (cache == null) {
@@ -88,8 +91,6 @@ class MetaCache {
     }
     _syncLifecycle();
     await migrateFromSession();
-    final raw = await cache.get('ccolor');
-    _ccolorCache = _parseCoverColors(raw);
     return cache;
   }
 
@@ -203,11 +204,25 @@ class MetaCache {
     }
   }
 
+  static Future<void> _loadColors(LazyBox box) {
+    final generation = _gen;
+    return _colorLoad ??= box.get('ccolor').then<void>((raw) {
+      if (_gen == generation) _ccolorCache ??= _parseCoverColors(raw);
+    }).whenComplete(() {
+      if (_gen == generation) _colorLoad = null;
+    });
+  }
+
   /// 同步读取已缓存的封面主色 ARGB 值。
   static int? peekCoverColor(String url) {
     _syncLifecycle();
     if (Hive.isBoxOpen(boxName)) {
       if (_ccolorCache != null) return _ccolorCache![url];
+      final lazy = _tryLazyBox();
+      if (lazy != null) {
+        _loadColors(lazy).ignore();
+        return null;
+      }
       return (_tryRegularBox()?.get('ccolor') as Map?)?[url] as int?;
     }
     if (Hive.isBoxOpen('session')) {
@@ -223,7 +238,12 @@ class MetaCache {
     final lazy = _tryLazyBox();
     final reg = lazy == null ? _tryRegularBox() : null;
     if (lazy != null || reg != null) {
-      final base = _ccolorCache ?? _parseCoverColors(lazy != null ? await lazy.get('ccolor') : reg!.get('ccolor'));
+      if (lazy != null && _ccolorCache == null) {
+        final generation = _gen;
+        await _loadColors(lazy);
+        if (_gen != generation || !lazy.isOpen) return;
+      }
+      final base = _ccolorCache ?? _parseCoverColors(reg?.get('ccolor'));
       final next = Map<String, int>.of(base);
       for (final e in additions.entries) {
         next.remove(e.key);
@@ -323,6 +343,7 @@ class MetaCache {
   /// 清空所有可再生元数据缓存。
   static Future<void> clear() async {
     _gen++;
+    _colorLoad = null;
     _hotMaps.clear();
     _ccolorCache = Hive.isBoxOpen(boxName) ? <String, int>{} : null;
     if (Hive.isBoxOpen(boxName)) {

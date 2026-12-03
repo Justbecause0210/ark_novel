@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -172,6 +173,52 @@ void main() {
     );
   });
 
+  test('超长 Base64 在解码前拒绝，合法 JSON 膨胀超过解压上限也拒绝', () {
+    expect(() => UnlockAddonCodec.decodeText(UnlockAddonCodec.tokenPrefix + '!' * (3 << 20)),
+      throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('长度'))));
+    final json = _sampleAddonJson()..['description'] = 'x' * (8 << 20);
+    final gz = GZipEncoder().encode(utf8.encode(jsonEncode(json)));
+    expect(() => UnlockAddonCodec.decodeBytes(Uint8List.fromList(gz)), throwsFormatException);
+    expect(() => UnlockAddonCodec.decodeText(UnlockAddonCodec.tokenPrefix + base64UrlEncode(gz)), throwsFormatException);
+  });
+
+  test('下载超过累计字节预算立即取消流，停止节点重试', () async {
+    await c.read(unlockAddonProvider.notifier).importText(jsonEncode(_sampleAddonJson(withApi: false)));
+    final cancelled = Completer<void>();
+    final stream = StreamController<Uint8List>(onCancel: cancelled.complete);
+    stream.add(Uint8List(8));
+    stream.add(Uint8List(8));
+    final net = _MockAdapter((_, _) async => ResponseBody(stream.stream, 200));
+    final service = UnlockService(c.read(unlockServiceProviderRefProbeProvider), maxFullTextBytes: 12, txtDioBuilder: () => Dio()..httpClientAdapter = net);
+    await expectLater(service.chapter('810', '1', (_) async => []), throwsA(predicate((e) => '$e'.contains('下载大小限制'))));
+    await cancelled.future.timeout(const Duration(seconds: 1));
+    expect(net.requests, hasLength(1));
+    await stream.close();
+  });
+
+  test('整书分批写盘，第一批中途取消后重试补齐剩余章节', () async {
+    await c.read(unlockAddonProvider.notifier).importText(jsonEncode(_sampleAddonJson(withApi: false)));
+    const aid = '820';
+    final chapters = [for (var i = 0; i < 70; i++) CatChapter(title: 'chapter$i', cid: '$i')];
+    final cat = [CatVolume(title: 'vol', chapters: chapters)];
+    final text = [for (var i = 0; i < 70; i++) 'vol chapter$i\nparagraph $i'].join('\n');
+    final net = _MockAdapter((_, _) async => ResponseBody.fromString(text, 200));
+    final service = UnlockService(c.read(unlockServiceProviderRefProbeProvider), txtDioBuilder: () => Dio()..httpClientAdapter = net);
+    late CancelToken internal;
+    final sub = Hive.box('chapter_index').watch().listen((e) {
+      if (e.key == '$aid:0') internal.cancel();
+    });
+    await expectLater(service.chapter(aid, '69', (token) async {
+      internal = token;
+      return cat;
+    }), throwsA(isA<DioException>()));
+    await sub.cancel();
+    expect(ChapterCache.count(aid), 32);
+    expect(Hive.box('session').get('unlock:txt:$aid'), isNull);
+    expect((await service.chapter(aid, '69', (_) async => cat)).text, 'paragraph 69');
+    expect(ChapterCache.count(aid), 70);
+  });
+
   test('模板渲染正确替换变量及 nested base64', () {
     final rendered = renderAddonTemplate(
       'https://dl.example.invalid/{{aid_div_1000}}/{{aid}}?q={{base64(aid={{aid}}&cid={{cid}})}}',
@@ -207,7 +254,7 @@ void main() {
     });
 
     final service = UnlockService(c.read(unlockServiceProviderRefProbeProvider), apiDioBuilder: () => Dio()..httpClientAdapter = adapter);
-    final chapter = await service.chapter('10', '20', () async => const []);
+    final chapter = await service.chapter('10', '20', (_) async => const []);
     expect(chapter.text, '第一段\n第二段');
     expect(chapter.images, ['https://pic.example.invalid/a.jpg']);
 
@@ -252,15 +299,40 @@ void main() {
       ),
     ];
 
-    final got = await service.chapter('1234', '101', () async => cat);
+    final got = await service.chapter('1234', '101', (_) async => cat);
     expect(got.text, '第一段内容‧测试。\n第二段内容。');
     expect(txtAdapter.requests.first.uri.toString(), 'https://dl1.example.invalid/book/1/1234.txt');
     expect(txtAdapter.requests[1].uri.toString(), 'https://dl2.example.invalid/book/1234.txt');
 
     await expectLater(
-      service.chapter('1234', '102', () async => cat),
+      service.chapter('1234', '102', (_) async => cat),
       throwsA(isA<ChapterLockedException>().having((e) => e.message, 'message', '本章无法从整本文本中获取。')),
     );
+  });
+
+  test('阅读器与下载共享整书目录，只有最后一个等待者退出才中断', () async {
+    final config = _sampleAddonJson()..remove('api');
+    await c.read(unlockAddonProvider.notifier).importText(UnlockAddonCodec.encodeToken(config));
+    final service = c.read(unlockServiceProvider);
+    final started = Completer<CancelToken>();
+    Future<List<CatVolume>> catalogue(CancelToken token) async {
+      started.complete(token);
+      throw await token.whenCancel;
+    }
+
+    final first = CancelToken();
+    final second = CancelToken();
+    final a = service.chapter('shared', '1', catalogue, cancelToken: first);
+    final internal = await started.future;
+    final b = service.chapter('shared', '2', catalogue, cancelToken: second);
+    await Future<void>.delayed(Duration.zero);
+    first.cancel('退出阅读器');
+    await expectLater(a, throwsA(isA<DioException>()));
+    expect(internal.isCancelled, isFalse);
+    second.cancel('暂停下载');
+    await expectLater(b, throwsA(isA<DioException>()));
+    expect(internal.isCancelled, isTrue);
+    expect(ChapterCache.count('shared'), 0);
   });
 
   testWidgets('设置页正确展示未导入、导入后与移除后的妙妙小工具界面', (tester) async {
@@ -330,8 +402,8 @@ void main() {
       },
     );
 
-    final c1 = await service.chapter('10', '1', () async => const []);
-    final c2 = await service.chapter('10', '2', () async => const []);
+    final c1 = await service.chapter('10', '1', (_) async => const []);
+    final c2 = await service.chapter('10', '2', (_) async => const []);
     expect(c1.text, contains('正文内容'));
     expect(c2.text, contains('正文内容'));
     expect(buildCount, 1);

@@ -2,7 +2,10 @@ import 'dart:io';
 
 import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
+import 'package:ark_novel/next/app.dart';
 import 'package:ark_novel/next/characters.dart';
+import 'package:ark_novel/next/router.dart';
+import 'package:go_router/go_router.dart';
 import 'package:ark_novel/next/pages/characters_page.dart';
 import 'package:ark_novel/next/progress.dart';
 import 'package:ark_novel/next/reader/reader_sheets.dart';
@@ -27,6 +30,39 @@ void main() {
   tearDown(() async {
     await Hive.close();
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+  });
+
+  testWidgets('系统内存压力通知释放角色缓存并保留磁盘词条', (tester) async {
+    final router = GoRouter(routes: [GoRoute(path: '/', builder: (_, _) => const SizedBox())]);
+    addTearDown(router.dispose);
+    await tester.runAsync(() => Hive.box('session').put('chars:pressure', [const BookCharacter(id: 'x', aid: 'pressure', name: '角色').toMap()]));
+    final before = BookCharacters.of('pressure');
+    await tester.pumpWidget(ProviderScope(overrides: [routerProvider.overrideWithValue(router)], child: const NextApp()));
+    tester.binding.handleMemoryPressure();
+    final after = BookCharacters.of('pressure');
+    expect(after, isNot(same(before)));
+    expect(after.single.name, '角色');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('角色缓存按访问顺序保留 32 本，写入与删除仅失效对应书', () async {
+    BookCharacters.clearMemoryCache();
+    final box = Hive.box('session');
+    for (var i = 0; i <= 32; i++) {
+      await box.put('chars:$i', [BookCharacter(id: 'x', aid: '$i', name: '原名').toMap()]);
+    }
+    final first = [for (var i = 0; i < 32; i++) BookCharacters.of('$i')];
+    expect(BookCharacters.of('0'), same(first[0]));
+    BookCharacters.of('32');
+    expect(BookCharacters.of('0'), same(first[0]));
+    expect(BookCharacters.of('1'), isNot(same(first[1])));
+    await BookCharacters.batchUpdateCnSummaries('1', {'x': '简介'});
+    expect(BookCharacters.of('1').single.cnSummary, '简介');
+    await BookCharacters.deleteMany('1', {'x'});
+    expect(BookCharacters.of('1'), isEmpty);
+    expect(BookCharacters.of('0'), same(first[0]));
+    BookCharacters.clearMemoryCache();
+    expect(BookCharacters.of('0'), isNot(same(first[0])));
   });
 
   group('萌娘百科纯文本首段解析与日文检测', () {
@@ -72,6 +108,16 @@ void main() {
       final pat = BookCharacter.buildHighlightPattern('杏菜', ['八奈见杏菜', '老八', '杏菜', 'A.B(真名)']);
       expect(pat, r'A\.B\(真名\)|八奈见杏菜|杏菜|老八');
       expect(ReplaceRule.validate(pat), isNull);
+    });
+
+    test('两本书交错导入及同书并发编辑，规则和人物一起保留', () async {
+      await Future.wait([
+        for (final (aid, id) in [('A', '1'), ('B', '2'), ('A', '3')])
+          BookCharacters.importMany(aid, [BookCharacter(id: id, aid: aid, name: '人物$id')]),
+      ]);
+      expect(BookCharacters.of('A').map((c) => c.id), ['1', '3']);
+      expect(BookCharacters.of('B').single.id, '2');
+      expect(ReplaceRules.allView().map((r) => (r.aid, r.id)).toSet(), {('A', 'chr_1'), ('B', 'chr_2'), ('A', 'chr_3')});
     });
 
     test('CRUD：新增/更新自动同步 ReplaceRule 与 RuleNotes，关闭高亮保留笔记，删除记墓碑', () async {

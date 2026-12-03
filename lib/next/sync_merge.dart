@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'app_prefs.dart';
+import 'bookmarks.dart';
 import 'cache.dart';
 import 'characters.dart';
 import 'files.dart';
@@ -56,14 +57,17 @@ class SyncMerge {
   }
 
   /// 记下被删掉的东西（`b:书:章:偏移`、`r:规则编号`），同步时告诉其他设备也删掉。
-  static Future<void> tombstone(Iterable<String> keys) async {
-    if (keys.isEmpty) return;
-    final t = tombs();
+  static Future<void> tombstone(Iterable<String> keys) => writeWithTombstones(keys, const {});
+
+  /// 删除时间先于列表写入。同一批次在首个 await 前发布到 Hive 内存，其他变更会读到最新的表。
+  static Future<void> writeWithTombstones(Iterable<String> keys, Map<String, Object?> writes) {
+    if (keys.isEmpty) return writes.isEmpty ? Future.value() : _box.putAll(writes);
     final now = DateTime.now().millisecondsSinceEpoch;
-    for (final k in keys) {
-      t[k] = now;
+    final tomb = tombs();
+    for (final key in keys) {
+      tomb[key] = max(now, tomb[key] ?? 0);
     }
-    await _box.put('sync:tomb', t);
+    return _box.putAll({'sync:tomb': tomb, ...writes});
   }
 
   static String bookmarkKey(Map b) => 'b:${b['aid']}:${b['cid']}:${b['offset']}';
@@ -105,6 +109,22 @@ class SyncMerge {
     return ts == null ? null : {'ts': ts};
   }
 
+  /// 与 _buildSnapshot 的 Hive 输入一致；账号 cookie、同步诊断、缓存等更新不需要重新构建快照。
+  static bool isSnapshotKey(Object? key) {
+    if (key is! String) return false;
+    const exact = {
+      'history2', 'bookmarks', 'highlights', 'rules', 'sync:tomb', 'lib:books', 'lib:cats', 'shelfTabOrder', 'shelfOpts',
+      'updates', 'updates:known', 'updates:seen', 'avatar', 'avatar:ts', 'sync:avatarUp', 'sync:avatarFile',
+      'sync:prefsTs', 'sync:readerTs', 'sync:appearanceTs', 'themeMode', 'palette',
+      'stats:day', 'stats:book', 'stats:chapters', 'stats:meta', 'stats:last',
+    };
+    const prefixes = [
+      'progress:', 'read:', 'readchars:', 'rating:', 'ratingTs:', 'vrate:', 'vrateTs:', 'notes:', 'chars:', 'shelfOrder:',
+      'vcover2:', 'vpick:', 'vpickTs:', 'vols:', 'updates:at:', 'p.', 'r.', 'stats:days:', 'stats:ch:',
+    ];
+    return exact.contains(key) || LibraryStore.isBookPatch(key) || prefixes.any(key.startsWith);
+  }
+
   /// 本机要同步的数据（不含从别的设备并入的统计）。
   static Map<String, dynamic> snapshot(String deviceId) => _buildSnapshot(deviceId, avatarSnapshot(deviceId));
 
@@ -119,7 +139,7 @@ class SyncMerge {
       'at': DateTime.now().millisecondsSinceEpoch,
       'progress': byAid('progress:'),
       'history': _box.get('history2') ?? const [],
-      'bookmarks': _box.get('bookmarks') ?? const [],
+      'bookmarks': Bookmarks.storedRecords(_box.get('bookmarks')).toList(),
       'highlights': _box.get('highlights') ?? const [],
       'read': byAid('read:'),
       'readchars': byAid('readchars:'),
@@ -131,7 +151,7 @@ class SyncMerge {
       'notes': byAid('notes:'),
       'chars': byAid('chars:'),
       'tomb': tombs(),
-      'books': _box.get('lib:books') ?? const {},
+      'books': LibraryStore.snapshot(),
       'cats': _box.get('lib:cats') ?? const [],
       'shelfTabOrder': _box.get('shelfTabOrder'),
       'shelfOrder': byAid('shelfOrder:'),
@@ -181,9 +201,9 @@ class SyncMerge {
 
   /// 从别的设备（[device]）的备份恢复后：恢复来的阅读统计是那台设备的，改记到它名下（和同步来的统计放一起）。
   /// 那台设备还在用的话，下次同步它的快照会覆盖这份，不会重复计算；本机自己的统计从零开始累加。
-  static Future<void> adoptLocalStatsAs(String device) async {
+  static Future<void> adoptLocalStatsAs(String device, {int? snapshotAt}) async {
     final stats = localStats();
-    await _box.put('sync:stats:$device', jsonEncode(stats));
+    await _box.putAll({'sync:stats:$device': jsonEncode(stats), 'sync:statsAt:$device': snapshotAt});
     await _box.deleteAll([
       'stats:day',
       'stats:book',
@@ -200,33 +220,29 @@ class SyncMerge {
   static Future<void> restoreOwnStatsFromSynced(String own) async {
     final raw = _box.get('sync:stats:$own');
     if (raw is! String || raw.isEmpty) return;
-    try {
-      final m = jsonDecode(raw);
-      if (m is! Map) return;
-      final puts = <String, Object?>{
-        if (m['day'] is Map) 'stats:day': Map<String, int>.from((m['day'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
-        if (m['book'] is Map) 'stats:book': Map<String, int>.from((m['book'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
-        if (m['chapters'] is int) 'stats:chapters': m['chapters'] as int,
-        if (m['meta'] is Map) 'stats:meta': Map<String, dynamic>.from(m['meta'] as Map),
-        if (m['last'] is Map) 'stats:last': Map<String, int>.from((m['last'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
-      };
-      if (m['days'] is Map) {
-        for (final e in (m['days'] as Map).entries) {
-          if (e.value is List) puts['stats:days:${e.key}'] = (e.value as List).map((d) => '$d').toList();
-        }
+    final m = jsonDecode(raw);
+    if (m is! Map) return;
+    final puts = <String, Object?>{
+      if (m['day'] is Map) 'stats:day': Map<String, int>.from((m['day'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
+      if (m['book'] is Map) 'stats:book': Map<String, int>.from((m['book'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
+      if (m['chapters'] is int) 'stats:chapters': m['chapters'] as int,
+      if (m['meta'] is Map) 'stats:meta': Map<String, dynamic>.from(m['meta'] as Map),
+      if (m['last'] is Map) 'stats:last': Map<String, int>.from((m['last'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
+    };
+    if (m['days'] is Map) {
+      for (final e in (m['days'] as Map).entries) {
+        if (e.value is List) puts['stats:days:${e.key}'] = (e.value as List).map((d) => '$d').toList();
       }
-      if (m['ch'] is Map) {
-        for (final e in (m['ch'] as Map).entries) {
-          if (e.value is Map) puts['stats:ch:${e.key}'] = Map<String, dynamic>.from(e.value as Map);
-        }
-      }
-      await _box.putAll(puts);
-      await _box.delete('sync:stats:$own');
-      _statsCache.remove('sync:stats:$own');
-      ReadingStats.changes.value++;
-    } catch (e, st) {
-      debugPrint('restoreOwnStatsFromSynced($own) failed: $e\n$st');
     }
+    if (m['ch'] is Map) {
+      for (final e in (m['ch'] as Map).entries) {
+        if (e.value is Map) puts['stats:ch:${e.key}'] = Map<String, dynamic>.from(e.value as Map);
+      }
+    }
+    await _box.putAll(puts);
+    await _box.deleteAll(['sync:stats:$own', 'sync:statsAt:$own']);
+    _statsCache.remove('sync:stats:$own');
+    ReadingStats.changes.value++;
   }
 
   static bool _deepEquals(Object? a, Object? b) {
@@ -253,15 +269,17 @@ class SyncMerge {
   /// 把 [remote]（别的设备的快照，已解码的 JSON）按规则并入本机；无任何实质变更时返回 false。
   ///
   /// 超过 90 天没更新的快照抛 [StaleSnapshotException]：那之前的墓碑已经清掉了，并进来会把删过的东西加回来。
-  static Future<bool> merge(Map<String, dynamic> remote, {required String deviceId}) async {
+  static Future<bool> merge(Map<String, dynamic> remote, {required String deviceId, bool fromBackup = false, Set<String>? changedDomains}) async {
     validateSyncSnapshot(remote);
     if (remote['device'] == deviceId) return false;
     if (remote['at'] case final num at when at < tombCutoff) throw const StaleSnapshotException();
     // 要读写文件的头像先做完：从下面读本机数据到最后一起写入之间不能有 await，
     // 否则这段时间里本机的改动（阅读器记历史、加书签）会被这里读到的旧值盖掉
+    final previousAvatar = (_box.get('avatar:ts'), _box.get('avatar'));
     final avatar = await _mergeAvatar(remote);
-    final puts = <String, Object?>{...avatar.puts};
-    final dels = <String>{...avatar.dels};
+    final acceptAvatar = previousAvatar == (_box.get('avatar:ts'), _box.get('avatar'));
+    final puts = <String, Object?>{if (acceptAvatar) ...avatar.puts};
+    final dels = <String>{if (acceptAvatar) ...avatar.dels};
 
     // 墓碑：取较新的删除时间，超过 90 天的丢掉；比删除时间旧的东西视为已删
     final localTombRaw = _box.get('sync:tomb');
@@ -303,13 +321,13 @@ class SyncMerge {
     final localMarksRaw = _box.get('bookmarks');
     final marks = <Map>[];
     final markBuckets = <String, List<int>>{};
-    for (final l in _maps(localMarksRaw)) {
+    for (final l in Bookmarks.storedRecords(localMarksRaw)) {
       if (dead(bookmarkKey(l), l['time'] as int)) continue;
       final idx = marks.length;
       marks.add(l);
       (markBuckets['${l['aid']}:${l['cid']}'] ??= []).add(idx);
     }
-    for (final r in _maps(remote['bookmarks'])) {
+    for (final r in Bookmarks.storedRecords(remote['bookmarks'])) {
       if (dead(bookmarkKey(r), r['time'] as int)) continue;
       final bucketKey = '${r['aid']}:${r['cid']}';
       final bucket = markBuckets[bucketKey];
@@ -431,7 +449,7 @@ class SyncMerge {
 
     // 规则：按编号建索引 O(1) 合并，同一条取修改时间较新的；备注：并集，本机优先
     int ts(Map r) => (r['ts'] as int?) ?? 0;
-    final localRules = _maps(_box.get('rules'));
+    final localRules = validRows(_box.get('rules'), validRule);
     final rules = <Map>[];
     final ruleIndex = <Object?, int>{};
     var rulesChanged = false;
@@ -443,7 +461,7 @@ class SyncMerge {
       ruleIndex[r['id']] = rules.length;
       rules.add(r);
     }
-    for (final r in _maps(remote['rules'])) {
+    for (final r in validRows(remote['rules'], validRule)) {
       final id = r['id'];
       if (id == null || dead('r:$id', ts(r))) continue;
       final i = ruleIndex[id];
@@ -581,12 +599,12 @@ class SyncMerge {
 
       final validCatIds = {for (final c in cats) '${c['id']}'};
       // 书的删除只看加入时间：删除之后改名、改分类、阅读都不让它回来，重新加入才算（[LibraryController.restore]）
-      final localBooksRaw = _box.get('lib:books');
+      final localBooksRaw = LibraryStore.snapshot();
       final localBooks = <String, Map<String, dynamic>>{};
       final gone = <String, Map<String, dynamic>>{};
-      for (final e in ((localBooksRaw as Map?) ?? const {}).entries) {
-        final aid = '${e.key}';
-        final b = Map<String, dynamic>.from(e.value as Map);
+      for (final e in localBooksRaw.entries) {
+        final aid = e.key;
+        final b = Map<String, dynamic>.from(e.value);
         b['cats'] = {for (final c in ((b['cats'] as List?) ?? const []).cast<String>()) localCatMap[c] ?? c}.toList();
         (dead('lib:$aid', (b['added'] as int?) ?? 0) ? gone : localBooks)[aid] = b;
       }
@@ -636,7 +654,7 @@ class SyncMerge {
           };
         }
       }
-      if (!_deepEquals(localBooksRaw ?? const {}, localBooks)) {
+      if (!_deepEquals(localBooksRaw, localBooks)) {
         puts['lib:books'] = localBooks;
       }
       final opsRaw = _box.get('lib:ops');
@@ -675,7 +693,7 @@ class SyncMerge {
       final l = _box.get('vols:${e.key}') as List?;
       final r = e.value;
       // 格式不对的整本跳过，免得写进本机后 [Volumes.of] 每次读都出错
-      if (r is! List || !r.every(_isVol)) continue;
+      if (r is! List || !r.every(validVolume)) continue;
       if (l == null || r.length > l.length) puts['vols:${e.key}'] = r;
     }
     var coverChanged = false;
@@ -736,7 +754,7 @@ class SyncMerge {
       final ru = remote['updates'] as Map;
       final localFeedRaw = _box.get('updates');
       final feedMap = <String, Map>{};
-      for (final f in [..._maps(localFeedRaw), ..._maps(ru['feed'])]) {
+      for (final f in [...validRows(localFeedRaw, validUpdate), ...validRows(ru['feed'], validUpdate)]) {
         final key = '${f['aid']}:${f['cid']}';
         final old = feedMap[key];
         if (old == null || (f['time'] as int) > (old['time'] as int)) feedMap[key] = f;
@@ -807,7 +825,17 @@ class SyncMerge {
     }
 
     // 统计：单独存放；删掉的书从对方的统计里去掉（删除之后又读过的留下，见 ReadingStats.stripBook），本机的也删一次
-    final stats = Map<String, dynamic>.from((remote['stats'] as Map?) ?? const {}); // 旧版快照可能没有
+    final statsKey = 'sync:stats:${remote['device']}';
+    final statsAtKey = 'sync:statsAt:${remote['device']}';
+    final at = remote['at'] as int?;
+    final previousAt = _box.get(statsAtKey) as int?;
+    final storedStats = _box.get(statsKey) as String?;
+    // 手动导入时，升级前未记时间的已有记录无法证明比备份旧，保留至下一次直接从来源设备拉取。
+    final acceptStats = remote['stats'] is Map &&
+        (previousAt == null ? !fromBackup || storedStats == null || storedStats == '{}' : at != null && at >= previousAt);
+    // 即使忽略较旧的统计正文，新的删除墓碑仍应作用于已保存的统计。
+    final stats = acceptStats ? Map<String, dynamic>.from(remote['stats'] as Map) :
+        (storedStats != null ? Map<String, dynamic>.from(jsonDecode(storedStats) as Map) : <String, dynamic>{});
     final purged = Map<String, int>.from((_box.get('stats:purged') as Map?) ?? const {});
     final purge = <String, int>{};
     for (final e in tomb.entries.where((e) => e.key.startsWith('stats:'))) {
@@ -815,13 +843,14 @@ class SyncMerge {
       ReadingStats.stripBook(stats, aid, before: e.value);
       if (e.value > (purged[aid] ?? 0)) purge[aid] = e.value;
     }
-    final statsKey = 'sync:stats:${remote['device']}';
+    if (acceptStats && at != null && at != previousAt) puts[statsAtKey] = at;
     final encodedStats = jsonEncode(stats);
     final statsChanged = _box.get(statsKey) != encodedStats;
     if (statsChanged) puts[statsKey] = encodedStats;
 
     // 删除和写入放在最后一起做：前面出错时本机什么都没改
     dels.removeAll(puts.keys);
+    puts.removeWhere((key, value) => key != 'lib:books' && _deepEquals(_box.get(key), value));
     dels.removeWhere((k) => !_box.containsKey(k));
     if (puts.isEmpty && dels.isEmpty && purge.isEmpty && removedCharAvatars.isEmpty && readAfter.isEmpty) {
       await avatar.cleanup?.call();
@@ -829,7 +858,9 @@ class SyncMerge {
     }
 
     // 两个调用都先更新 Hive 内存，再一起等落盘；删除和写入之间不能让出事件循环。
-    await Future.wait([if (dels.isNotEmpty) _box.deleteAll(dels), if (puts.isNotEmpty) _box.putAll(puts)]);
+    final domains = {for (final key in [...puts.keys, ...dels]) key.split(RegExp(r'[:.]')).first};
+    if (purge.isNotEmpty || statsChanged) domains.add('stats');
+    await Future.wait([if (dels.isNotEmpty) _box.deleteAll(dels), if (puts.isNotEmpty) LibraryStore.putMerged(puts)]);
     if (rulesChanged) ReplaceRules.notifyChanged();
     if (highlightsChanged) HighlightStore.notifyChanged();
     if (puts.containsKey('lib:books')) PageStore.invalidateLooseCount();
@@ -849,9 +880,8 @@ class SyncMerge {
     // 先删本机的再记「删过了」：中途被打断的话下次合并会再删一次（按日期删，重复删没有副作用）
     for (final MapEntry(key: aid, value: at) in purge.entries) {
       await ReadingStats.purgeLocal(aid, before: at);
-      purged[aid] = at;
+      await forgetBookStats(aid, at);
     }
-    if (purge.isNotEmpty) await _box.put('stats:purged', purged);
     for (final aid in changedReadAids) {
       await Volumes.refreshDone(aid);
     }
@@ -860,6 +890,7 @@ class SyncMerge {
     if (coverChanged || rateChanged) Volumes.changes.value++;
     if (charsChanged) BookCharacters.changes.value++;
     if (statsChanged || purge.isNotEmpty) ReadingStats.changes.value++;
+    changedDomains?.addAll(domains);
     LibraryStore.noteRemovedElsewhere(readAfter);
     return true;
   }
@@ -881,8 +912,6 @@ class SyncMerge {
     if (ids[def] != null) puts['p.${P.defaultCat}'] = ids[def];
   }
 
-  static bool _isVol(Object? v) => v is Map && v['t'] is String && v['c'] is List && (v['c'] as List).every((c) => c is String) && (v['i'] == null || v['i'] is String);
-
   /// 可选设置并入 [puts]：只收本组已知的键，并按固定字段定义检查类型和范围。
   static void _putPrefs(Object? remote, bool Function(String key) allowed, Map<String, Object?> puts) {
     if (remote is! Map) return;
@@ -901,6 +930,7 @@ class SyncMerge {
     const none = (puts: <String, Object?>{}, dels: <String>{}, cleanup: null);
     if (kIsWeb || !AppPrefs.read(P.syncAvatar, true) || remote['avatar'] is! Map) return none;
     final ra = remote['avatar'] as Map;
+    final previousPath = _box.get('avatar') as String?;
     final rTs = (ra['ts'] as int?) ?? 0;
     final lTs = (_box.get('avatar:ts') as int?) ?? 0;
     if (rTs <= lTs) return none;
@@ -917,12 +947,15 @@ class SyncMerge {
         dir = Directory(p.join(Directory.systemTemp.path, 'ark_avatar'));
       }
       await dir.create(recursive: true);
-      final dest = File(p.join(dir.path, 'avatar_$rTs$ext'));
+      final dest = File(p.join(dir.path, 'remote_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(1 << 30)}$ext'));
       await writeFileAtomic(dest, bytes);
       Future<void> cleanup() async {
         try {
-          await for (final f in dir.list()) {
-            if (f is File && f.path != dest.path) await f.delete();
+          final active = _box.get('avatar');
+          if (active != dest.path) {
+            await dest.delete();
+          } else if (previousPath != null && previousPath != active && p.equals(p.dirname(previousPath), dir.path)) {
+            await File(previousPath).delete();
           }
         } catch (e) {
           debugPrint('清理旧头像失败：$e');
@@ -948,16 +981,21 @@ class SyncMerge {
   }
 
   /// 删掉一本书的统计：记下墓碑（本机已删过，下次合并不用再删），已经同步来的其他设备的统计也去掉。
-  static Future<void> forgetBookStats(String aid) async {
-    await tombstone(['stats:$aid']);
-    final purged = Map<String, int>.from((_box.get('stats:purged') as Map?) ?? const {});
-    purged[aid] = tombs()['stats:$aid']!;
-    await _box.put('stats:purged', purged);
+  static Future<void> forgetBookStats(String aid, int at) async {
+    final tomb = tombs();
+    final cutoff = max(at, tomb['stats:$aid'] ?? 0);
+    tomb['stats:$aid'] = cutoff;
+    // 先持久化删除意图，再按原时间清理各来源。写到一半退出时完成标记仍落后。
+    if ((_box.get('sync:tomb') as Map?)?['stats:$aid'] != cutoff) await _box.put('sync:tomb', tomb);
     for (final k in _keys('sync:stats:').toList()) {
-      final stats = Map<String, dynamic>.from(jsonDecode(_box.get(k) as String) as Map);
-      ReadingStats.stripBook(stats, aid, before: purged[aid]);
-      await _box.put(k, jsonEncode(stats));
+      final old = _box.get(k) as String;
+      final stats = Map<String, dynamic>.from(jsonDecode(old) as Map);
+      ReadingStats.stripBook(stats, aid, before: cutoff);
+      final next = jsonEncode(stats);
+      if (next != old) await _box.put(k, next);
     }
+    final purged = Map<String, int>.from((_box.get('stats:purged') as Map?) ?? const {});
+    if (at > (purged[aid] ?? 0)) await _box.put('stats:purged', purged..[aid] = at);
   }
 
   /// 其他设备的统计（设备 → 内容），统计页把它们加到本机数据上。

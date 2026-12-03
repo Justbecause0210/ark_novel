@@ -35,3 +35,12 @@ touch lib/next/main.dart
 expect_platforms app-code android
 touch lib/next/session.dart
 expect_platforms platform-adapter "$all"
+mkdir -p lib/next/pages .github/workflows .github/scripts
+touch lib/next/pages/login_webview_page.dart
+expect_platforms login-webview "$all"
+touch .github/workflows/check.yml
+expect_platforms check-workflow "$all"
+touch .github/scripts/pr-platforms.sh
+expect_platforms platform-selector "$all"
+touch README.md
+expect_platforms docs-only ''

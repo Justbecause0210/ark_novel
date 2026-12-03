@@ -1,15 +1,15 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart' show LicenseEntryWithLineBreaks, LicenseRegistry, PlatformDispatcher, TargetPlatform, debugPrint, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart' hide Text;
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData, rootBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
-import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'app.dart';
+import 'backup.dart';
 import 'cache.dart';
 import 'diag_log.dart';
 import 'fonts.dart';
@@ -85,22 +85,42 @@ Future<void> _bootstrap() async {
     // SessionStore.open(openMetaCache: false) 严格在所有 Hive.openBox 之前执行 Backup.apply，并打开核心 session Box；
     // 随后并发初始化可再生缓存与离线章节索引，缩短冷启动磁盘 I/O 等待。
     store = await SessionStore.open(openMetaCache: false);
-    // 字体在后台按需加载（仅 r.font == 2 时读盘，见 FontStore.loadSaved）
-    FontStore.loadSaved().ignore();
     await Future.wait<Object?>([MetaCache.open(), ChapterCache.open()]);
   } catch (e, st) {
     // 本地数据库打不开（文件损坏、磁盘满）：以前只会停在启动图，现在把原因显示出来并提供安全自愈
     debugPrint('启动失败：$e\n$st');
     DiagLog.record('bootstrap', e, st);
-    runApp(StartupErrorApp(error: e, onRetry: _bootstrap, onClearCachesAndRetry: _clearRecoverableCachesAndRetry));
+    String? pendingDir;
+    if (!kIsWeb) {
+      try {
+        final dir = (await getApplicationSupportDirectory()).path;
+        if (await Backup.hasPending(dir)) pendingDir = dir;
+      } catch (_) {
+        // 存储目录本身不可访问时仍应显示启动错误。
+      }
+    }
+    final restoreDir = pendingDir;
+    runApp(StartupErrorApp(
+      error: e,
+      onRetry: _bootstrap,
+      hasPendingRestore: restoreDir != null,
+      onClearCachesAndRetry: restoreDir == null ? _clearRecoverableCachesAndRetry : () async {
+        await Backup.discardPending(restoreDir);
+        await _bootstrap();
+      },
+    ));
     return;
   }
+  FontStore.scheduleLoadSaved();
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    SchedulerBinding.instance.scheduleTask(store.pruneHistoricalCfCookies, Priority.idle).ignore();
+  });
   applyOrientation(OrientationController.saved);
   // 不用 Riverpod 默认的自动重试：失败的请求自己重复十次只会加快被 Cloudflare 限流
   runApp(ProviderScope(retry: (_, _) => null, overrides: [sessionStoreProvider.overrideWithValue(store)], child: const NextApp()));
 }
 
-/// 仅清理可再生缓存（元数据缓存、章节/网页缓存、卡住的恢复临时目录），绝不触碰用户 `session` 核心数据。
+/// 仅清理可再生缓存（元数据缓存、章节和网页缓存），绝不触碰用户 `session` 核心数据。
 Future<void> _clearRecoverableCachesAndRetry() async {
   try {
     await Hive.close();
@@ -110,20 +130,15 @@ Future<void> _clearRecoverableCachesAndRetry() async {
       await Hive.deleteBoxFromDisk(name);
     } catch (_) {}
   }
-  if (!kIsWeb) {
-    try {
-      final pending = Directory(p.join((await getApplicationSupportDirectory()).path, 'restore_pending'));
-      if (await pending.exists()) await pending.delete(recursive: true);
-    } catch (_) {}
-  }
   await _bootstrap();
 }
 
 /// 启动失败时显示的页面：说明脱敏后的原因，提供复制诊断报告、清理可再生缓存自愈与重试入口。
 class StartupErrorApp extends StatefulWidget {
-  const StartupErrorApp({super.key, required this.error, this.onRetry, this.onClearCachesAndRetry});
+  const StartupErrorApp({super.key, required this.error, this.onRetry, this.onClearCachesAndRetry, this.hasPendingRestore = false});
 
   final Object error;
+  final bool hasPendingRestore;
   final Future<void> Function()? onRetry;
   final Future<void> Function()? onClearCachesAndRetry;
 
@@ -163,7 +178,9 @@ class _StartupErrorAppState extends State<StartupErrorApp> {
               children: [
                 const Text('Ark Novel 启动失败', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 12),
-                const Text('本地数据打不开。可先尝试「重试启动」或「清理可再生缓存并重试」（不会删除书架、进度、书签与登录信息）；若仍失败，可复制脱敏诊断报告反馈给开发者。'),
+                Text(widget.hasPendingRestore
+                    ? '备份恢复中断。可重试恢复，或结束这次恢复并打开最近一次完整保存的数据。'
+                    : '本地数据打不开。可重试启动或清理缓存（包括离线章节）后重试。书架、进度、书签与登录信息会保留。'),
                 if (_status != null) ...[
                   const SizedBox(height: 10),
                   Text(_status!, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
@@ -181,9 +198,9 @@ class _StartupErrorAppState extends State<StartupErrorApp> {
                       ),
                     if (widget.onClearCachesAndRetry != null)
                       OutlinedButton.icon(
-                        onPressed: _busy ? null : () => _runAction(widget.onClearCachesAndRetry!, '正在清理可再生缓存'),
+                        onPressed: _busy ? null : () => _runAction(widget.onClearCachesAndRetry!, widget.hasPendingRestore ? '正在结束恢复' : '正在清理缓存'),
                         icon: const Icon(Icons.cleaning_services_outlined, size: 18),
-                        label: const Text('清理缓存并重试'),
+                        label: Text(widget.hasPendingRestore ? '结束恢复并启动' : '清理缓存并重试'),
                       ),
                     OutlinedButton.icon(
                       onPressed: () async {

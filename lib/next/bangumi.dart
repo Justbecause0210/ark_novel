@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import '../common/cancel_listener.dart';
 import 'cache.dart';
 import 'library.dart';
 import 'meta_cache.dart';
@@ -475,15 +476,25 @@ class _Semaphore {
   int _inUse = 0;
   final _waiters = Queue<Completer<void>>();
 
-  Future<T> run<T>(Future<T> Function() fn) async {
+  Future<T> run<T>(Future<T> Function() fn, [CancelToken? token]) async {
+    if (token?.cancelError case final error?) throw error;
     if (_inUse >= _max) {
       final c = Completer<void>();
       _waiters.add(c);
-      await c.future;
+      // 已交接的槽必须由接收者在 finally 中归还。
+      final detach = token == null ? null : listenForCancel(token, (error) {
+        if (_waiters.remove(c)) c.completeError(error);
+      });
+      try {
+        await c.future;
+      } finally {
+        detach?.call();
+      }
     } else {
       _inUse++;
     }
     try {
+      if (token?.cancelError case final error?) throw error;
       return await fn();
     } finally {
       if (_waiters.isNotEmpty) {
@@ -507,6 +518,7 @@ class BangumiCovers {
   final _runningChars = <String, _InflightCall<List<BgmCharacter>>>{};
   final _revalidatingSeries = <String>{};
   // 短期复用同一次会话里刚拉取过的 /subjects/{id}/subjects，避免 series() 与 subjectInfo() 连续重复请求
+  final _runningRelations = <String, _InflightCall<List<Map>>>{};
   final _recentRelations = <int, (DateTime at, List<Map> data)>{};
   static const _relationsCacheTtl = Duration(minutes: 5);
   // 全局并发上限：最多同时查 2 本书 / 4 条 HTTP 请求，防止文库熔断时瞬间触发百级并发
@@ -621,37 +633,16 @@ class BangumiCovers {
     if (cancelToken == null) {
       return active.future.whenComplete(() => active.waiters--);
     }
-    final done = Completer<T>();
-    var released = false;
-    void release({required bool cancelled}) {
-      if (released) return;
-      released = true;
-      active.waiters--;
-      if (cancelled && active.waiters <= 0 && !active.internalCancel.isCancelled) {
+    var cancelled = false;
+    return waitWithCancel(active.future, cancelToken, onCancel: () {
+      cancelled = true;
+      if (--active.waiters == 0) {
         if (identical(inflight[key], active)) inflight.remove(key);
-        active.internalCancel.cancel(cancelToken.cancelError?.error ?? 'cancelled');
+        active.internalCancel.cancel(cancelToken.cancelError?.error);
       }
-    }
-
-    unawaited(
-      active.future.then(
-        (v) {
-          release(cancelled: false);
-          if (!done.isCompleted) done.complete(v);
-        },
-        onError: (Object e, StackTrace st) {
-          release(cancelled: false);
-          if (!done.isCompleted) done.completeError(e, st);
-        },
-      ),
-    );
-    unawaited(
-      cancelToken.whenCancel.then((err) {
-        release(cancelled: true);
-        if (!done.isCompleted) done.completeError(err);
-      }),
-    );
-    return done.future;
+    }).whenComplete(() {
+      if (!cancelled) active.waiters--;
+    });
   }
 
   /// 在已有单飞任务时直接复用；统一在单飞层获取 `_bookSem`，避免外层持锁等待内部信号量产生 AB-BA 死锁。
@@ -665,7 +656,7 @@ class BangumiCovers {
     return _runSingleFlight<BgmSeries?>(
       _running,
       aid,
-      (internalCancel) => _bookSem.run(() => _series(aid, fallbackTitle: fallbackTitle, cancelToken: internalCancel)),
+      (internalCancel) => _bookSem.run(() => _series(aid, fallbackTitle: fallbackTitle, cancelToken: internalCancel), internalCancel),
       hasTitle: hasTitle,
       cancelToken: cancelToken,
       cancelPath: 'bgm:$aid',
@@ -706,22 +697,25 @@ class BangumiCovers {
     final stale = _parseInfo(cachedMap);
     try {
       final s = await _seriesSingleFlight(aid, fallbackTitle: fallbackTitle, cancelToken: cancelToken);
+      if (cancelToken?.cancelError case final error?) throw error;
       if (s == null) {
         if (_boxOpen) await MetaCache.putMap('bgm_info:$aid', {'id': 0, 't': DateTime.now().millisecondsSinceEpoch});
         return null;
       }
       return await _bookSem.run(() async {
         final results = await Future.wait<Object?>([
-          _request(() => _dio.get<Map>('$_api/subjects/${s.id}', cancelToken: cancelToken)),
+          _request(cancelToken, () => _dio.get<Map>('$_api/subjects/${s.id}', cancelToken: cancelToken)),
           _relations(s.id, cancelToken: cancelToken),
         ]);
         final subj = ((results[0] as Response<Map>).data ?? const {});
         final rels = results[1] as List<Map>;
         final info = BgmSubjectInfo.fromApi(subj, rels);
+        if (cancelToken?.cancelError case final error?) throw error;
         if (_boxOpen) await MetaCache.putMap('bgm_info:$aid', info.toMap());
         return info;
-      });
+      }, cancelToken);
     } catch (_) {
+      if (cancelToken?.cancelError case final error?) throw error;
       if (stale != null) return stale;
       rethrow;
     }
@@ -768,7 +762,7 @@ class BangumiCovers {
     final s = await _seriesSingleFlight(aid, fallbackTitle: fallbackTitle, cancelToken: cancelToken);
     if (s == null) return const [];
     return _bookSem.run(() async {
-      final raw = ((await _request(() => _dio.get<List>('$_api/subjects/${s.id}/characters', cancelToken: cancelToken))).data ?? const []).whereType<Map>().toList();
+      final raw = ((await _request(cancelToken, () => _dio.get<List>('$_api/subjects/${s.id}/characters', cancelToken: cancelToken))).data ?? const []).whereType<Map>().toList();
       final chars = <BgmCharacter>[];
       final seen = <int>{};
       for (final m in raw) {
@@ -780,14 +774,18 @@ class BangumiCovers {
           final rels = (await loadSavedInfo(aid))?.relations ?? BgmSubjectInfo.fromApi({'id': s.id}, await _relations(s.id, cancelToken: cancelToken)).relations;
           final firstAnime = rels.where((r) => r.type == 2).firstOrNull;
           if (firstAnime != null) {
-            final animeRaw = ((await _request(() => _dio.get<List>('$_api/subjects/${firstAnime.id}/characters', cancelToken: cancelToken))).data ?? const []).whereType<Map>().toList();
+            final animeRaw = ((await _request(cancelToken, () => _dio.get<List>('$_api/subjects/${firstAnime.id}/characters', cancelToken: cancelToken))).data ?? const []).whereType<Map>().toList();
             for (final m in animeRaw) {
               final c = BgmCharacter.fromSubjectApi(m);
               if (c.id > 0 && seen.add(c.id)) chars.add(c);
             }
           }
-        } catch (_) {}
+        } catch (_) {
+          if (cancelToken?.cancelError case final error?) throw error;
+          return chars;
+        }
       }
+      if (cancelToken?.cancelError case final error?) throw error;
       if (_boxOpen) {
         await MetaCache.putMap('bgm_chars:$aid', {
           't': DateTime.now().millisecondsSinceEpoch,
@@ -795,12 +793,12 @@ class BangumiCovers {
         });
       }
       return chars;
-    });
+    }, cancelToken);
   }
 
   /// 按需拉取单个角色详情 `GET /v0/characters/{cid}`，合并 `infobox` 中的简体中文名、别名和简介。
   Future<BgmCharacter> characterDetail(BgmCharacter base, {CancelToken? cancelToken}) async {
-    final d = (await _request(() => _dio.get<Map>('$_api/characters/${base.id}', cancelToken: cancelToken))).data;
+    final d = (await _request(cancelToken, () => _dio.get<Map>('$_api/characters/${base.id}', cancelToken: cancelToken))).data;
     if (d == null) return base;
     return base.mergeDetail(d);
   }
@@ -820,6 +818,7 @@ class BangumiCovers {
         ? [for (var i = 0; i < updated.length; i++) if (!updated[i].enriched && targetIds.contains(updated[i].id)) i]
         : [for (var i = 0; i < updated.length; i++) if (!updated[i].enriched) i].take(maxFetch).toList();
     if (pendingIdx.isEmpty) return updated;
+    var complete = true;
     var done = 0;
     for (var i = 0; i < pendingIdx.length; i += 4) {
       if (cancelToken?.isCancelled == true) break;
@@ -828,33 +827,43 @@ class BangumiCovers {
         if (cancelToken?.isCancelled == true) return;
         try {
           updated[idx] = await characterDetail(updated[idx], cancelToken: cancelToken);
-        } catch (_) {}
+        } catch (_) {
+          complete = false;
+        }
         done++;
       }));
       onProgress?.call(done, pendingIdx.length, List<BgmCharacter>.unmodifiable(updated));
     }
-    if (_boxOpen && cancelToken?.isCancelled != true) {
-      await MetaCache.putMap('bgm_chars:$aid', {
-        't': DateTime.now().millisecondsSinceEpoch,
-        'list': [for (final c in updated) c.toMap()],
-      });
+    if (cancelToken?.cancelError case final error?) throw error;
+    if (complete && _boxOpen) {
+      final cached = await MetaCache.getMap('bgm_chars:$aid');
+      final saved = _parseCharacters(cached);
+      if (cancelToken?.cancelError case final error?) throw error;
+      if (cached != null && saved != null && saved.length == updated.length && saved.indexed.every((e) => e.$2.id == updated[e.$1].id)) {
+        await MetaCache.putMap('bgm_chars:$aid', {
+          't': cached['t'],
+          'list': [for (final (i, c) in updated.indexed) (c.enriched ? c : saved[i]).toMap()],
+        });
+      }
     }
     return updated;
   }
 
-  Future<Response<T>> _request<T>(Future<Response<T>> Function() call) async {
+  Future<Response<T>> _request<T>(CancelToken? token, Future<Response<T>> Function() call) => _reqSem.run(() async {
     for (var attempt = 0; ; attempt++) {
       while (true) {
         final wait = _pausedUntil.difference(DateTime.now());
         if (wait <= Duration.zero) break;
-        await Future<void>.delayed(wait);
+        final delay = Future<void>.delayed(wait);
+        await (token == null ? delay : waitWithCancel(delay, token));
       }
       try {
-        final res = await _reqSem.run(call);
+        if (token?.cancelError case final error?) throw error;
+        final res = await call();
         _consecutive429 = 0;
         return res;
       } on DioException catch (e) {
-        if (e.response?.statusCode != 429 || attempt >= 2) rethrow;
+        if (e.response?.statusCode != 429) rethrow;
         _consecutive429++;
         final retryAfter = int.tryParse(e.response?.headers.value('retry-after')?.trim() ?? '');
         final pause = retryAfter != null
@@ -862,9 +871,10 @@ class BangumiCovers {
             : Duration(milliseconds: (rateLimitBase.inMilliseconds * (1 << (_consecutive429 - 1).clamp(0, 3))).clamp(0, 30000));
         final until = DateTime.now().add(pause);
         if (until.isAfter(_pausedUntil)) _pausedUntil = until;
+        if (attempt >= 2) rethrow;
       }
     }
-  }
+  }, token);
 
   Future<void> _revalidateSeries(String aid, int subjectId, Map baseRecord) async {
     if (!_revalidatingSeries.add(aid)) return;
@@ -873,10 +883,11 @@ class BangumiCovers {
         final rel = await _relations(subjectId);
         final vols = _vols(rel);
         final extras = await _extras(rel);
+        if (!extras.complete) return;
         final updated = <String, Object?>{
           ...baseRecord.map((k, v) => MapEntry('$k', v)),
           if (vols.isNotEmpty) 'vols': vols,
-          'x': extras,
+          'x': extras.items,
           't': DateTime.now().millisecondsSinceEpoch,
         };
         if (_boxOpen) await MetaCache.putMap('bgm:$aid', updated);
@@ -889,19 +900,14 @@ class BangumiCovers {
   }
 
   Future<BgmSeries?> _series(String aid, {String? fallbackTitle, CancelToken? cancelToken}) async {
-    var m = _boxOpen ? await MetaCache.getMap('bgm:$aid') : null;
+    final m = _boxOpen ? await MetaCache.getMap('bgm:$aid') : null;
+    if (cancelToken?.cancelError case final error?) throw error;
     if (m != null && (m['id'] as num?)?.toInt() != 0) {
       final id = (m['id'] as num).toInt();
-      // 加外传之前存的只有主系列：补查一次外传
-      if (m['x'] == null) {
-        m = {...m, 'x': await _extras(await _relations(id, cancelToken: cancelToken), cancelToken: cancelToken), 't': DateTime.now().millisecondsSinceEpoch};
-        if (_boxOpen) await MetaCache.putMap('bgm:$aid', m);
-      } else {
-        final t = (m['t'] as num?)?.toInt() ?? 0;
-        final elapsed = DateTime.now().millisecondsSinceEpoch - t;
-        if (t <= 0 || elapsed < 0 || elapsed >= seriesCacheTtl.inMilliseconds) {
-          unawaited(_revalidateSeries(aid, id, m));
-        }
+      final t = (m['t'] as num?)?.toInt() ?? 0;
+      final elapsed = DateTime.now().millisecondsSinceEpoch - t;
+      if (m['x'] == null || t <= 0 || elapsed < 0 || elapsed >= seriesCacheTtl.inMilliseconds) {
+        unawaited(_revalidateSeries(aid, id, m));
       }
       return _parseSeries(m);
     }
@@ -912,7 +918,7 @@ class BangumiCovers {
     // 优先匹配系列小说（series == true），都未命中时兜底匹配单卷小说（platform == '小说'）。
     Map? fallbackSingle;
     for (final k in {...titleAlternatives(title), title}) {
-      final r = await _request(() => _dio.post<Map>('$_api/search/subjects', queryParameters: {'limit': 10}, data: {'keyword': k, 'filter': {'type': [1]}}, cancelToken: cancelToken));
+      final r = await _request(cancelToken, () => _dio.post<Map>('$_api/search/subjects', queryParameters: {'limit': 10}, data: {'keyword': k, 'filter': {'type': [1]}}, cancelToken: cancelToken));
       final list = ((r.data?['data'] as List?) ?? const []).cast<Map>();
       final hit = pickBgmNovelHit(list);
       if (hit == null) continue;
@@ -924,6 +930,7 @@ class BangumiCovers {
     if (fallbackSingle != null) {
       return _saveSeriesHit(aid, fallbackSingle, cancelToken: cancelToken);
     }
+    if (cancelToken?.cancelError case final error?) throw error;
     if (_boxOpen) await MetaCache.putMap('bgm:$aid', {'id': 0, 't': DateTime.now().millisecondsSinceEpoch});
     return null;
   }
@@ -934,9 +941,13 @@ class BangumiCovers {
     final vols = _vols(rel);
     // 单卷小说没有「单行本」子条目，兜底把自身封面作为第 1 卷
     final resolvedVols = vols.isEmpty && _img(hit).isNotEmpty ? [{'n': (hit['name'] as String?) ?? '', 'i': _img(hit)}] : vols;
-    final extras = await _extras(rel, cancelToken: cancelToken);
-    final record = {'id': id, 'name': _nameOf(hit), 'vols': resolvedVols, 'x': extras, 't': DateTime.now().millisecondsSinceEpoch};
+    // 最多等待一批番外。更多候选在后台补齐，主系列可立即展示。
+    final deferred = rel.where(_isExtra).length > 4;
+    final extras = deferred ? (items: <Map>[], complete: false) : await _extras(rel, cancelToken: cancelToken);
+    if (cancelToken?.cancelError case final error?) throw error;
+    final record = {'id': id, 'name': _nameOf(hit), 'vols': resolvedVols, 'x': extras.items, 't': extras.complete ? DateTime.now().millisecondsSinceEpoch : 0};
     if (_boxOpen) await MetaCache.putMap('bgm:$aid', record);
+    if (deferred && _boxOpen) unawaited(_revalidateSeries(aid, id, record));
     return _parseSeries(record);
   }
 
@@ -949,7 +960,11 @@ class BangumiCovers {
     if (hit != null && DateTime.now().difference(hit.$1) < _relationsCacheTtl) {
       return hit.$2;
     }
-    final data = ((await _request(() => _dio.get<List>('$_api/subjects/$id/subjects', cancelToken: cancelToken))).data ?? const []).cast<Map>();
+    return _runSingleFlight(_runningRelations, '$id', (token) => _fetchRelations(id, token), cancelToken: cancelToken);
+  }
+
+  Future<List<Map>> _fetchRelations(int id, CancelToken token) async {
+    final data = ((await _request(token, () => _dio.get<List>('$_api/subjects/$id/subjects', cancelToken: token))).data ?? const []).cast<Map>();
     _recentRelations.remove(id);
     _recentRelations[id] = (DateTime.now(), data);
     if (_recentRelations.length > 32) _recentRelations.remove(_recentRelations.keys.first);
@@ -961,27 +976,31 @@ class BangumiCovers {
       if (s['relation'] == '单行本' && _img(s).isNotEmpty) {'n': s['name'] as String, 'i': _img(s)},
   ];
 
-  /// 「番外篇」里的小说外传（漫画、游戏、画集不要）：外传系列取它的单行本，单本取它自己的封面。
-  /// 单条外传独立 try/catch，局部失败不影响其余外传与主系列结果落盘。
-  Future<List<Map>> _extras(List<Map> rel, {CancelToken? cancelToken}) async {
-    final candidates = rel.where((s) => s['relation'] == '番外篇' && s['type'] == 1).take(30).toList();
+  static bool _isExtra(Map s) => s['relation'] == '番外篇' && s['type'] == 1;
+
+  /// 逐批查询番外，保留成功条目并标记是否可刷新缓存时间。
+  Future<({List<Map> items, bool complete})> _extras(List<Map> rel, {CancelToken? cancelToken}) async {
+    final candidates = rel.where(_isExtra).take(30).toList();
+    var complete = true;
     final out = <Map>[];
     for (var i = 0; i < candidates.length; i += 4) {
       final batch = candidates.sublist(i, i + 4 > candidates.length ? candidates.length : i + 4);
       final items = await Future.wait(batch.map((s) async {
         try {
-          final d = (await _request(() => _dio.get<Map>('$_api/subjects/${s['id']}', cancelToken: cancelToken))).data ?? const {};
+          final d = (await _request(cancelToken, () => _dio.get<Map>('$_api/subjects/${s['id']}', cancelToken: cancelToken))).data ?? const {};
           if (d['platform'] != '小说') return null;
           final vols = d['series'] == true ? _vols(await _relations(s['id'] as int, cancelToken: cancelToken)) : const <Map>[];
           if (vols.isEmpty && _img(d).isEmpty) return null;
           return <String, Object>{'n': d['name'] as String, 'c': (d['name_cn'] as String?) ?? '', 'i': _img(d), 'v': vols};
         } catch (_) {
+          if (cancelToken?.cancelError case final error?) throw error;
+          complete = false;
           return null;
         }
       }));
       out.addAll(items.whereType<Map>());
     }
-    return out;
+    return (items: out, complete: complete);
   }
 }
 

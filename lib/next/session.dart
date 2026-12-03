@@ -12,6 +12,7 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../common/cancel_listener.dart';
 import '../data/wenku8/wenku8_client.dart';
 import '../data/wenku8/wenku8_exceptions.dart';
 import '../data/wenku8/wenku8_parser.dart';
@@ -25,6 +26,7 @@ import 'cache.dart';
 import 'env.dart';
 import 'meta_cache.dart';
 import 'net_stub.dart' if (dart.library.io) 'net_io.dart';
+import 'stats.dart';
 import 'web_fetch.dart';
 
 /// 本地保存的登录信息：cookie、选择的节点、代理、浏览器标识。密码放在系统安全存储里。
@@ -47,6 +49,7 @@ class SessionStore {
       await Backup.apply((results[1] as Directory).path);
     }
     final sessionBox = await Hive.openBox('session');
+    await ReadingStats.recoverPendingPurge();
     if (openMetaCache) await MetaCache.open();
     return SessionStore._(sessionBox);
   }
@@ -78,34 +81,41 @@ class SessionStore {
 
   Future<void> setCfCookie(String host, String? value, {int? timestampMs}) async {
     if (value == null || value.isEmpty) {
-      await _box.delete('cf:$host');
-      await _box.delete('cf:ts:$host');
+      await _box.deleteAll(['cf:$host', 'cf:ts:$host']);
     } else {
-      await _box.put('cf:$host', value);
-      await _box.put('cf:ts:$host', timestampMs ?? DateTime.now().millisecondsSinceEpoch);
+      await _box.putAll({'cf:$host': value, 'cf:ts:$host': timestampMs ?? DateTime.now().millisecondsSinceEpoch});
     }
   }
 
-  /// 启动恢复时清理已过期的 `cf_clearance`（超过 [maxAge] 或旧版本无时间戳记录），避免冷启动反复发送失效放行 cookie。
-  Future<int> pruneExpiredCfCookies({Duration maxAge = cfClearanceMaxAge, int? nowMs}) async {
+  /// 清理指定站点已过期的 `cf_clearance`（超过 [maxAge]），旧版本无时间戳的记录补记当前时间，避免冷启动反复发送失效放行 cookie。
+  Future<int> pruneExpiredCfCookies({Duration maxAge = cfClearanceMaxAge, int? nowMs, bool Function()? active, Iterable<String>? hosts}) async {
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final cutoff = now - maxAge.inMilliseconds;
-    final expired = <String>[];
-    for (final k in _box.keys.whereType<String>()) {
-      if (!k.startsWith('cf:') || k.startsWith('cf:ts:')) continue;
-      final host = k.substring(3);
+    var removed = 0;
+    for (final host in hosts ?? _cfHosts()) {
+      if (!_box.isOpen || active?.call() == false) break;
+      final k = 'cf:$host';
       final ts = cfCookieTimestamp(host);
       if (ts != null && ts < cutoff) {
-        expired.add(host);
-      } else if (ts == null) {
-        // 旧版本未记录时间戳的放行 cookie 先补打当前时间戳，避免升级首启就强制重验；若已失效会在实际请求时自然刷新
+        await setCfCookie(host, null);
+        removed++;
+      } else if (ts == null && _box.containsKey(k)) {
+        // 旧版本未记录时间戳的放行 cookie 先补打当前时间戳，避免升级首启就强制重验。
         await _box.put('cf:ts:$host', now);
       }
     }
-    for (final host in expired) {
-      await setCfCookie(host, null);
+    return removed;
+  }
+
+  List<String> _cfHosts() => [for (final k in _box.keys.whereType<String>()) if (k.startsWith('cf:') && !k.startsWith('cf:ts:')) k.substring(3)];
+
+  Future<void> pruneHistoricalCfCookies() async {
+    if (!_box.isOpen) return;
+    final historical = _cfHosts()..removeWhere((host) => SessionController._nodeHosts.any((n) => n.node == host));
+    for (var i = 0; i < historical.length && _box.isOpen; i += 32) {
+      await pruneExpiredCfCookies(hosts: historical.skip(i).take(32));
+      if (i + 32 < historical.length) await Future<void>.delayed(Duration.zero);
     }
-    return expired.length;
   }
 
   /// WebView 的真实浏览器标识。Dio 用同一个，Cloudflare 才认得放行 cookie。
@@ -367,8 +377,8 @@ final wenku8ClientProvider = Provider<Wenku8Client>((ref) {
             loginCookies: store.cookie,
             onSession: (cookies, ua, origin) {
               final session = ref.read(sessionProvider.notifier);
-              // 退出登录不清 WebView 的 cookie：没登录时只收 Cloudflare 的，不把旧账号存回来
-              return session.acceptWebCookies(cookies, userAgent: ua, login: ref.read(sessionProvider) is SessionLoggedIn, origin: origin);
+              // 后台 WebView 只更新验证状态。可改变账号的登录 cookie 由显式登录/验证流程接收。
+              return session.acceptWebCookies(cookies, userAgent: ua, login: false, origin: origin);
             },
           ),
     shouldRetryAfterFallback: kIsWeb ? null : (html) => store.cookie != null && store.cookie != 'preview' && Wenku8Parser.needsLogin(html),
@@ -583,15 +593,21 @@ class SessionController extends Notifier<SessionState> {
   int _cookieSwaps = 0;
   CancelToken? _restoreCancel;
   Future<void> _cookieOp = Future<void>.value();
-  bool _prunedCf = false;
 
   static final _titleRe = RegExp(r'<title[^>]*>(.*?)</title>', caseSensitive: false, dotAll: true);
   static final _wsRe = RegExp(r'\s+');
 
   @override
   SessionState build() {
-    ref.onDispose(() => _restoreCancel?.cancel('disposed'));
-    Future.microtask(restore);
+    ref.onDispose(() {
+      _restoreCancel?.cancel('disposed');
+      if (!_cookiesReady.isCompleted) _cookiesReady.complete();
+      _endShelfSession();
+    });
+    final initialEpoch = _restoreEpoch;
+    Future.microtask(() async {
+      if (ref.mounted && _restoreEpoch == initialEpoch) await restore();
+    });
     // 换节点后重新确认：两个站点的验证状态不一样，顶部"被拦住 / 离线"提示要跟着变（静默重连不闪回启动页）
     ref.listen(nodeProvider, (_, _) => restore(silent: true));
     // 本地就能定下来的直接给，第一帧就进主界面，不在启动页停：没登录 → 游客；有上次的账号信息 → 先当已登录，确认在后台做。
@@ -602,6 +618,37 @@ class SessionController extends Notifier<SessionState> {
   }
 
   final _cookiesReady = Completer<void>();
+  final _firstShelfCheck = Completer<void>();
+  CancelToken _shelfSession = CancelToken();
+  String? _confirmedShelfUid;
+
+  Future<CancelToken> shelfSession(String uid) async {
+    await _firstShelfCheck.future;
+    if (_confirmedShelfUid != uid || _shelfSession.isCancelled) throw const Wenku8UnexpectedPageException('账号已切换或登录尚未确认，书架操作已保留');
+    return _shelfSession;
+  }
+
+  void _endShelfSession() {
+    _confirmedShelfUid = null;
+    _shelfSession.cancel('书架会话已结束');
+    if (!_firstShelfCheck.isCompleted) _firstShelfCheck.complete();
+  }
+
+  void _confirmShelfSession(String uid) {
+    if (_confirmedShelfUid != uid || _shelfSession.isCancelled) {
+      _endShelfSession();
+      _shelfSession = CancelToken();
+      _confirmedShelfUid = uid;
+    }
+  }
+
+  int _beginAccountChange() {
+    _endShelfSession();
+    _restoreCancel?.cancel('账号切换');
+    if (!_cookiesReady.isCompleted) _cookiesReady.complete();
+    return ++_restoreEpoch;
+  }
+
   bool _startup = true;
 
   /// 保存的 cookie 放进请求用的 cookie jar 以后才完成。启动后第一批联网请求（同步书架等）要先等它，否则不带登录状态。
@@ -634,31 +681,33 @@ class SessionController extends Notifier<SessionState> {
   }
 
   /// 把保存的登录 cookie 和各站点的 Cloudflare cookie 放进请求用的 cookie jar。
-  Future<void> _restoreCookies() => _serializeCookies(() async {
-    if (isWebPreview) return;
-    if (!_prunedCf) {
-      _prunedCf = true;
-      await _store.pruneExpiredCfCookies();
-    }
-    final login = _store.cookie;
-    for (final n in _nodeHosts) {
-      final parts = [?login, ?_store.cfCookie(n.node)];
-      if (parts.isNotEmpty) await _client.restoreCookie(parts.join(';'), [n.node]);
-    }
-  });
+  Future<void> _restoreCookies(int epoch, CancelToken cancel) async {
+    bool active() => ref.mounted && epoch == _restoreEpoch && !cancel.isCancelled;
+    if (!active() || isWebPreview) return;
+    await _store.pruneExpiredCfCookies(active: active, hosts: _nodeHosts.map((node) => node.node));
+    if (!active()) return;
+    await _serializeCookies(() async {
+      for (final n in _nodeHosts) {
+        if (!active()) return;
+        final parts = [?_store.cookie, ?_store.cfCookie(n.node)];
+        if (parts.isNotEmpty) await _client.restoreCookie(parts.join(';'), [n.node]);
+      }
+    });
+  }
 
   /// 把 cookie jar 里的最新 cookie 写回本地：服务端续期过的 cookie 重启后才不会丢。
   Future<void> persistCookies() async {
     if (isWebPreview) return;
+    final confirmed = _confirmedShelfUid == null ? null : _shelfSession;
     for (final n in _nodeHosts) {
       final all = await _client.exportCookies(n.node);
       final cf = all.entries.where((e) => !e.key.startsWith('jieqi')).map((e) => '${e.key}=${e.value}').join(';');
       if (cf.isNotEmpty) await _store.setCfCookie(n.node, cf);
     }
-    if (_store.cookie != null && _store.cookie != 'preview') {
+    if (confirmed != null && !confirmed.isCancelled && _store.cookie != null && _store.cookie != 'preview') {
       final all = await _client.exportCookies(_store.node.node);
       final login = all.entries.where((e) => e.key.startsWith('jieqi')).map((e) => '${e.key}=${e.value}').join(';');
-      if (login.contains('jieqiUserInfo')) await _store.setCookie(login);
+      if (!confirmed.isCancelled && login.contains('jieqiUserInfo')) await _store.setCookie(login);
     }
   }
 
@@ -666,54 +715,76 @@ class SessionController extends Notifier<SessionState> {
   /// 失效则清除；网络出错、超时、被拦截都按"离线"处理，保留 cookie。
   /// 有上次保存的账号信息就先当已登录，直接进主界面，确认在后台做，不在启动页干等。
   Future<String?> restore({bool silent = false, Duration timeout = const Duration(seconds: 15)}) async {
+    if (!ref.mounted) return null;
     final epoch = ++_restoreEpoch;
     _restoreCancel?.cancel('superseded');
-    try {
-      await _restoreCookies();
-    } finally {
-      // 出错也要放行：等着它的书架同步、小组件跳转不能一直卡住
-      if (!_cookiesReady.isCompleted) _cookiesReady.complete();
-    }
-    if (!ref.mounted || epoch != _restoreEpoch) return null;
+    final cancel = _restoreCancel = CancelToken();
+    final timer = Timer(timeout, () => cancel.cancel(_restoreTimeoutReason));
+    bool active() => ref.mounted && epoch == _restoreEpoch && !cancel.isCancelled;
+    final initialState = state;
     final startup = _startup;
     _startup = false;
-    final cookie = _store.cookie;
-    if (cookie == null) {
-      state = const SessionLoggedOut();
-      return null;
-    }
-    // 刚启动时 build 已经按上次的账号信息进了主界面，别再切回"检查中"；
-    // 静默重连时也保持在主界面，避免 GoRouter 重定向闪回启动页。
-    if (!silent && !(startup && state is SessionLoggedIn)) state = const SessionChecking();
-    final swaps = _cookieSwaps;
-    final cancel = _restoreCancel = CancelToken();
-    final timer = Timer(timeout, () {
-      if (!cancel.isCancelled) cancel.cancel(_restoreTimeoutReason);
-    });
-    try {
-      final user = await _fetchUser(cancelToken: cancel);
-      if (!ref.mounted || epoch != _restoreEpoch) return null;
+
+    Future<void> check() async {
+      await _restoreCookies(epoch, cancel);
+      if (!active()) return;
+      if (!_cookiesReady.isCompleted) _cookiesReady.complete();
+      if (_store.cookie == null) {
+        _endShelfSession();
+        state = const SessionLoggedOut();
+        return;
+      }
+      if (!silent && !(startup && state is SessionLoggedIn)) state = const SessionChecking();
+      final swaps = _cookieSwaps;
+      final UserInfo user;
+      try {
+        user = await _fetchUser(cancelToken: cancel);
+      } on Wenku8LoginRequiredException {
+        if (!active()) return;
+        if (swaps != _cookieSwaps) rethrow;
+        _endShelfSession();
+        await _clear(active: active);
+        if (active()) state = const SessionLoggedOut(message: '登录已过期，请重新登录');
+        return;
+      }
+      if (!active()) return;
+      await _store.setCachedUser(user);
+      if (!active()) return;
+      _confirmShelfSession(user.uid);
       state = SessionLoggedIn(user);
+    }
+
+    try {
+      await waitWithCancel(check(), cancel);
       return null;
     } catch (e) {
       if (!ref.mounted || epoch != _restoreEpoch) return null;
-      // 只有确认是要求登录的页面才清登录（见 [_fetchUser]）；途中换过 cookie 时请求可能没带登录 cookie，这个结论不可信
-      if (e is Wenku8UnexpectedPageException && swaps == _cookieSwaps) {
-        await _clear();
-        if (!ref.mounted || epoch != _restoreEpoch) return null;
-        state = const SessionLoggedOut(message: '登录已过期，请重新登录');
-        return null;
-      }
-      // 联网失败不等于没登录：有 cookie 和上次保存的账号信息就按离线登录处理
-      final cached = _store.cachedUser;
-      final verify = needsHumanVerification(e);
+      _endShelfSession();
       final reason = _describeError(e);
-      state = cached == null ? SessionLoggedOut(needsVerify: verify, message: reason) : SessionLoggedIn(cached, offline: true, needsVerify: verify, offlineReason: reason);
+      _enterLocalState(reason, needsVerify: needsHumanVerification(e), previous: initialState);
       return reason;
     } finally {
       timer.cancel();
       if (identical(_restoreCancel, cancel)) _restoreCancel = null;
+      if (!_cookiesReady.isCompleted && ref.mounted && epoch == _restoreEpoch) _cookiesReady.complete();
     }
+  }
+
+  void _enterLocalState(String reason, {bool needsVerify = false, SessionState? previous}) {
+    UserInfo? cached;
+    try {
+      cached = _store.cookie == null ? null : _store.cachedUser;
+    } catch (_) {
+      if (previous is SessionLoggedIn) cached = previous.user;
+    }
+    state = cached == null
+        ? SessionLoggedOut(needsVerify: needsVerify, message: reason)
+        : SessionLoggedIn(cached, offline: true, needsVerify: needsVerify, offlineReason: reason);
+  }
+
+  void enterLocalShelf() {
+    _beginAccountChange();
+    _enterLocalState('尚未确认登录，可稍后重试');
   }
 
   static String _describeError(Object e) {
@@ -723,11 +794,9 @@ class SessionController extends Notifier<SessionState> {
   }
 
   String _normalizeOrigin(String? origin) {
-    if (origin != null && origin.isNotEmpty) {
-      final uri = Uri.tryParse(origin);
-      if (uri != null && uri.host.isNotEmpty) return 'https://${uri.host}';
-    }
-    return _store.node.node;
+    final uri = Uri.tryParse(origin ?? _store.node.node);
+    if (uri == null || !Wenku8Client.isTrustedLoginOrigin(uri)) throw const FormatException('登录来源不可信');
+    return uri.origin;
   }
 
   /// 过完 Cloudflare 验证（或登录）后，WebView 里的 cookie 分流：登录 cookie 全站点通用，其余按实际请求 [origin] 原位覆盖写入。
@@ -744,6 +813,7 @@ class SessionController extends Notifier<SessionState> {
       _client.clearChallengeCooldown(Uri.parse(host).host);
     }
     if (login && jieqi.contains('jieqiUserInfo')) {
+      _endShelfSession();
       await _store.setCookie(jieqi);
       if (!isWebPreview) await _client.restoreCookie(jieqi, [for (final n in _nodeHosts) n.node]);
     }
@@ -757,42 +827,54 @@ class SessionController extends Notifier<SessionState> {
 
   /// 原生 App：在内嵌网页里登录后拿到的 cookie。
   Future<void> loginWithCookie(String cookies, {String? userAgent, String? origin}) async {
+    final epoch = _beginAccountChange();
     await acceptWebCookies(cookies, userAgent: userAgent, origin: origin);
-    await _confirm(_store.cookie ?? cookies);
+    if (!ref.mounted || epoch != _restoreEpoch) return;
+    await _confirm(_store.cookie ?? cookies, epoch);
     await persistCookies();
   }
 
   /// 验证完成后静默确认一次登录状态（不切到 SessionChecking，保留二级页面的导航栈）。
   Future<void> afterVerify(String cookies, {String? userAgent, String? origin}) async {
+    final epoch = _beginAccountChange();
     await acceptWebCookies(cookies, userAgent: userAgent, origin: origin);
+    if (!ref.mounted || epoch != _restoreEpoch) return;
     await restore(silent: true);
     await persistCookies();
   }
 
   /// 网页预览：账号密码登录，由转发程序提交并保存 cookie。
   Future<void> loginWithPassword(String username, String password, int keepSeconds) async {
+    final epoch = _beginAccountChange();
     await _client.clearCookie();
+    if (!ref.mounted || epoch != _restoreEpoch) return;
     await _client.postForm(_urls.loginSubmit(), _urls.loginForm(username, password, keepSeconds: keepSeconds));
-    await _confirm('preview');
+    await _confirm('preview', epoch);
   }
 
-  Future<void> _confirm(String cookie) async {
-    ++_restoreEpoch;
-    _restoreCancel?.cancel('confirm');
+  Future<void> _confirm(String cookie, int epoch) async {
+    if (!ref.mounted || epoch != _restoreEpoch) return;
+    final cancel = _restoreCancel = CancelToken();
     try {
-      final user = await _fetchUser();
-      await _store.setCookie(cookie);
+      final user = await _fetchUser(cancelToken: cancel);
+      if (!ref.mounted || epoch != _restoreEpoch) return;
+      await Future.wait([_store.setCookie(cookie), _store.setCachedUser(user)]);
+      if (!ref.mounted || epoch != _restoreEpoch) return;
+      _confirmShelfSession(user.uid);
       state = SessionLoggedIn(user);
     } on Wenku8UnexpectedPageException {
+      if (!ref.mounted || epoch != _restoreEpoch) return;
       await _clear();
       throw const Wenku8UnexpectedPageException('登录失败：用户名或密码不正确，或页面验证未通过');
+    } finally {
+      if (identical(_restoreCancel, cancel)) _restoreCancel = null;
     }
   }
 
   /// 取用户页。不是用户页时：确认是要求登录的页面才抛 [Wenku8UnexpectedPageException]（调用方据此清掉登录），
   /// 其他意外页面（维护页、没认出来的验证页）抛 [_OddUserPage]，按网络问题处理、保留登录。
   Future<UserInfo> _fetchUser({CancelToken? cancelToken}) async {
-    final html = await _client.getPage(_urls.userInfo(), charsetParam: false, cancelToken: cancelToken);
+    final html = await _client.getPage(_urls.userInfo(), charsetParam: false, cancelToken: cancelToken, deduplicate: false);
     final UserInfo user;
     try {
       user = Wenku8Parser.userInfo(html);
@@ -804,13 +886,11 @@ class SessionController extends Notifier<SessionState> {
       final title = m?.group(1)?.replaceAll(_wsRe, ' ').trim() ?? '';
       throw _OddUserPage(title);
     }
-    await _store.setCachedUser(user);
     return user;
   }
 
   Future<void> logout() async {
-    ++_restoreEpoch;
-    _restoreCancel?.cancel('logout');
+    final epoch = _beginAccountChange();
     final s = state;
     if (isWebPreview) {
       try {
@@ -820,16 +900,23 @@ class SessionController extends Notifier<SessionState> {
     // 书架这类账号私有的离线备份一并清掉，换账号不会看到上一个人的内容（还在确认登录时按上次保存的账号）
     final uid = s is SessionLoggedIn ? s.user.uid : _store.cachedUser?.uid;
     if (uid != null && uid.isNotEmpty) await PageStore.removeScope(uid);
+    if (!ref.mounted || epoch != _restoreEpoch) return;
     await _clear();
-    state = const SessionLoggedOut();
+    if (ref.mounted && epoch == _restoreEpoch) state = const SessionLoggedOut();
   }
 
   /// 注销或登录失效时清理 `jieqi*` 登录 cookie，保留有效 Cloudflare cookie。
-  Future<void> _clear() => _serializeCookies(() async {
+  Future<void> _clear({bool Function()? active}) => _serializeCookies(() async {
+    if (active?.call() == false) return;
     await _store.setCookie(null);
     await _store.setCachedUser(null);
     await _client.clearCookie();
     if (!isWebPreview) {
+      try {
+        await ref.read(clearWebLoginCookiesProvider)();
+      } catch (_) {
+        // 没有 WebView 插件的平台仍可清除本地会话；实际打开登录页前会再次清理。
+      }
       for (final n in _nodeHosts) {
         final cf = _store.cfCookie(n.node);
         if (cf != null && cf.isNotEmpty) await _client.restoreCookie(cf, [n.node]);
@@ -837,6 +924,8 @@ class SessionController extends Notifier<SessionState> {
     }
   });
 }
+
+final clearWebLoginCookiesProvider = Provider<Future<void> Function()>((ref) => clearWebViewLoginCookies);
 
 final sessionProvider = NotifierProvider<SessionController, SessionState>(SessionController.new);
 

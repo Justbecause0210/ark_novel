@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:ark_novel/models/content.dart';
 import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/pages/stats_page.dart';
@@ -199,6 +200,45 @@ void main() {
     tearDownAll(() async {
       await Hive.close();
       if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+
+    test('跨午夜按天分摊仅读写当前章节路径，删除后新阅读重新开始', () async {
+      final box = Hive.box('session');
+      final now = DateTime(2026, 1, 1, 0, 0, 10);
+      await ReadingStats.addSeconds('cow', 20, cid: 'a', at: now);
+      await ReadingStats.addSeconds('cow', 10, cid: 'b', at: now);
+      final old = box.get('stats:ch:cow') as Map;
+      await ReadingStats.addSeconds('cow', 5, cid: 'a', at: now);
+      final current = box.get('stats:ch:cow') as Map;
+      expect(old['a'], {'2025-12-31': 10, '2026-01-01': 10});
+      expect(current['a'], {'2025-12-31': 10, '2026-01-01': 15});
+      expect(current['b'], same(old['b']));
+      await ReadingStats.deleteBook('cow');
+      await ReadingStats.addSeconds('cow', 4, cid: 'b', at: now);
+      expect(ReadingStats.chapterSeconds('cow'), {'b': {'2026-01-01': 4}});
+      await box.clear();
+    });
+
+    test('年度时长仅取当年，估算字数仍使用所有年份的阅读速度', () async {
+      final box = Hive.box('session');
+      await box.putAll({
+        'stats:day': {'2025-01-01': 120, '2026-01-01': 60},
+        'stats:ch:year': {
+          'a': {'2025-01-01': 60}, 'b': {'2025-01-01': 60}, 'c': {'2026-01-01': 60},
+        },
+        'read:year': ['a', 'b', 'c'],
+      });
+      for (final cid in ['a', 'b', 'c']) {
+        await ChapterCache.put('year', cid, Content(text: '字' * 300, images: []));
+      }
+      final report = YearlySummary.fromStore(2026);
+      expect(report.totalSeconds, 60);
+      expect(report.topBooks.single.seconds, 60);
+      expect(report.estimatedChars, 300);
+      expect(yearlyReportPixelRatio(const Size(400, 500)), 2);
+      final ratio = yearlyReportPixelRatio(const Size(1000, 16000));
+      expect((1000 * ratio).ceil() * (16000 * ratio).ceil(), lessThanOrEqualTo(6 << 20));
+      await box.clear();
     });
 
     test('同一轮统计汇总复用设备数据，下一轮能读到新合并的统计', () async {
