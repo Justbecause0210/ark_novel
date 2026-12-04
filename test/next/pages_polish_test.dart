@@ -61,6 +61,13 @@ class _FakeApi implements Api {
   _FakeApi({this.recommendCompleter});
 
   final Completer<List<RecommendBlock>>? recommendCompleter;
+  final searches = <String>[];
+
+  @override
+  Future<PageResult> search(String keyword, {required bool byAuthor, required int page, CancelToken? cancelToken}) async {
+    searches.add(keyword);
+    return const PageResult([], 1);
+  }
 
   @override
   Future<List<RecommendBlock>> recommend({CancelToken? cancelToken}) {
@@ -90,6 +97,8 @@ class _FakeSession extends SessionController {
 
   @override
   SessionState build() => _initial;
+
+  void signIn() => state = SessionLoggedIn(_user());
 }
 
 class _FakeUpdateController extends UpdateController {
@@ -474,6 +483,49 @@ void main() {
     await tester.pumpAndSettle();
     final mat = tester.widget<Material>(find.ancestor(of: find.text('书签书'), matching: find.byType(Material)).first);
     expect(mat.borderRadius, equals(BorderRadius.circular(6)));
+  });
+
+  testWidgets('游客提交后保留搜索词，取消登录不留历史，登录成功继续搜索', (tester) async {
+    await resetBox(tester);
+    final session = _FakeSession(const SessionLoggedOut());
+    final api = _FakeApi();
+    final router = GoRouter(routes: [
+      GoRoute(path: '/', builder: (_, _) => const SearchPage()),
+      GoRoute(path: Routes.login, builder: (context, _) => Scaffold(body: TextButton(
+        onPressed: () {
+          session.signIn();
+          context.pop();
+        },
+        child: const Text('模拟登录'),
+      ))),
+    ]);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sessionStoreProvider.overrideWithValue(store),
+        apiProvider.overrideWithValue(api),
+        sessionProvider.overrideWith(() => session),
+      ],
+      child: MaterialApp.router(routerConfig: router),
+    ));
+    await tester.enterText(find.byType(TextField), '第二卷');
+    await tester.runAsync(() => tester.tap(find.byTooltip('搜索')));
+    await tester.pumpAndSettle();
+    expect(find.text('模拟登录'), findsOneWidget);
+    router.pop();
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, '第二卷');
+    expect(api.searches, isEmpty);
+    expect(Hive.box('session').get('searchHistory'), isNull);
+    await tester.runAsync(() => tester.tap(find.byTooltip('搜索')));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.text('模拟登录'));
+      await Hive.box('session').flush();
+    });
+    await tester.pumpAndSettle();
+    expect(api.searches, ['第二卷']);
+    expect(Hive.box('session').get('searchHistory'), ['第二卷']);
   });
 
   testWidgets('SearchPage：清空按钮由 ValueListenableBuilder 驱动', (tester) async {
