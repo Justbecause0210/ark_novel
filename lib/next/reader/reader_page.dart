@@ -57,6 +57,7 @@ import '../widgets.dart';
 import 'auto_scroll.dart';
 import 'paginator.dart';
 import 'reader_bg.dart';
+import 'jump_history.dart';
 import 'reader_body.dart';
 import 'reader_chrome.dart';
 import 'reader_sheets.dart';
@@ -151,9 +152,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   DateTime _scrubUntil = DateTime(0);
   bool get _scrubbing => DateTime.now().isBefore(_scrubUntil);
   void _beginScrub() => _scrubUntil = DateTime.now().add(const Duration(milliseconds: 650));
-  // 返回之前的位置（Kindle 那样）：拖进度条、切章、从目录跳走前记下离开的位置，菜单里出一个「返回」按钮，点了能来回切
-  ({String cid, int offset, String title, String label})? _back;
-  int _backTurns = 0; // 跳走后又自己翻了几页：翻够 3 页就当已经接着读下去了，不再提示返回
+  final _history = ReaderJumpHistory();
+  ReaderLocation? get _back => _history.previous;
   bool _showBackBanner = false;
   Timer? _backBannerTimer;
   String? _bookTitle;
@@ -548,6 +548,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     final key = e.logicalKey;
     final shift = HardwareKeyboard.instance.isShiftPressed;
+    final command = HardwareKeyboard.instance.isMetaPressed;
+    final alt = HardwareKeyboard.instance.isAltPressed;
+    if ((command && (key == LogicalKeyboardKey.bracketLeft || key == LogicalKeyboardKey.bracketRight)) ||
+        (alt && (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight))) {
+      if (e is KeyDownEvent) _moveHistory(forward: key == LogicalKeyboardKey.bracketRight || key == LogicalKeyboardKey.arrowRight);
+      return KeyEventResult.handled;
+    }
     final scroll = mode == 0;
     if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.pageDown || (key == LogicalKeyboardKey.space && !shift)) {
       _autoScroll.pauseByUser();
@@ -562,9 +569,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _autoScroll.pauseByUser();
       scroll ? _nav.scrollBy?.call(-80) : _nav.prev?.call();
     } else if (key == LogicalKeyboardKey.bracketRight && next != null) {
-      _go(next.cid);
+      _jump(next.cid);
     } else if (key == LogicalKeyboardKey.bracketLeft && prev != null) {
-      _go(prev.cid);
+      _jump(prev.cid);
     } else if (key == LogicalKeyboardKey.escape) {
       _bar ? _toggleBar() : _leaveReader();
     } else {
@@ -611,7 +618,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// 跳到某章的某个位置。[offset] 默认章首；往前翻章时传 [kToEnd]，落在上一章的最后一页。
   /// 手动切章会停掉朗读（[keepTts] 是朗读自己读完一章后的自动续读）；往后翻时把离开的这章标为已读。
   /// [lead] 和 [seamless] 是从正文翻进相邻章节时用的：画面已经翻到位了，不再放换章动画。
-  void _go(String cid, {int offset = 0, bool keepTts = false, bool keepAutoScroll = false, int lead = 0, bool seamless = false}) {
+  void _go(String cid, {int offset = 0, bool keepTts = false, bool keepAutoScroll = false, int lead = 0, bool seamless = false, bool browsing = false, bool keepMenu = false}) {
     if (cid == _cid && offset == _offset) return;
     if (cid != _cid && ref.read(readerPrefsProvider).chapterToast) {
       final t = _chapterById(cid)?.title;
@@ -626,7 +633,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _autoScroll.pauseByUser();
     }
     final next = _nextChapter;
-    final forward = next != null && cid == next.cid;
+    final forward = !browsing && next != null && cid == next.cid;
     final leavingLocked = ref.read(chapterProvider((widget.aid, _cid))).value?.locked == true;
     // 往后翻出了这一卷、这卷刚好读完：换过去之后弹庆祝卡片
     final finished = forward && !leavingLocked && Volumes.indexOf(widget.aid, cid) != Volumes.indexOf(widget.aid, _cid) ? _justFinished() : null;
@@ -644,7 +651,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _initial = offset;
       _shown = null;
       _epoch++;
-      _bar = false;
+      if (!keepMenu) _bar = false;
     });
   }
 
@@ -718,11 +725,20 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     ReadState.mark(widget.aid, _cid, len);
   }
 
-  void _markBack() {
+  void _jump(String cid, {int offset = 0}) {
+    if (cid == _cid && offset == _offset) return;
+    _markBack();
+    _go(cid, offset: offset, browsing: true);
+  }
+
+  ReaderLocation get _location {
     final len = ref.read(chapterProvider((widget.aid, _cid))).value?.text.length ?? 0;
     final label = ref.read(readerPrefsProvider).mode == 0 ? '${len == 0 ? 0 : (_offset * 100 ~/ len).clamp(0, 100)}%' : '第 ${_nav.page.value.$1 + 1} 页';
-    _back = (cid: _cid, offset: _offset, title: _chapterTitle, label: label);
-    _backTurns = 0;
+    return (cid: _cid, offset: _offset, title: _chapterById(_cid)?.title ?? _chapterTitle, label: label);
+  }
+
+  void _markBack() {
+    _history.record(_location);
     _backBannerTimer?.cancel();
     _showBackBanner = true;
     _backBannerTimer = Timer(const Duration(seconds: 5), () {
@@ -730,28 +746,22 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     });
   }
 
-  /// 回到记下的位置，同时把现在的位置记成新的「返回」点
-  void _returnBack() {
-    final b = _back;
-    if (b == null) return;
+  void _returnBack() => _moveHistory(forward: false);
+
+  void _moveHistory({required bool forward}) {
+    final target = _history.move(_location, forward: forward);
+    if (target == null) return;
     _backBannerTimer?.cancel();
     _showBackBanner = false;
-    _markBack();
-    if (b.cid != _cid) {
-      _go(b.cid, offset: b.offset);
+    _beginScrub();
+    if (target.cid == _cid && target.offset == _offset) {
+      setState(() {});
       return;
     }
-    ReadingProgress.save(widget.aid, _cid, b.offset);
-    _beginScrub(); // 重新定位触发的保存进度不收起菜单、不算翻页
-    setState(() {
-      _initial = b.offset;
-      _shown = null;
-      _epoch++;
-    });
+    _go(target.cid, offset: target.offset, browsing: true, keepMenu: true);
   }
 
   void _saveOffset(int offset) {
-    if (_back != null && !_scrubbing && offset != _offset && ++_backTurns >= 3) _back = null;
     // 翻了页（点、滑、音量键）就收起菜单；拖底部进度条跳页、朗读/自动阅读跟着翻页时不收
     if (_bar && !_scrubbing && !_tts.isFollowing && !_autoScroll.isStepping && offset != _offset) {
       setState(() => _bar = false);
@@ -1576,7 +1586,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                       child: _back == null
                                                           ? const SizedBox.shrink()
                                                           : ConstrainedBox(
-                                                              constraints: const BoxConstraints(maxWidth: 220),
+                                                              constraints: BoxConstraints(maxWidth: (MediaQuery.sizeOf(context).width * 0.4).clamp(80, 220).toDouble()),
                                                               child: TextButton.icon(
                                                                 style: TextButton.styleFrom(foregroundColor: palette.fg, visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 10), side: BorderSide(color: palette.fg.withValues(alpha: 0.25))),
                                                                 onPressed: _returnBack,
@@ -1585,6 +1595,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                               ),
                                                             ),
                                                     ),
+                                                    if (_history.next != null && slide == null)
+                                                      IconButton(
+                                                        tooltip: hz(context, '前进到下一处'),
+                                                        icon: const Icon(Icons.redo_rounded),
+                                                        onPressed: () => _moveHistory(forward: true),
+                                                      ),
                                                   ],
                                                 ),
                                               ),
@@ -1598,8 +1614,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                     onPressed: prev == null
                                                         ? null
                                                         : () {
-                                                            _markBack();
-                                                            _go(prev.cid);
+                                                            _jump(prev.cid);
                                                           },
                                                   ),
                                                   Expanded(
@@ -1630,8 +1645,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                     onPressed: next == null
                                                         ? null
                                                         : () {
-                                                            _markBack();
-                                                            _go(next.cid);
+                                                            _jump(next.cid);
                                                           },
                                                   ),
                                                 ],
@@ -1838,16 +1852,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       resolveBookmarkPage: (ctx, b) => bookmarkPage(ref, ctx, b.aid, b.cid, b.chapter, b.offset, panel: panel, panelActive: () => mounted && panel == _bookmarkPanel),
       onSelectChapter: (cid) {
         if (cid == _cid) return;
-        _markBack();
-        _go(cid);
+        _jump(cid);
       },
       onSelectBookmark: (b) {
-        _markBack();
-        _go(b.cid, offset: b.offset);
+        _jump(b.cid, offset: b.offset);
       },
       onSelectHighlight: (h) {
-        _markBack();
-        _go(h.cid, offset: h.start);
+        _jump(h.cid, offset: h.start);
       },
       onEditHighlight: _editHighlight,
       onEditNote: _editNote,
@@ -1934,8 +1945,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _setUi();
       return;
     }
-    _markBack();
-    _go(hit.cid, offset: hit.offset);
+    _jump(hit.cid, offset: hit.offset);
   }
 
   Future<void> _openCharactersPage() async {
