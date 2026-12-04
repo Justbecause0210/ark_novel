@@ -699,10 +699,10 @@ class _PullBookmarkState extends State<PullBookmark> with SingleTickerProviderSt
     if (!was && next >= _threshold) HapticFeedback.mediumImpact();
   }
 
-  void _release() {
+  void _release({bool commit = true}) {
     final cur = _pull.value;
     if (cur <= 0) return;
-    if (cur >= _threshold) widget.onPull?.call();
+    if (commit && cur >= _threshold) widget.onPull?.call();
     final start = _shown;
     _pull.value = 0;
     final gen = ++_springGen;
@@ -784,15 +784,19 @@ class _PullBookmarkState extends State<PullBookmark> with SingleTickerProviderSt
         );
       },
     );
-    return widget.drag
+    // Flutter 对已经识别的拖动在系统取消时也会派发结束回调。先收回提示，避免结束回调切换书签。
+    return Listener(
+      onPointerCancel: (_) => _release(commit: false),
+      child: widget.drag
         ? GestureDetector(
             supportedDevices: const {PointerDeviceKind.touch, PointerDeviceKind.stylus, PointerDeviceKind.invertedStylus}, // 鼠标拖动留给选字，触控板双指留给翻页
             onVerticalDragUpdate: (d) => _update(_pull.value + d.delta.dy),
             onVerticalDragEnd: (_) => _release(),
-            onVerticalDragCancel: _release,
+            onVerticalDragCancel: () => _release(commit: false),
             child: body,
           )
-        : NotificationListener<ScrollNotification>(onNotification: _onScroll, child: body);
+        : NotificationListener<ScrollNotification>(onNotification: _onScroll, child: body),
+    );
   }
 }
 

@@ -1,10 +1,9 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart' as material show Text;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/gestures.dart' show PointerDeviceKind;
+import 'package:flutter/gestures.dart' show GestureArenaEntry, GestureArenaMember, GestureBinding, GestureDisposition, PointerDeviceKind, kPrimaryButton;
 import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show HapticFeedback;
@@ -326,9 +325,8 @@ Widget chapterHeading(String title, TextStyle body, double width, {double? heigh
   );
 }
 
-/// 点击检测：用原始指针事件，不进手势竞技场，所以不会被 [SelectionArea] 或翻页手势吞掉。
+/// 阅读点击：抬手确认翻页时消费这一次点击，避免 [SelectionArea] 把连点翻页当成双击选词。
 /// 按下后移动不到 14 像素、300 毫秒内抬起算一次点击；按下时已有选中文字则这次点击只用来取消选择。
-/// 点击翻了页之后的一小会儿，正文不接收触摸：连点翻页时第二下不会被选字组件当成双击选词。
 class TapDetector extends StatefulWidget {
   const TapDetector({super.key, required this.child, required this.onTap, this.hasSelection});
 
@@ -344,16 +342,33 @@ class TapDetector extends StatefulWidget {
 
 bool _retryTap = false;
 
-class _TapDetectorState extends State<TapDetector> {
-  Offset? _down;
-  DateTime _at = DateTime.now();
-  bool _ignore = false;
-  bool _turning = false;
-  Timer? _turned;
+class _TapDetectorState extends State<TapDetector> implements GestureArenaMember {
+  int? _pointer;
+  Offset _down = Offset.zero;
+  Duration _at = Duration.zero;
+  GestureArenaEntry? _entry;
+
+  void _finish({bool turned = false}) {
+    final entry = _entry;
+    _entry = null;
+    _pointer = null;
+    entry?.resolve(turned ? GestureDisposition.accepted : GestureDisposition.rejected);
+  }
+
+  @override
+  void acceptGesture(int pointer) {}
+
+  @override
+  void rejectGesture(int pointer) {
+    if (pointer == _pointer) {
+      _entry = null;
+      _pointer = null;
+    }
+  }
 
   @override
   void dispose() {
-    _turned?.cancel();
+    _finish();
     super.dispose();
   }
 
@@ -361,34 +376,33 @@ class _TapDetectorState extends State<TapDetector> {
   Widget build(BuildContext context) => Listener(
     behavior: HitTestBehavior.translucent,
     onPointerDown: (e) {
-      _retryTap = false;
-      _down = e.position;
-      _at = DateTime.now();
-      _ignore = widget.hasSelection?.call() ?? false;
-    },
-    onPointerMove: (e) {
-      if (_down != null && (e.position - _down!).distance > 14) _down = null;
-    },
-    onPointerCancel: (_) {
-      _retryTap = false;
-      _down = null;
-    },
-    onPointerUp: (e) {
-      final d = _down;
-      _down = null;
-      if (_retryTap) {
-        _retryTap = false;
+      if (_pointer != null) {
+        _finish();
         return;
       }
-      if (d == null || _ignore || DateTime.now().difference(_at) > const Duration(milliseconds: 300)) return;
-      final box = context.findRenderObject() as RenderBox;
-      if (!widget.onTap(box.globalToLocal(e.position), box.size, e.position)) return;
-      setState(() => _turning = true);
-      _turned?.cancel();
-      // 比系统双击的判定时间（300 毫秒）长一点
-      _turned = Timer(const Duration(milliseconds: 350), () => setState(() => _turning = false));
+      if (e.buttons != kPrimaryButton || (widget.hasSelection?.call() ?? false)) return;
+      _retryTap = false;
+      _pointer = e.pointer;
+      _down = e.position;
+      _at = e.timeStamp;
+      _entry = GestureBinding.instance.gestureArena.add(e.pointer, this);
     },
-    child: IgnorePointer(ignoring: _turning, child: widget.child),
+    onPointerMove: (e) {
+      if (e.pointer == _pointer && (e.buttons != kPrimaryButton || (e.position - _down).distance > 14)) _finish();
+    },
+    onPointerCancel: (e) {
+      if (e.pointer == _pointer) _finish();
+    },
+    onPointerUp: (e) {
+      if (e.pointer != _pointer) return;
+      if (_retryTap || e.timeStamp - _at > const Duration(milliseconds: 300)) {
+        _finish();
+        return;
+      }
+      final box = context.findRenderObject() as RenderBox;
+      _finish(turned: widget.onTap(box.globalToLocal(e.position), box.size, e.position));
+    },
+    child: widget.child,
   );
 }
 

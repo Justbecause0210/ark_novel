@@ -152,6 +152,7 @@ class _PagedBodyState extends State<PagedBody> {
   List<int> _starts = const [0];
   Object? _sig;
   int _page = 0;
+  int _settledPage = 0;
   int _cur = 0; // 当前页开头的字符偏移
   // 重新分页时按它定位：打开时的位置，之后是用户翻到的页的开头。重新分页只会落到包含它的那页，
   // 不改它，所以来回改字号、转屏不会每次往前吸附一点、越漂越远
@@ -167,6 +168,7 @@ class _PagedBodyState extends State<PagedBody> {
   int _base = 0; // 滑动翻页时 PageView 的第 0 项是不是上一章（是的话为 1）
   bool _peekScheduled = false;
   bool _scrolling = false;
+  bool _restoringPage = false;
 
   void _followOffset(int f) {
     if (!mounted || _total == 0) return;
@@ -369,17 +371,22 @@ class _PagedBodyState extends State<PagedBody> {
     });
   }
 
-  void _changed(int page) {
-    if (page < 0) return _land(-1);
-    if (page >= _units) return _land(1);
+  void _showPage(int page) {
     _page = page;
     _publish();
+    _prefetch();
+  }
+
+  // 页码随拖动更新，阅读位置和已读标记只在停稳后提交。
+  void _settlePage(int page) {
+    if (page < 0) return _land(-1);
+    if (page >= _units) return _land(1);
+    if (page == _settledPage) return;
+    _settledPage = page;
     _cur = _offsetOf(page);
     _anchor = _cur;
     widget.onOffset(_cur);
-    if (page >= _units - 1) widget.onEnd();
-    _prefetch();
-    if (widget.curl || !_scrolling) _schedulePeek();
+    if (page == _units - 1) widget.onEnd();
   }
 
   /// 本章和相邻章节的卷封面（只在双页时有）提前解码
@@ -605,6 +612,18 @@ class _PagedBodyState extends State<PagedBody> {
     if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
   }
 
+  void _cancelPageDrag(PointerCancelEvent _) {
+    if (_dragFrom == null) return;
+    _overscroll = 0;
+    // jumpToPage 先结束原拖动，期间可能正好露出整页邻章。
+    _restoringPage = true;
+    try {
+      _controller?.jumpToPage(_settledPage + _base);
+    } finally {
+      _restoringPage = false;
+    }
+  }
+
   void _step(int delta) {
     if (!mounted || (widget.nav != null && !identical(widget.nav?._owner, this))) return;
     widget.curl ? (delta > 0 ? _curl.next() : _curl.prev()) : _slide(delta);
@@ -644,7 +663,7 @@ class _PagedBodyState extends State<PagedBody> {
           _meCache = null;
           _peekLayout.clear();
           _dropController();
-          _page = _pageOf(keep);
+          _page = _settledPage = _pageOf(keep);
           _cur = _offsetOf(_page);
           // 往回翻进来（落在最后一页）：把实际那页的位置报给阅读页，之后按这页定位。
           // 其他情况不报：进度留着原来的位置（页中间也行），换了版面还能回到同一处
@@ -656,7 +675,7 @@ class _PagedBodyState extends State<PagedBody> {
             if (!mounted) return;
             if (report && _cur != widget.startOffset) widget.onOffset(_cur);
             // 往回翻落在上一章最后一页不算读完
-            if (_page >= _units - 1 && widget.startOffset < kToEnd && !widget.arrivedBack) widget.onEnd();
+            if (_settledPage >= _units - 1 && widget.startOffset < kToEnd && !widget.arrivedBack) widget.onEnd();
             _prefetch();
           });
         }
@@ -700,7 +719,11 @@ class _PagedBodyState extends State<PagedBody> {
             ),
             cacheInvalidator: widget.status,
             pageBuilder: (context, i, live) => _pageContent(context, i, live, pad),
-            onIndexChanged: _changed,
+            onIndexChanged: (page) {
+              if (page >= 0 && page < _units) _showPage(page);
+              _settlePage(page);
+              _schedulePeek();
+            },
             onReachStart: _reachStart,
             onReachEnd: _reachEnd,
             onUserDragStart: widget.onUserInteract,
@@ -712,26 +735,27 @@ class _PagedBodyState extends State<PagedBody> {
             _dropController();
           }
           _controller ??= PageController(initialPage: _page + _base);
-          pages = NotificationListener<ScrollNotification>(
+          final pageView = NotificationListener<ScrollNotification>(
             onNotification: (n) {
               if (n is ScrollStartNotification) {
                 _scrolling = true;
+                _overscroll = 0;
                 _dragFrom = n.dragDetails == null ? null : _controller?.page;
                 if (n.dragDetails != null) widget.onUserInteract?.call();
               }
               // 第一页往前滑、最后一页往后滑：松手后切到上一章 / 下一章
-              if (n is OverscrollNotification) _overscroll = n.overscroll;
+              if (n is ScrollUpdateNotification) _overscroll = 0;
+              if (n is OverscrollNotification && n.dragDetails != null) _overscroll = n.overscroll;
               if (n is ScrollEndNotification) {
                 _scrolling = false;
                 _dragFrom = null;
                 final at = _controller?.page ?? 0;
                 final unit = at.round() - _base;
                 // 只认停稳的时候：手指按住正在滑的页面也会发结束通知
-                if ((at - at.round()).abs() < 0.01 && (unit < 0 || unit >= _units)) {
-                  _land(unit < 0 ? -1 : 1);
-                } else {
-                  if (_overscroll > 0) _reachEnd();
-                  if (_overscroll < 0) _reachStart();
+                if (!_restoringPage && (at - at.round()).abs() * n.metrics.viewportDimension <= 1 / n.metrics.devicePixelRatio) {
+                  _settlePage(unit);
+                  if (n.dragDetails != null && unit == _units - 1 && _overscroll > 0) _reachEnd();
+                  if (n.dragDetails != null && unit == 0 && _overscroll < 0) _reachStart();
                 }
                 _overscroll = 0;
                 _schedulePeek();
@@ -747,11 +771,12 @@ class _PagedBodyState extends State<PagedBody> {
               itemCount: _base + _units + (_canTurnNext ? 1 : 0),
               // 划到相邻章节那一屏时这里先不管，等停稳了才换章（见上面）
               onPageChanged: (i) {
-                if (i - _base >= 0 && i - _base < _units) _changed(i - _base);
+                if (i - _base >= 0 && i - _base < _units) _showPage(i - _base);
               },
               itemBuilder: (context, i) => _pageContent(context, i - _base, true, pad),
             ),
           );
+          pages = Listener(onPointerCancel: _cancelPageDrag, child: pageView);
         }
         return TapDetector(
           hasSelection: widget.hasSelection,
