@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 set -eu
 
-platforms=android,macos,windows
-files=$(git diff --name-only "$1...$2")
-# 清单中的依赖、资源、字体等改动影响三端；发版机器人只改 version 时沿用快速路径。
-if ! grep -Fxq -e pubspec.lock -e .github/workflows/check.yml -e .github/scripts/pr-platforms.sh <<<"$files" &&
-    git diff --quiet -I '^version:' "$1...$2" -- pubspec.yaml; then
-  platforms=
-  grep -qE '^(lib|assets|android)/' <<<"$files" && platforms+=android,
-  grep -q '^macos/' <<<"$files" && platforms+=macos,
-  grep -q '^windows/' <<<"$files" && platforms+=windows,
-  # 改动涉及平台适配、网络适配器、安全存储、字体、TTS 或导出文件流时，同步触发桌面端编译守卫
-  if grep -qE '^lib/next/(net_|session\.dart|web_fetch\.dart|security\.dart|fonts\.dart|export_book\.dart|reader/reader_tts\.dart|pages/login_webview_page\.dart$)' <<<"$files"; then
-    [[ "$platforms" == *macos* ]] || platforms+=macos,
-    [[ "$platforms" == *windows* ]] || platforms+=windows,
-  fi
-fi
+# 关闭重命名折叠，让移出平台目录的文件也参与判断。NUL 分隔支持任意文件名。
+paths=$(mktemp)
+trap 'rm -f "$paths"' EXIT
+git diff --no-renames --name-only -z "$1...$2" > "$paths"
+android=false
+macos=false
+windows=false
+while IFS= read -r -d '' path; do
+  case "$path" in
+    pubspec.yaml|pubspec.lock|.github/workflows/check.yml|.github/scripts/*)
+      android=true; macos=true; windows=true ;;
+    lib/next/net_*|lib/next/session.dart|lib/next/web_fetch.dart|lib/next/security.dart|lib/next/fonts.dart|lib/next/export_book.dart|lib/next/reader/reader_tts.dart|lib/next/pages/login_webview_page.dart)
+      android=true; macos=true; windows=true ;;
+    lib/*|assets/*|android/*) android=true ;;
+    macos/*) macos=true ;;
+    windows/*) windows=true ;;
+  esac
+done < "$paths"
+platforms=
+if "$android"; then platforms+=android,; fi
+if "$macos"; then platforms+=macos,; fi
+if "$windows"; then platforms+=windows,; fi
 echo "${platforms%,}"
