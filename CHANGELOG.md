@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.11.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.10.0...ark_novel-v1.11.0) (2026-12-04)
+
+
+### Features
+
+* 在书架上通过单本菜单改名、分类和更换首卷封面 ([9a59034](https://github.com/chenshi221/ark_novel/commit/9a5903446848baeef3f1fd8317fde27d7fae5f29))
+* 在宽屏左侧查看目录和人物并保留阅读位置 ([d1a6a94](https://github.com/chenshi221/ark_novel/commit/d1a6a9473fa8c8e570a187a424db1ffeb74b2578))
+* 在阅读器中沿跳转历史逐步后退和前进 ([35f6525](https://github.com/chenshi221/ark_novel/commit/35f65255695f9f237034b726e075c35f61f781f0))
+* 拖动阅读进度条时预览目标段落 ([93b6a10](https://github.com/chenshi221/ark_novel/commit/93b6a101e10ff381557a486ea9930f4ebc6acfd1))
+* 直接从分卷页编辑当前卷的封面 ([7179901](https://github.com/chenshi221/ark_novel/commit/71799010bd669eaba75532148a91a2077b5cba8b))
+* 跨设备同步人物和高亮备注的编辑与删除 ([d7e67f9](https://github.com/chenshi221/ark_novel/commit/d7e67f9d6372cc13104a849c571d5980f91d671c))
+
+
+### Bug Fixes
+
+* 分卷目录加载失败时可以重试 ([9dee1fb](https://github.com/chenshi221/ark_novel/commit/9dee1fb45993aacd104c5d4f0c3a9e87a0b3c68f))
+* 登录后继续搜索之前输入的关键词 ([2bd2621](https://github.com/chenshi221/ark_novel/commit/2bd262111a6c23290ca8edea959069a23d17bc8d))
+* 翻页和下拉书签被打断时保留原来的阅读状态 ([d15999f](https://github.com/chenshi221/ark_novel/commit/d15999f8539c7f0e7214d77a9a82137dfe716205))
+* 章节目录按实际设置提示左右滑动操作 ([b82f44a](https://github.com/chenshi221/ark_novel/commit/b82f44a28cf453ac4edf08dcc499261a88a2fb12))
+
 ## [1.10.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.9.2...ark_novel-v1.10.0) (2026-12-01)
 
 
