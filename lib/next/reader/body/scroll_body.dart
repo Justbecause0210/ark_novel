@@ -160,7 +160,7 @@ class _ScrollBodyState extends State<ScrollBody> {
     return null;
   }
 
-  void _jumpToOffset(int offset, {bool animate = false, int hopsLeft = 3, int? token}) {
+  void _jumpToOffset(int offset, {bool animate = false, int hopsLeft = 3, int? token, double? firstGuess}) {
     if (!mounted || !_controller.hasClients) return;
     final tok = token ?? ++_restoreToken;
     final pos = _controller.position;
@@ -188,7 +188,7 @@ class _ScrollBodyState extends State<ScrollBody> {
     final frac = (target / widget.chapter.text.length).clamp(0.0, 1.0);
     final double guess;
     if (hopsLeft == 3) {
-      guess = (frac * max).clamp(0.0, max);
+      guess = (firstGuess ?? frac * max).clamp(0.0, max);
     } else {
       // 已挂载块在目标前/后时，按当前视口步长继续逼近目标块
       var minStart = widget.chapter.text.length;
@@ -268,10 +268,33 @@ class _ScrollBodyState extends State<ScrollBody> {
 
   bool get _ownsNav => mounted && (widget.nav == null || identical(widget.nav?._owner, this));
 
+  // 百分比定位沿用滚动范围；把正文段映射到字符，预览和松手共用同一个落点。
+  int? _scrubTextOffset(double fraction) {
+    if (!_ownsNav || !_controller.hasClients || !_controller.position.hasContentDimensions || !widget.chapter.hasBodyText) return null;
+    final pos = _controller.position;
+    final target = fraction * pos.maxScrollExtent;
+    final imageSliver = _imageSliver;
+    final textExtent = imageSliver?.geometry != null ? imageSliver!.constraints.precedingScrollExtent : pos.maxScrollExtent + pos.viewportDimension;
+    if (target >= textExtent || textExtent <= 0) return null;
+    return (target / textExtent * widget.chapter.text.length).floor().clamp(0, widget.chapter.text.length - 1);
+  }
+
   void _bindNav() => widget.nav?.bind(this,
     next: () => _page(1), prev: () => _page(-1), scrollBy: _nudge, autoScrollStep: _autoStep, reportAutoOffset: _reportAutoOffset,
+    previewOffset: _scrubTextOffset,
+    scrollFraction: () {
+      if (!_ownsNav || !_controller.hasClients || !_controller.position.hasContentDimensions) return null;
+      final pos = _controller.position;
+      return pos.maxScrollExtent <= 0 ? 0 : (pos.pixels / pos.maxScrollExtent).clamp(0.0, 1.0);
+    },
     toFraction: (f) {
-      if (_ownsNav && _controller.hasClients) _controller.jumpTo(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
+      if (!_ownsNav || !_controller.hasClients) return;
+      final target = _scrubTextOffset(f);
+      if (target != null && f > 0 && f < 1) {
+        _jumpToOffset(target, firstGuess: f * _controller.position.maxScrollExtent);
+      } else {
+        _controller.jumpTo(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
+      }
     },
   );
 

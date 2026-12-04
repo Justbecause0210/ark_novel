@@ -188,7 +188,8 @@ class _PagedBodyState extends State<PagedBody> {
     if (hl != null) _followOffset(hl.$1);
   }
 
-  void _bindNav() => widget.nav?.bind(this, next: () => _step(1), prev: () => _step(-1), toPage: _jump);
+  void _bindNav() => widget.nav?.bind(this, next: () => _step(1), prev: () => _step(-1), toPage: _jump,
+    previewOffset: (page) => _offsetOf(page.round()));
 
   @override
   void initState() {

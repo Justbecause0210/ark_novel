@@ -1549,19 +1549,22 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                         builder: (context, slide, _) {
                                           final paged = prefs.mode != 0;
                                           final c = content.value!;
-                                          final len = c.text.length;
-                                          final imgs = c.images.length;
                                           final total = paged ? pg.$2 : 100;
-                                          final cur = paged
-                                              ? pg.$1
-                                              : (len > 0
-                                                    ? (_pos.value * 100 ~/ len).clamp(0, 100)
-                                                    : (imgs > 1 && _pos.value > 0 ? ((_pos.value - 1) * 100 ~/ (imgs - 1)).clamp(0, 100) : 0));
+                                          final sliderMax = paged ? total - 1 : 100;
+                                          final cur = paged ? pg.$1.toDouble() : 100 * (_nav.scrollFraction?.call() ?? 0.0);
                                           final shown = (slide ?? cur.toDouble()).round();
                                           final label = paged ? '${shown + 1} / $total' : '$shown%';
+                                          final targetOffset = slide == null ? null : _nav.previewOffset?.call(paged ? shown.toDouble() : slide / 100);
+                                          final excerpt = targetOffset == null ? '' : c.excerptAt(targetOffset);
                                           return Column(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
+                                              if (excerpt.isNotEmpty)
+                                                Padding(
+                                                  key: const ValueKey('reader_scrub_preview'),
+                                                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+                                                  child: Text(excerpt, maxLines: 2, overflow: TextOverflow.ellipsis, style: appTheme.textTheme.bodyMedium?.copyWith(color: palette.fg)),
+                                                ),
                                               Padding(
                                                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
                                                 child: Row(
@@ -1621,18 +1624,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                     child: total > 1
                                                         ? SliderTheme(
                                                             data: _menuSlider(context, accent, palette),
-                                                            child: Slider(
-                                                              min: 0,
-                                                              max: (total - 1).toDouble(),
-                                                              divisions: paged ? total - 1 : null,
-                                                              value: (slide ?? cur.toDouble()).clamp(0, total - 1).toDouble(),
-                                                              onChanged: (v) => _slide.value = v,
-                                                              onChangeEnd: (v) {
-                                                                _slide.value = null;
-                                                                _markBack();
-                                                                _beginScrub(); // 跳页（含仿真翻页动画完成时）触发的保存进度不收起菜单
-                                                                paged ? _nav.toPage?.call(v.round()) : _nav.toFraction?.call(v / 100);
-                                                              },
+                                                            child: Listener(
+                                                              onPointerCancel: (_) => _slide.value = null,
+                                                              child: Slider(
+                                                                min: 0,
+                                                                max: sliderMax.toDouble(),
+                                                                divisions: paged ? total - 1 : null,
+                                                                value: (slide ?? cur.toDouble()).clamp(0, sliderMax).toDouble(),
+                                                                onChanged: (v) => _slide.value = v,
+                                                                onChangeEnd: (v) {
+                                                                  if (_slide.value == null) return;
+                                                                  _slide.value = null;
+                                                                  if (paged ? v.round() == pg.$1 : (v - cur).abs() < 0.0001) return;
+                                                                  _markBack();
+                                                                  _beginScrub(); // 跳页（含仿真翻页动画完成时）触发的保存进度不收起菜单
+                                                                  paged ? _nav.toPage?.call(v.round()) : _nav.toFraction?.call(v / 100);
+                                                                },
+                                                              ),
                                                             ),
                                                           )
                                                         : const SizedBox(height: 48),

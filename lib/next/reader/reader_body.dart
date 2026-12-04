@@ -39,6 +39,16 @@ class Chapter {
   final List<String> images;
   final List<Mark> marks;
 
+  /// 只截取目标附近的文字，拖动长章节时避免复制整章。插图页仅显示原有页码。
+  String excerptAt(int offset) {
+    if (!hasBodyText || offset < 0 || offset >= text.length) return '';
+    var start = offset;
+    if (start > 0 && (text.codeUnitAt(start) & 0xfc00) == 0xdc00) start--;
+    var end = math.min(start + 120, text.length);
+    if (end < text.length && (text.codeUnitAt(end) & 0xfc00) == 0xdc00) end--;
+    return text.substring(start, end).trim().replaceAll(RegExp(r'\s+'), ' ');
+  }
+
   /// 受限书取不到正文，[text] 只是一句说明
   final bool locked;
 }
@@ -113,7 +123,8 @@ class ReaderNav {
   Object? _owner;
 
   void bind(Object owner, {VoidCallback? next, VoidCallback? prev, void Function(double)? scrollBy,
-    bool? Function(double)? autoScrollStep, VoidCallback? reportAutoOffset, void Function(int)? toPage, void Function(double)? toFraction}) {
+    bool? Function(double)? autoScrollStep, VoidCallback? reportAutoOffset, void Function(int)? toPage, void Function(double)? toFraction,
+    int? Function(double)? previewOffset, double? Function()? scrollFraction}) {
     _owner = owner;
     this.next = next;
     this.prev = prev;
@@ -122,6 +133,8 @@ class ReaderNav {
     this.reportAutoOffset = reportAutoOffset;
     this.toPage = toPage;
     this.toFraction = toFraction;
+    this.previewOffset = previewOffset;
+    this.scrollFraction = scrollFraction;
   }
 
   void unbind(Object owner) {
@@ -146,6 +159,10 @@ class ReaderNav {
   /// 翻页模式跳到第几屏；滚动模式跳到本章的某个比例（0~1）
   void Function(int)? toPage;
   void Function(double)? toFraction;
+
+  /// 只读定位。分页传屏号，滚动传本章比例；图片等没有正文的位置可返回 null。
+  int? Function(double)? previewOffset;
+  double? Function()? scrollFraction;
 }
 
 final _hlColorCache = <(int, bool), Color>{};
