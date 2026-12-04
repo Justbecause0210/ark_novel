@@ -63,7 +63,7 @@ void applyOrientation(int v) => SystemChrome.setPreferredOrientations(switch (v)
 
 /// 阅读器的外观和翻页方式。
 class ReaderPrefs {
-  const ReaderPrefs({this.fontSize = 18, this.lineHeight = 1.8, this.letterSpacing = 0, this.paragraphSpacing = 0, this.theme = 5, this.mode = 3, this.ttsRate = 0.5, this.margin = 22, this.font = 1, this.ttsPitch = 1.0, this.ttsVoice = '', this.ttsHighlight = true, this.ttsAutoNext = true, this.dual = true, this.dim = 0, this.volumeKeys = true, this.tapZone = 0, this.tapInvert = 0, this.keepScreenOn = true, this.fullscreen = true, this.showStatus = true, this.skipRead = false, this.chapterToast = false, this.warm = 0, this.grayscale = false, this.invert = false, this.customBrightness = false, this.brightness = 0.5, this.volumeInvert = false, this.pageAnim = true, this.prefetch = 2, this.prefetchWifi = false, this.prefetchBook = false, this.hant = false, this.autoScrollSpeed = 60, this.autoTurnSeconds = 8, this.bgTexture = 0, this.bgImageOpacity = 0.35, this.headerLeft = 1, this.headerRight = 0, this.footerLeft = 3, this.footerRight = 4});
+  const ReaderPrefs({this.fontSize = 18, this.lineHeight = 1.8, this.letterSpacing = 0, this.paragraphSpacing = 0, this.theme = 5, this.mode = 3, this.ttsRate = 0.5, this.margin = 22, this.font = 1, this.ttsPitch = 1.0, this.ttsVoice = '', this.ttsHighlight = true, this.ttsAutoNext = true, this.dual = true, this.wideSidebar = false, this.dim = 0, this.volumeKeys = true, this.tapZone = 0, this.tapInvert = 0, this.keepScreenOn = true, this.fullscreen = true, this.showStatus = true, this.skipRead = false, this.chapterToast = false, this.warm = 0, this.grayscale = false, this.invert = false, this.customBrightness = false, this.brightness = 0.5, this.volumeInvert = false, this.pageAnim = true, this.prefetch = 2, this.prefetchWifi = false, this.prefetchBook = false, this.hant = false, this.autoScrollSpeed = 60, this.autoTurnSeconds = 8, this.bgTexture = 0, this.bgImageOpacity = 0.35, this.headerLeft = 1, this.headerRight = 0, this.footerLeft = 3, this.footerRight = 4});
 
   final double fontSize;
   final double lineHeight;
@@ -103,6 +103,7 @@ class ReaderPrefs {
 
   /// 宽屏（窗口宽度 ≥ 900）时左右翻页模式显示双页
   final bool dual;
+  final bool wideSidebar;
 
   /// 阅读亮度遮罩的不透明度 0~0.7，0 为不遮
   final double dim;
@@ -170,7 +171,7 @@ class ReaderPrefs {
   final int footerLeft;
   final int footerRight;
 
-  ReaderPrefs copyWith({double? fontSize, double? lineHeight, double? letterSpacing, double? paragraphSpacing, int? theme, int? mode, double? ttsRate, double? margin, int? font, double? ttsPitch, String? ttsVoice, bool? ttsHighlight, bool? ttsAutoNext, bool? dual, double? dim, bool? volumeKeys, int? tapZone, int? tapInvert, bool? keepScreenOn, bool? fullscreen, bool? showStatus, bool? skipRead, bool? chapterToast, double? warm, bool? grayscale, bool? invert, bool? customBrightness, double? brightness, bool? volumeInvert, bool? pageAnim, int? prefetch, bool? prefetchWifi, bool? prefetchBook, bool? hant, double? autoScrollSpeed, int? autoTurnSeconds, int? bgTexture, double? bgImageOpacity, int? headerLeft, int? headerRight, int? footerLeft, int? footerRight}) => ReaderPrefs(
+  ReaderPrefs copyWith({double? fontSize, double? lineHeight, double? letterSpacing, double? paragraphSpacing, int? theme, int? mode, double? ttsRate, double? margin, int? font, double? ttsPitch, String? ttsVoice, bool? ttsHighlight, bool? ttsAutoNext, bool? dual, bool? wideSidebar, double? dim, bool? volumeKeys, int? tapZone, int? tapInvert, bool? keepScreenOn, bool? fullscreen, bool? showStatus, bool? skipRead, bool? chapterToast, double? warm, bool? grayscale, bool? invert, bool? customBrightness, double? brightness, bool? volumeInvert, bool? pageAnim, int? prefetch, bool? prefetchWifi, bool? prefetchBook, bool? hant, double? autoScrollSpeed, int? autoTurnSeconds, int? bgTexture, double? bgImageOpacity, int? headerLeft, int? headerRight, int? footerLeft, int? footerRight}) => ReaderPrefs(
     fontSize: fontSize ?? this.fontSize,
     lineHeight: lineHeight ?? this.lineHeight,
     letterSpacing: letterSpacing ?? this.letterSpacing,
@@ -185,6 +186,7 @@ class ReaderPrefs {
     ttsHighlight: ttsHighlight ?? this.ttsHighlight,
     ttsAutoNext: ttsAutoNext ?? this.ttsAutoNext,
     dual: dual ?? this.dual,
+    wideSidebar: wideSidebar ?? this.wideSidebar,
     dim: dim ?? this.dim,
     volumeKeys: volumeKeys ?? this.volumeKeys,
     tapZone: tapZone ?? this.tapZone,
@@ -233,6 +235,7 @@ class ReaderPrefs {
           ttsHighlight == other.ttsHighlight &&
           ttsAutoNext == other.ttsAutoNext &&
           dual == other.dual &&
+          wideSidebar == other.wideSidebar &&
           dim == other.dim &&
           volumeKeys == other.volumeKeys &&
           tapZone == other.tapZone &&
@@ -265,7 +268,7 @@ class ReaderPrefs {
   @override
   int get hashCode => Object.hashAll([
     fontSize, lineHeight, letterSpacing, paragraphSpacing, theme, mode, ttsRate, margin, font, ttsPitch, ttsVoice, ttsHighlight, ttsAutoNext,
-    dual, dim, volumeKeys, tapZone, tapInvert, keepScreenOn, fullscreen, showStatus, skipRead, chapterToast,
+    dual, dim, wideSidebar, volumeKeys, tapZone, tapInvert, keepScreenOn, fullscreen, showStatus, skipRead, chapterToast,
     warm, grayscale, invert, customBrightness, brightness, volumeInvert, pageAnim, prefetch, prefetchWifi, prefetchBook, hant,
     autoScrollSpeed, autoTurnSeconds, bgTexture, bgImageOpacity, headerLeft, headerRight, footerLeft, footerRight,
   ]);
@@ -291,6 +294,7 @@ class ReaderPrefsController extends Notifier<ReaderPrefs> {
       ttsHighlight: (_box.get('r.ttsHighlight') as bool?) ?? true,
       ttsAutoNext: (_box.get('r.ttsAutoNext') as bool?) ?? true,
       dual: (_box.get('r.dual') as bool?) ?? true,
+      wideSidebar: (_box.get('r.wideSidebar') as bool?) ?? false,
       dim: (_box.get('r.dim') as num?)?.toDouble() ?? 0,
       volumeKeys: (_box.get('r.volumeKeys') as bool?) ?? true,
       tapZone: (_box.get('r.tapZone') as int?) ?? 0,
@@ -340,6 +344,7 @@ class ReaderPrefsController extends Notifier<ReaderPrefs> {
     if (prev.ttsHighlight != next.ttsHighlight) diff['r.ttsHighlight'] = next.ttsHighlight;
     if (prev.ttsAutoNext != next.ttsAutoNext) diff['r.ttsAutoNext'] = next.ttsAutoNext;
     if (prev.dual != next.dual) diff['r.dual'] = next.dual;
+    if (prev.wideSidebar != next.wideSidebar) diff['r.wideSidebar'] = next.wideSidebar;
     if (prev.dim != next.dim) diff['r.dim'] = next.dim;
     if (prev.volumeKeys != next.volumeKeys) diff['r.volumeKeys'] = next.volumeKeys;
     if (prev.tapZone != next.tapZone) diff['r.tapZone'] = next.tapZone;

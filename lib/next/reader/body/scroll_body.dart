@@ -97,6 +97,7 @@ class _ScrollBodyState extends State<ScrollBody> {
   Duration? _lastAutoReport;
   bool _reportScheduled = false;
   int _restoreToken = 0;
+  double? _layoutWidth;
 
   void _syncBlocks() {
     final text = widget.chapter.text;
@@ -460,6 +461,20 @@ class _ScrollBodyState extends State<ScrollBody> {
     final hasText = c.hasBodyText;
     final mediaSize = MediaQuery.sizeOf(context);
     final width = mediaSize.width - widget.margin * 2;
+    // 侧栏开合或窗口变宽时，旧像素位置不再对应原段落。先取排版前的字符，再按新版面定位。
+    if (_layoutWidth != null && _layoutWidth != width && _controller.hasClients && _controller.position.pixels > 0) {
+      final anchor = _charAtTop();
+      final token = ++_restoreToken;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_ownsNav || token != _restoreToken) return;
+        if (anchor > c.text.length && c.images.isNotEmpty) {
+          _restoreImage((anchor - c.text.length - 1).clamp(0, c.images.length - 1), token);
+        } else {
+          _jumpToOffset(anchor, token: token);
+        }
+      });
+    }
+    _layoutWidth = width;
     final imgDecodeSize = Size(math.max(1.0, width), math.max(1.0, mediaSize.height));
     final head = hasText ? PaginateCache.headingHeightCached(widget.title, widget.style, width) : 0.0;
     final viewPadding = MediaQuery.viewPaddingOf(context);

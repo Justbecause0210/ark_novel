@@ -13,6 +13,8 @@ import 'package:ark_novel/models/common/wenku8_node.dart';
 import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/bookmarks.dart';
 import 'package:ark_novel/next/cache.dart';
+import 'package:ark_novel/next/characters.dart';
+import 'package:ark_novel/next/rules.dart' show Mark, ReplaceRules;
 import 'package:ark_novel/next/hant.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/pages/novel_page.dart';
@@ -30,7 +32,7 @@ import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart' as material show Text;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show SystemUiOverlayStyle;
+import 'package:flutter/services.dart' show LogicalKeyboardKey, MethodChannel, StandardMessageCodec, SystemUiOverlayStyle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -476,7 +478,54 @@ void main() {
 
   group('ReaderPage 加载态返回、canPop 兜底与深浅主题同步', () {
     // 实际计时跨过一秒时，退出阅读页会异步写 Hive。界面测试用无痕模式，避免磁盘操作悬在已结束测试的 fakeAsync zone 中。
-    setUp(() => Hive.box('session').put('incognito', true));
+    setUp(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMessageHandler(
+        'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle',
+        (_) async => const StandardMessageCodec().encodeMessage([null]),
+      );
+      return Hive.box('session').put('incognito', true);
+    });
+
+    testWidgets('两次主动跳页后可以逐次后退和前进，普通翻页不占历史', (t) async {
+      await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0}));
+      final chapter = Chapter(text: List.generate(600, (i) => '旅行日记第$i段。').join('\n'), images: const [], marks: const []);
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider(('1', '401')).overrideWith((_) async => chapter),
+          novelProvider('1').overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: const MaterialApp(home: ReaderPage(aid: '1', cid: '401')),
+      ));
+      await t.pumpAndSettle();
+      await t.tapAt(t.getCenter(find.byType(PagedBody)));
+      await t.pumpAndSettle();
+      int current() => t.widget<PagedBody>(find.byType(PagedBody)).nav!.page.value.$1;
+      for (final page in [2, 4]) {
+        final slider = t.widget<Slider>(find.byType(Slider));
+        slider.onChanged!(page.toDouble());
+        slider.onChangeEnd!(page.toDouble());
+        await t.pumpAndSettle();
+        expect(current(), page);
+      }
+      await t.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      for (final (key, page) in [(LogicalKeyboardKey.arrowLeft, 2), (LogicalKeyboardKey.arrowLeft, 0), (LogicalKeyboardKey.arrowRight, 2)]) {
+        await t.sendKeyEvent(key);
+        await t.pumpAndSettle();
+        expect(current(), page);
+      }
+      await t.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await t.pumpAndSettle();
+      expect(current(), 3);
+      await t.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await t.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await t.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await t.pumpAndSettle();
+      expect(current(), 0);
+    });
 
     testWidgets('无返回栈冷启动在加载态可点返回直达书架，不抛 GoError，且可轻触唤出顶栏', (t) async {
       final pending = Completer<Chapter>();
@@ -536,6 +585,179 @@ void main() {
       await t.tap(find.byIcon(Icons.arrow_back).first);
       await t.pumpAndSettle();
       expect(find.text('BOOKSHELF_HOME'), findsOneWidget);
+    });
+
+    test('摘取进度预览时保留完整增补字符，遇到插图偏移时仅保留页码', () {
+      final chapter = Chapter(text: '🌙台词\n下一句', marks: const [], images: const ['cover']);
+      expect(chapter.excerptAt(1), '🌙台词 下一句');
+      expect(chapter.excerptAt(chapter.text.length + 1), isEmpty);
+      expect(const Chapter(text: '', images: ['cover'], marks: []).excerptAt(0), isEmpty);
+    });
+
+    for (final (mode, dual) in [(0, false), (1, false), (1, true)]) {
+      testWidgets('拖动进度先预览正文、松手才跳转（mode=$mode, dual=$dual）', (t) async {
+        t.view.physicalSize = Size(dual ? 1200 : 600, 800);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        await t.runAsync(() => Hive.box('session').putAll({'r.mode': mode, 'r.dual': dual, 'r.font': 0}));
+        final text = List.generate(160, (i) => '第$i段的旅行见闻。').join('\n');
+        final chapter = Chapter(text: text, images: const [], marks: const []);
+        await t.pumpWidget(ProviderScope(
+          overrides: [
+            chapterProvider(('1', '301')).overrideWith((_) async => chapter),
+            novelProvider('1').overrideWith((_) => const Stream.empty()),
+            imageStoreProvider.overrideWithValue(_StubImageStore()),
+            sessionProvider.overrideWith(_StubSession.new),
+            nodeProvider.overrideWith(_StubNode.new),
+          ],
+          child: const MaterialApp(home: ReaderPage(aid: '1', cid: '301')),
+        ));
+        await t.pumpAndSettle();
+        await t.tapAt(Offset(dual ? 600 : 300, 400));
+        await t.pumpAndSettle();
+        final slider = t.widget<Slider>(find.byType(Slider));
+        final target = mode == 0 ? 51.0 : (slider.max / 2).roundToDouble();
+        final preview = find.byKey(const ValueKey('reader_scrub_preview'));
+        expect(preview, findsNothing);
+        final scrollNav = mode == 0 ? t.widget<ScrollBody>(find.byType(ScrollBody)).nav! : null;
+        final initialFraction = scrollNav?.scrollFraction?.call();
+        final bounds = t.getRect(find.byType(Slider));
+        final drag = await t.startGesture(bounds.center);
+        await drag.moveBy(Offset(bounds.width / 8, 0));
+        await t.pump();
+        expect(preview, findsOneWidget);
+        await drag.cancel();
+        await t.pumpAndSettle();
+        expect(preview, findsNothing);
+        if (scrollNav != null) expect(scrollNav.scrollFraction!(), initialFraction);
+        if (mode != 0) expect(t.widget<PagedBody>(find.byType(PagedBody)).nav!.page.value.$1, 0);
+        slider.onChanged!(target);
+        await t.pump();
+        expect(preview, findsOneWidget);
+        final sample = t.widget<material.Text>(find.descendant(of: preview, matching: find.byType(material.Text))).data!;
+        expect(sample, contains('旅行见闻'));
+        expect(sample, isNot(contains('第0段')));
+        if (scrollNav != null) expect(scrollNav.scrollFraction!(), initialFraction);
+        if (mode != 0) expect(t.widget<PagedBody>(find.byType(PagedBody)).nav!.page.value.$1, 0);
+        slider.onChangeEnd!(target);
+        await t.pumpAndSettle();
+        expect(preview, findsNothing);
+        if (scrollNav != null) expect(scrollNav.scrollFraction!(), greaterThan(initialFraction!));
+        if (mode != 0) expect(t.widget<PagedBody>(find.byType(PagedBody)).nav!.page.value.$1, target.round());
+      });
+    }
+
+    testWidgets('宽屏人物侧栏显示当前记录，删除后返回目录，正文持续挂载', (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(1080, 760);
+      addTearDown(t.view.reset);
+      await t.runAsync(() async {
+        await Hive.box('session').putAll({'r.wideSidebar': true, 'r.mode': 1, 'r.font': 0});
+        await BookCharacters.upsert(const BookCharacter(id: 'hero', aid: '1', name: '测试人物', ruleId: 'hero-rule'), note: '旧笔记');
+      });
+      const channel = MethodChannel('ark/reader_sidebar');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.arguments['open'] == true ? 240.0 : 0.0;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final record = BookCharacters.byId('1', 'hero')!;
+      final rule = ReplaceRules.all().firstWhere((r) => r.id == record.ruleId);
+      final chapter = Chapter(text: '测试人物出场。' * 300, images: const [], marks: [Mark(0, 4, rule)]);
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider(('1', '302')).overrideWith((_) async => chapter),
+          novelProvider('1').overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: const MaterialApp(home: ReaderPage(aid: '1', cid: '302')),
+      ));
+      await t.pumpAndSettle();
+      final page = t.widget<PagedBody>(find.byType(PagedBody));
+      final nav = page.nav!;
+      nav.next?.call();
+      await t.pumpAndSettle();
+      final position = nav.page.value;
+      final initialBody = t.getRect(find.byType(PagedBody));
+      page.onMark(Mark(0, 4, rule));
+      await t.pump();
+      expect(t.getRect(find.byType(PagedBody)), initialBody, reason: '原生回调先到时，正文不能提前右移');
+      t.view.physicalSize = const Size(1320, 760);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 70));
+      final midBody = t.getRect(find.byType(PagedBody));
+      expect(midBody.shift(const Offset(-240, 0)), initialBody, reason: '动画中正文的屏幕坐标和宽度都保持不变');
+      await t.pumpAndSettle();
+      final expandedBody = t.getRect(find.byType(PagedBody));
+      expect(expandedBody.width, initialBody.width);
+      expect(expandedBody.left - initialBody.left, 240);
+      expect(find.text('测试人物'), findsOneWidget);
+      expect(find.text('旧笔记'), findsOneWidget);
+      await t.runAsync(() => BookCharacters.setNote(record, '新笔记'));
+      await t.pumpAndSettle();
+      expect(find.text('新笔记'), findsOneWidget);
+      await t.runAsync(() => BookCharacters.delete('1', 'hero'));
+      await t.pumpAndSettle();
+      expect(find.byType(ReaderCataloguePanel), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
+      expect(nav.page.value, position);
+      await t.tap(find.byTooltip('收起侧栏'));
+      await t.pumpAndSettle();
+      expect(t.getRect(find.byType(PagedBody)), expandedBody, reason: '收起时也要等待原生窗口实际变窄');
+      t.view.physicalSize = const Size(1080, 760);
+      await t.pumpAndSettle();
+      expect(t.getRect(find.byType(PagedBody)), initialBody);
+      expect(nav.page.value, position);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('宽屏侧栏可关闭并重新开启，缩窄窗口继续沿用目录弹窗', (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(1080, 760);
+      addTearDown(t.view.reset);
+      await t.runAsync(() => Hive.box('session').putAll({'r.wideSidebar': true, 'r.mode': 1}));
+      final pending = Completer<Chapter>();
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider(('1', '100')).overrideWith((_) => pending.future),
+          novelProvider('1').overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+        ],
+        child: const MaterialApp(home: ReaderPage(aid: '1', cid: '100')),
+      ));
+      await t.pump();
+      final panel = find.byType(ReaderCataloguePanel);
+      expect(panel, findsNothing);
+      await t.tap(find.text('正在加载章节…'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      final arrow = find.byKey(const ValueKey('reader_sidebar_toggle'));
+      expect(t.getCenter(arrow).dx, lessThan(t.getCenter(find.text('目录')).dx));
+      expect(find.descendant(of: arrow, matching: find.byIcon(Icons.chevron_left)), findsOneWidget);
+      await t.tap(find.text('设置'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      final settingsArrow = find.descendant(of: find.byType(BottomSheet), matching: find.byTooltip('展开侧栏'));
+      expect(t.getCenter(settingsArrow).dx, lessThan(t.getCenter(find.text('显示')).dx));
+      expect(find.descendant(of: settingsArrow, matching: find.byIcon(Icons.chevron_left)), findsOneWidget);
+      await t.tap(settingsArrow);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      expect(t.getTopLeft(panel).dx, 0);
+      expect(t.widget<ReaderCataloguePanel>(panel).docked, isTrue);
+      expect(find.descendant(of: arrow, matching: find.byIcon(Icons.chevron_right)), findsOneWidget);
+      await t.tap(arrow);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      expect(panel, findsNothing);
+      t.view.physicalSize = const Size(650, 760);
+      await t.pump();
+      expect(panel, findsNothing);
+      await t.tap(find.text('目录'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      expect(t.widget<ReaderCataloguePanel>(panel).docked, isFalse);
     });
 
     testWidgets('夜间阅读主题下 AnnotatedRegion 状态栏与错误态 StatePanel 同步为深色', (t) async {
@@ -617,18 +839,18 @@ void main() {
               body: Center(
                 child: ElevatedButton(
                   onPressed: () => showReaderCatalogueSheet(
-                    context,
+                    context, const ReaderPalette(Color(0xFF1C1C1A), Color(0xFFBDBBB2)), Colors.amber, (scroll) => ReaderCataloguePanel(
+                    scrollController: scroll,
+                    bookTitle: '',
                     aid: '1',
                     volumes: volumes,
                     currentCid: 'c1',
-                    palette: const ReaderPalette(Color(0xFF1C1C1A), Color(0xFFBDBBB2)),
-                    accent: Colors.amber,
                     resolveBookmarkPage: (_, _) async => (1, 5),
                     onSelectChapter: (_) {},
                     onSelectBookmark: (_) {},
                     onEditNote: (_) {},
                     onBookmarksChanged: () => bookmarkChanged++,
-                  ),
+                  )),
                   child: const material.Text('打开目录'),
                 ),
               ),

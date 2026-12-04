@@ -88,6 +88,7 @@ const _preferences = <String, Object>{
   'r.ttsHighlight': true,
   'r.ttsAutoNext': true,
   'r.dual': true,
+  'r.wideSidebar': false,
   'r.dim': 0.0,
   'r.volumeKeys': true,
   'r.tapZone': 2,

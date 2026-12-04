@@ -164,6 +164,92 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   late final ReaderAutoScrollController _autoScroll;
   final _pace = ReaderPaceCache();
   int _bookmarkPanel = 0;
+  final _sidebarScroll = ScrollController();
+  bool _sidebarOpen = false;
+  double? _windowBodyWidth;
+  double _reservedWidth = 0;
+  bool _awaitingResize = false;
+  late final _sidebarSlide = AnimationController(vsync: this, duration: AppMotion.standard);
+  late final _sidebarPosition = Tween(begin: const Offset(1, 0), end: Offset.zero)
+      .chain(CurveTween(curve: AppMotion.decelerate)).animate(_sidebarSlide);
+  int _sidebarRequest = 0;
+  static const _sidebarChannel = MethodChannel('ark/reader_sidebar');
+  bool get _macSidebar => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  String? _sidebarCharacterId;
+
+  bool _allowsSidebar(ReaderPrefs prefs) =>
+      prefs.wideSidebar && (MediaQuery.sizeOf(context).width >= 900 || (_macSidebar && _sidebarOpen));
+  static const double _sidebarWidth = 340;
+
+  double _sidebarExtent(ReaderPrefs prefs) {
+    final width = MediaQuery.sizeOf(context).width;
+    if (!_macSidebar) return _allowsSidebar(prefs) && _sidebarOpen ? _sidebarWidth : 0;
+    if (_windowBodyWidth case final base?) {
+      // AppKit's method reply and Flutter's resize frame can arrive in either order.
+      // Use only the window area already delivered to this frame.
+      final growth = (width - base).clamp(0.0, _sidebarWidth);
+      if (!_awaitingResize && (growth - _reservedWidth).abs() < 0.01) {
+        _windowBodyWidth = null;
+      }
+      return growth;
+    }
+    return _reservedWidth;
+  }
+
+  Future<bool> _setSidebar(bool open) async {
+    if (open == _sidebarOpen) return true;
+    final generation = ++_sidebarRequest;
+    final currentWidth = MediaQuery.sizeOf(context).width;
+    final reduce = AppMotion.reduce(context);
+    setState(() {
+      if (_macSidebar) _windowBodyWidth ??= currentWidth - _reservedWidth;
+      _awaitingResize = _macSidebar;
+      _sidebarOpen = open;
+    });
+    if (!_macSidebar) return true;
+    if (!open && !reduce) {
+      try {
+        await _sidebarSlide.reverse().orCancel;
+      } on TickerCanceled {
+        return true;
+      }
+      if (!mounted || generation != _sidebarRequest) return true;
+    }
+    final double width;
+    try {
+      width = await _sidebarChannel.invokeMethod<double>('resize', {'open': open}) ?? 0;
+    } on PlatformException {
+      if (mounted && generation == _sidebarRequest) {
+        setState(() {
+          _awaitingResize = false;
+          _sidebarOpen = _reservedWidth > 0;
+          _sidebarSlide.value = _sidebarOpen ? 1 : 0;
+        });
+      }
+      return false;
+    }
+    if (!mounted || generation != _sidebarRequest) return true;
+    setState(() {
+      _awaitingResize = false;
+      _reservedWidth = width;
+      _sidebarOpen = width > 0;
+      if (!reduce && _sidebarOpen) {
+        _sidebarSlide.forward();
+      } else {
+        _sidebarSlide.value = _sidebarOpen ? 1 : 0;
+      }
+    });
+    return !open || width > 0;
+  }
+
+  Future<void> _toggleSidebar() async {
+    final open = !_sidebarOpen;
+    final ok = await _setSidebar(open);
+    if (mounted && open && !ok && !_sidebarOpen) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请将窗口向右移，为左侧栏留出空间；全屏时请先退出全屏')));
+    }
+  }
+
   List<CatVolume>? _catalogue;
   List<CatChapter> _chapters = const [];
   Map<String, int> _chapterIndex = const {};
@@ -291,6 +377,20 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   @override
   void initState() {
     super.initState();
+    if (_macSidebar) {
+      _sidebarChannel.setMethodCallHandler((call) async {
+        if (mounted && call.method == 'closed') {
+          setState(() {
+            _sidebarRequest++;
+            _sidebarOpen = false;
+            _windowBodyWidth = null;
+            _reservedWidth = 0;
+            _awaitingResize = false;
+            _sidebarSlide.value = 0;
+          });
+        }
+      });
+    }
     NextApp.markReaderActive(true);
     final initPrefs = ref.read(readerPrefsProvider);
     if (initPrefs.font == 2) FontStore.ensureLoaded().ignore();
@@ -472,6 +572,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   @override
   void dispose() {
+    if (_macSidebar) {
+      _sidebarChannel.setMethodCallHandler(null);
+      if (_sidebarOpen || _windowBodyWidth != null || _reservedWidth > 0) _sidebarChannel.invokeMethod<double>('resize', {'open': false}).ignore();
+    }
     NextApp.markReaderActive(false);
     _routeAnim?.removeStatusListener(_onRouteStatus);
     _routeAnim = null;
@@ -511,6 +615,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     _status.dispose();
     _pos.dispose();
     _slide.dispose();
+    _sidebarSlide.dispose();
+    _sidebarScroll.dispose();
     _nav.page.dispose();
     _autoScroll.dispose();
     _tts.dispose();
@@ -711,7 +817,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   /// 这章是一卷的第一章时，那一卷的封面（宽屏双页才用）
   String? _coverOf(String cid, ReaderPrefs prefs, String fallback) {
-    if (!prefs.dual || MediaQuery.sizeOf(context).width < 900) return null;
+    final width = MediaQuery.sizeOf(context).width - _sidebarExtent(prefs);
+    if (!prefs.dual || width < 900) return null;
     return volumeCoverOf(ref, widget.aid, cid, fallback);
   }
 
@@ -1135,15 +1242,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           : null,
     );
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: overlayStyle,
-      child: PopScope(
-        canPop: !_bar,
-        onPopInvokedWithResult: (didPop, _) {
-          if (didPop) _autoScroll.stop();
-          if (!didPop && _bar) _toggleBar();
-        },
-        child: Focus(
+    ref.listen(readerPrefsProvider.select((p) => p.wideSidebar), (_, enabled) {
+      if (!enabled && _sidebarOpen) unawaited(_setSidebar(false));
+    });
+    final readingSurface = Focus(
           autofocus: true,
           onKeyEvent: (_, e) => _onKey(e, prev, next, prefs.mode),
           child: Listener(
@@ -1671,6 +1773,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                         final autoActive = _autoScroll.isActive;
                                         return Row(
                                           children: [
+                                            if (_allowsSidebar(prefs))
+                                              IconButton(
+                                                key: const ValueKey('reader_sidebar_toggle'),
+                                                tooltip: hz(context, _sidebarOpen ? '收起侧栏' : '展开侧栏'),
+                                                icon: Icon(_sidebarOpen ? Icons.chevron_right : Icons.chevron_left, color: palette.fg),
+                                                onPressed: _toggleSidebar,
+                                              ),
                                             for (final item in <(IconData, String, VoidCallback, VoidCallback?)>[
                                               (Icons.format_list_bulleted_rounded, '目录', () => _openCatalogueSheet(novel?.catalogue ?? const [], palette, accent), null),
                                               (Bookmarks.has(widget.aid, _cid, _offset) ? Icons.bookmark : Icons.bookmark_border, '书签', _addBookmark, null),
@@ -1727,7 +1836,47 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
               ),
             ),
           ),
-        ),
+        );
+    final extent = _sidebarExtent(prefs);
+    final sidebar = extent > 0;
+    final characterId = _sidebarCharacterId;
+    final character = sidebar && characterId != null ? BookCharacters.byId(widget.aid, characterId) : null;
+    final media = MediaQuery.of(context);
+    final readerMedia = sidebar ? media.copyWith(size: Size(media.size.width - extent, media.size.height)) : media;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlayStyle,
+      child: PopScope(
+        canPop: !_bar,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) _autoScroll.stop();
+          if (!didPop && _bar) _toggleBar();
+        },
+        child: Row(children: [
+          SizedBox(
+            width: extent,
+            child: !sidebar ? null : ClipRect(child: SlideTransition(
+              position: _macSidebar ? _sidebarPosition : const AlwaysStoppedAnimation(Offset.zero),
+              child: Theme(
+                data: readerTheme,
+                child: Material(
+                  color: palette.bg,
+                  child: SafeArea(child: Column(children: [
+                    Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                      if (character != null)
+                        IconButton(tooltip: hz(context, '返回目录'), icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => _sidebarCharacterId = null)),
+                      const Spacer(),
+                      IconButton(tooltip: hz(context, '收起侧栏'), icon: const Icon(Icons.chevron_right), onPressed: () => _setSidebar(false)),
+                    ]),
+                    Expanded(child: character == null
+                        ? _cataloguePanel(novel?.catalogue ?? const [], _sidebarScroll, _bookmarkPanel, docked: true)
+                        : _characterPanel(character, palette, accent, docked: true)),
+                  ])),
+                ),
+              ),
+            )),
+          ),
+          Expanded(child: MediaQuery(data: readerMedia, child: readingSurface)),
+        ]),
       ),
     );
   }
@@ -1847,16 +1996,25 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// 正文里的章节标题跟阅读设置的「繁体」走（不跟界面繁体）
   String _bodyTitle(String t) => ref.read(readerPrefsProvider).hant ? Hant.loaded?.convert(t) ?? t : t;
 
-  void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent) {
+  void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent) async {
+    if (_allowsSidebar(ref.read(readerPrefsProvider))) {
+      setState(() => _sidebarCharacterId = null);
+      if (await _setSidebar(true) || !mounted) return;
+    }
     final panel = ++_bookmarkPanel;
-    showReaderCatalogueSheet(
-      context,
+    await showReaderCatalogueSheet(context, palette, accent, (scroll) => _cataloguePanel(volumes, scroll, panel)).whenComplete(() {
+      if (panel == _bookmarkPanel) _bookmarkPanel++;
+    });
+  }
+
+  Widget _cataloguePanel(List<CatVolume> volumes, ScrollController scroll, int panel, {bool docked = false}) {
+    return ReaderCataloguePanel(
+      docked: docked,
+      scrollController: scroll,
       aid: widget.aid,
       bookTitle: _bookTitle ?? '',
       volumes: volumes,
       currentCid: _cid,
-      palette: palette,
-      accent: accent,
       resolveBookmarkPage: (ctx, b) => bookmarkPage(ref, ctx, b.aid, b.cid, b.chapter, b.offset, panel: panel, panelActive: () => mounted && panel == _bookmarkPanel),
       onSelectChapter: (cid) {
         if (cid == _cid) return;
@@ -1877,26 +2035,31 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       onHighlightsChanged: () {
         if (mounted) setState(() {});
       },
-    ).whenComplete(() {
-      if (panel == _bookmarkPanel) _bookmarkPanel++;
-    });
+    );
   }
 
   /// 点击正文高亮词：若绑定了人物词典词条优先弹出「角色浮窗底栏」，否则走原备注编辑逻辑。
-  void _onMarkTap(Mark m, ReaderPalette palette, Color accent) {
+  void _onMarkTap(Mark m, ReaderPalette palette, Color accent) async {
     final char = BookCharacters.byRuleId(widget.aid, m.rule.id);
     if (char == null) {
-      _editNote(m.rule);
+      await _editNote(m.rule);
       return;
     }
+    if (_allowsSidebar(ref.read(readerPrefsProvider))) {
+      setState(() => _sidebarCharacterId = char.id);
+      if (await _setSidebar(true) || !mounted) return;
+    }
+    await showCharacterReaderSheet(context, palette, accent, _characterPanel(char, palette, accent));
+  }
+
+  Widget _characterPanel(BookCharacter char, ReaderPalette palette, Color accent, {bool docked = false}) {
     final catalogue = ref.read(readerNovelProvider(widget.aid)).value?.catalogue ?? const <CatVolume>[];
-    showCharacterReaderSheet(
-      context,
+    return ReaderCharacterPanel(
+      key: ValueKey(char.id),
+      docked: docked,
       aid: widget.aid,
-      character: char,
+      initial: char,
       currentCid: _cid,
-      palette: palette,
-      accent: accent,
       onSearchAppearances: (terms) {
         if (terms.isEmpty) return;
         _openSearchSheet(
@@ -1976,6 +2139,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     showReaderSettingsSheet(
       context,
       initialTab: _settingsTab,
+      sidebarOpen: _sidebarOpen,
+      onToggleSidebar: _toggleSidebar,
       onTabChanged: (tab) => _settingsTab = tab,
       onOpenTtsSettings: () {
         final prefs = ref.read(readerPrefsProvider);

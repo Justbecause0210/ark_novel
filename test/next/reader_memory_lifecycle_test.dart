@@ -68,6 +68,31 @@ void main() {
     });
   }
 
+  testWidgets('侧栏改变正文宽度后，滚动阅读保留原段落', (t) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(1080, 760);
+    addTearDown(t.view.reset);
+    final text = List.generate(150, (i) => '第$i段的出场人物和故事。' * 15).join('\n');
+    final chapter = Chapter(text: text, images: const [], marks: const []);
+    const style = TextStyle(fontSize: 18, height: 1.5);
+    var offset = 0;
+    final body = ScrollBody(chapter: chapter, spanOf: (a, b) => TextSpan(text: text.substring(a, b)), style: style, margin: 16, startOffset: 0,
+      onOffset: (value) => offset = value, onEnd: () {}, onNext: null, wrap: (w) => w, onTapZone: () {}, onMark: (_) {}, hasSelection: () => false);
+    await t.pumpWidget(MaterialApp(home: Scaffold(body: body)));
+    await t.pumpAndSettle();
+    await t.timedDrag(find.byType(Scrollable), const Offset(0, -600), const Duration(milliseconds: 500));
+    await t.pumpAndSettle();
+    final before = offset;
+    expect(before, greaterThan(0));
+    t.view.physicalSize = const Size(740, 760);
+    await t.pumpAndSettle();
+    // 轻推一个像素，让滚动控件重新报告实际位于屏幕顶部的字符。
+    final pos = t.state<ScrollableState>(find.byType(Scrollable)).position;
+    pos.jumpTo(pos.pixels + 1);
+    await t.pumpAndSettle();
+    expect((offset - before).abs(), lessThan(80));
+  });
+
   test('插图窗口保留共用地址，离开窗口取消，翻回重新提交', () {
     final store = _WindowStore();
     final window = ReaderImageWindow();
