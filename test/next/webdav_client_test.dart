@@ -6,6 +6,7 @@ import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/meta_cache.dart';
 import 'package:ark_novel/next/sync.dart';
+import 'package:ark_novel/next/rules.dart';
 import 'package:ark_novel/next/stats.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -173,6 +174,40 @@ void main() {
     }));
     await race.ensureDirectory();
     await expectLater(client.delete('a'), throwsA(isA<SyncException>()));
+  });
+
+  test('升级会重读旧 ETag，传播备注删除；无变更的下次同步复用缓存', () async {
+    await MetaCache.open();
+    await box.put('sync:device', 'local');
+    final remote = {
+      'v': 3, 'device': 'peer', 'at': DateTime.now().millisecondsSinceEpoch,
+      'noteMeta': {'book': {'r': {'counter': 12, 'writer': 'peer', 'deleted': true}}},
+    };
+    final files = {'peer.json': Uint8List.fromList(utf8.encode(jsonEncode(remote)))};
+    final adapter = fixedDav(files);
+    final dio = mockDio(adapter);
+    await Sync.pullOnly(dio: dio);
+    final meta = (await MetaCache.getMetaOnlyMap('sync_meta:etags'))!;
+    // 重建升级前的磁盘状态：旧客户端记住了同一 ETag，但没有处理备注删除。
+    final oldScope = (jsonDecode(meta['scope'] as String) as List)..[0] = 2;
+    await MetaCache.putMetaOnlyMap('sync_meta:etags', {...meta, 'scope': jsonEncode(oldScope)});
+    await box.delete('noteMeta:book');
+    await box.put('notes:book', {'r': '旧客户端的正文'});
+    Sync.resetMemoryCache();
+    expect(await Sync.run(dio: dio), 1);
+    final sent = jsonDecode(utf8.decode(files['local.json']!));
+    expect(RuleNotes.get('book', 'r'), '');
+    expect(sent['noteMeta'], remote['noteMeta']);
+    final encodes = Sync.snapshotEncodeCount;
+    adapter.requests.clear();
+    await Sync.run(dio: dio, skipUnchangedUpload: true);
+    expect(Sync.snapshotEncodeCount, encodes);
+    expect(adapter.requests.where((r) => r.method == 'GET' || r.method == 'PUT'), isEmpty);
+    await RuleNotes.set('book', 'r', '重新添加');
+    await Sync.run(dio: dio, skipUnchangedUpload: true);
+    final edited = jsonDecode(utf8.decode(files['local.json']!));
+    expect(edited['notes']['book']['r'], '重新添加');
+    expect(edited['noteMeta']['book']['r']['counter'], greaterThan(12));
   });
 
   test('恢复旧备份会重新下载同 ETag 的进度；打开阅读偏好同步也会重放未变快照', () async {

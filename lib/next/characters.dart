@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import '../common/cancel_listener.dart';
 import 'bangumi.dart';
 import 'files.dart';
+import 'note_versions.dart';
 import 'progress.dart';
 import 'rules.dart';
 import 'session.dart';
@@ -534,16 +535,46 @@ class BookCharacters {
     return wenkuVolumeNumber(vols[idx].title) ?? (idx + 1);
   }
 
-  static Future<void> _commit(String aid, List<BookCharacter> chars, {List<ReplaceRule>? rules, Map<String, String>? notes, Iterable<String> tombs = const []}) {
+  static Future<void> _commit(
+    String aid,
+    List<BookCharacter> chars, {
+    List<ReplaceRule>? rules,
+    Map<String, String>? notes,
+    Iterable<String> deletedNoteKeys = const [],
+    Iterable<String> tombs = const [],
+  }) {
     _charsCache.remove(aid);
-    final writes = {'chars:$aid': [for (final c in chars) c.toMap()], 'notes:$aid': ?notes};
+    final writes = {'chars:$aid': [for (final c in chars) c.toMap()], if (notes != null) ...NoteVersions.localWrites(aid, notes, deletedKeys: deletedNoteKeys)};
     return rules == null ? SyncMerge.writeWithTombstones(tombs, writes) : ReplaceRules.save(rules, writes: writes, tombstones: tombs);
   }
 
-  static void _moveNote(Map<String, String> notes, String from, String to) {
-    if (from == to) return;
-    final text = notes.remove(from);
-    if (text != null && text.isNotEmpty && (notes[to] ?? '').isEmpty) notes[to] = text;
+  /// 解绑旧规则。共用旧键的人物保留原备注，目标键已有不同正文时保留两份文本。
+  static bool _rebind(
+    BookCharacter previous, BookCharacter next, List<BookCharacter> chars, List<ReplaceRule> rules,
+    Map<String, String> notes, Set<String> deletedNoteKeys,
+  ) {
+    final from = previous.effectiveNoteKey;
+    final to = next.effectiveNoteKey;
+    if (from != to) {
+      final source = notes[from];
+      final target = notes[to] ?? '';
+      if (source != null && source.isNotEmpty) {
+        if (target.isEmpty) {
+          notes[to] = source;
+        } else if (target != source && !target.endsWith('\n\n$source')) {
+          notes[to] = '$target\n\n$source';
+        }
+      }
+      if (!chars.any((c) => c.effectiveNoteKey == from)) {
+        notes.remove(from);
+        deletedNoteKeys.add(from);
+      }
+    }
+    final oldId = previous.ruleId;
+    if (oldId.isEmpty || oldId == next.ruleId || chars.any((c) => c.ruleId == oldId)) return false;
+    final oldLen = rules.length;
+    rules.removeWhere((r) => r.id == oldId);
+    return rules.length != oldLen;
   }
 
   /// 新增或更新一个人物/设定词条，可选同步维护绑定的正文高亮规则与备注。
@@ -555,6 +586,8 @@ class BookCharacters {
     final existingIdx = list.indexWhere((c) => c.id == id);
     final old = existingIdx >= 0 ? list[existingIdx] : null;
     final notes = RuleNotes.of(char.aid);
+    final deletedNoteKeys = <String>{};
+    final previous = old ?? char;
     final wantHighlight = enableHighlight ?? char.ruleId.isNotEmpty;
 
     final rules = ReplaceRules.all();
@@ -583,18 +616,8 @@ class BookCharacters {
         rulesChanged = true;
         char = char.copyWith(ruleId: targetRuleId);
       }
-    } else if (char.ruleId.isNotEmpty || (old != null && old.ruleId.isNotEmpty)) {
-      final oldRuleId = char.ruleId.isNotEmpty ? char.ruleId : old!.ruleId;
-      final stableKey = 'chr_$id';
-      _moveNote(notes, oldRuleId, stableKey);
-      final beforeLen = rules.length;
-      rules.removeWhere((r) => r.id == oldRuleId);
-      if (rules.length != beforeLen) rulesChanged = true;
+    } else {
       char = char.copyWith(ruleId: '');
-    }
-
-    if (note != null) {
-      note.trim().isEmpty ? notes.remove(char.effectiveNoteKey) : notes[char.effectiveNoteKey] = note;
     }
 
     if (existingIdx >= 0) {
@@ -602,7 +625,17 @@ class BookCharacters {
     } else {
       list.add(char);
     }
-    await _commit(char.aid, list, rules: rulesChanged ? rules : null, notes: notes);
+    final previousText = notes[previous.effectiveNoteKey] ?? '';
+    rulesChanged |= _rebind(previous, char, list, rules, notes, deletedNoteKeys);
+    if (note != null && (previous.effectiveNoteKey == char.effectiveNoteKey || note != previousText)) {
+      if (note.trim().isEmpty) {
+        notes.remove(char.effectiveNoteKey);
+        deletedNoteKeys.add(char.effectiveNoteKey);
+      } else {
+        notes[char.effectiveNoteKey] = note;
+      }
+    }
+    await _commit(char.aid, list, rules: rulesChanged ? rules : null, notes: notes, deletedNoteKeys: deletedNoteKeys);
     changes.value++;
     return char;
   }
@@ -621,10 +654,13 @@ class BookCharacters {
     final rules = ReplaceRules.all();
     var rulesChanged = false;
     final added = <BookCharacter>[];
+    final notes = RuleNotes.of(aid);
+    final deletedNoteKeys = <String>{};
 
     for (final raw in inputs) {
       final id = raw.id.isEmpty ? _newId() : raw.id;
       var char = raw.copyWith(id: id, aid: aid, ts: now);
+      final previous = char;
       final wantHl = shouldHighlight != null ? shouldHighlight(char) : enableHighlight;
       if (wantHl) {
         final pattern = BookCharacter.buildHighlightPattern(char.name, char.aliases);
@@ -649,17 +685,22 @@ class BookCharacters {
           rulesChanged = true;
           char = char.copyWith(ruleId: targetRuleId);
         }
+      } else {
+        char = char.copyWith(ruleId: '');
       }
       final existingIdx = list.indexWhere((c) => c.id == id);
       if (existingIdx >= 0) {
+        final existing = list[existingIdx];
         list[existingIdx] = char;
+        rulesChanged |= _rebind(existing, char, list, rules, notes, deletedNoteKeys);
       } else {
         list.add(char);
+        rulesChanged |= _rebind(previous, char, list, rules, notes, deletedNoteKeys);
       }
       added.add(char);
     }
 
-    await _commit(aid, list, rules: rulesChanged ? rules : null);
+    await _commit(aid, list, rules: rulesChanged ? rules : null, notes: notes, deletedNoteKeys: deletedNoteKeys);
     changes.value++;
     return added;
   }
@@ -672,6 +713,7 @@ class BookCharacters {
     final rules = ReplaceRules.all();
     var rulesChanged = false;
     final notes = RuleNotes.of(aid);
+    final deletedNoteKeys = <String>{};
     var charsChanged = false;
 
     for (var i = 0; i < list.length; i++) {
@@ -702,19 +744,14 @@ class BookCharacters {
         list[i] = c.copyWith(ruleId: targetRuleId, ts: now);
         charsChanged = true;
       } else if (!want && (c.ruleId.isNotEmpty || active)) {
-        final oldRuleId = c.ruleId;
-        final stableKey = 'chr_${c.id}';
-        if (oldRuleId.isNotEmpty) _moveNote(notes, oldRuleId, stableKey);
-        final beforeLen = rules.length;
-        rules.removeWhere((r) => r.id == oldRuleId);
-        if (rules.length != beforeLen) rulesChanged = true;
         list[i] = c.copyWith(ruleId: '', ts: now);
+        rulesChanged |= _rebind(c, list[i], list, rules, notes, deletedNoteKeys);
         charsChanged = true;
       }
     }
 
     if (charsChanged) {
-      await _commit(aid, list, rules: rulesChanged ? rules : null, notes: notes);
+      await _commit(aid, list, rules: rulesChanged ? rules : null, notes: notes, deletedNoteKeys: deletedNoteKeys);
       changes.value++;
     }
   }
@@ -783,13 +820,15 @@ class BookCharacters {
     if (removed.isEmpty) return 0;
 
     final removeRuleIds = {for (final r in removed) if (r.ruleId.isNotEmpty) r.ruleId};
+    removeRuleIds.removeAll(list.map((c) => c.ruleId));
     final rules = removeRuleIds.isEmpty ? null : (ReplaceRules.all()..removeWhere((r) => removeRuleIds.contains(r.id)));
     final notes = RuleNotes.of(aid);
-    for (final r in removed) {
-      if (r.ruleId.isNotEmpty) notes.remove(r.ruleId);
-      notes.remove('chr_${r.id}');
+    final deletedKeys = {...removeRuleIds, for (final r in removed) 'chr_${r.id}'};
+    deletedKeys.removeAll(list.map((c) => c.effectiveNoteKey));
+    for (final key in deletedKeys) {
+      notes.remove(key);
     }
-    await _commit(aid, list, rules: rules, notes: notes, tombs: [for (final r in removed) 'ch:$aid:${r.id}']);
+    await _commit(aid, list, rules: rules, notes: notes, deletedNoteKeys: deletedKeys, tombs: [for (final r in removed) 'ch:$aid:${r.id}']);
     changes.value++;
     for (final r in removed) {
       if (r.localAvatar.isNotEmpty) await deleteLocalAvatar(r.localAvatar);

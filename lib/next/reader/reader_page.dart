@@ -932,11 +932,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       ),
     );
     if (picked == null) return;
-    await ReplaceRules.save(
-      old == null
-          ? [...rules, ReplaceRule(pattern: pattern, replacement: '', kind: RuleKind.color, color: picked, id: 'c${DateTime.now().microsecondsSinceEpoch}', aid: widget.aid)]
-          : [for (final r in rules) if (!identical(r, old)) r else if (picked != -1) r.copyWith(color: picked)],
-    );
+    if (old != null && picked == -1) {
+      await ReplaceRules.remove(old);
+    } else {
+      final current = ReplaceRules.all();
+      await ReplaceRules.save(
+        old == null
+            ? [...current, ReplaceRule(pattern: pattern, replacement: '', kind: RuleKind.color, color: picked, id: 'c${DateTime.now().microsecondsSinceEpoch}', aid: widget.aid)]
+            : [for (final r in current) r.id == old.id ? r.copyWith(color: picked) : r],
+      );
+    }
     if (mounted) ref.invalidate(chapterProvider);
   }
 
@@ -948,7 +953,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   /// 点高亮文字：显示并修改备注，也可以换颜色、取消高亮。
   Future<void> _editNote(ReplaceRule rule) async {
-    final controller = TextEditingController(text: RuleNotes.get(widget.aid, rule.id));
+    final initialText = RuleNotes.get(widget.aid, rule.id);
+    final controller = TextEditingController(text: initialText);
     var color = rule.color;
     final result = await showDialog<String>(
       context: context,
@@ -976,13 +982,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose()); // 弹窗关掉的这一帧还在用
     if (result == null) return;
     final text = controller.text;
-    final rules = ReplaceRules.all();
     if (result == 'remove') {
-      await ReplaceRules.save([for (final r in rules) if (r.id != rule.id) r]);
-      await RuleNotes.set(widget.aid, rule.id, '');
+      await ReplaceRules.remove(rule);
     } else {
-      await RuleNotes.set(widget.aid, rule.id, text);
-      if (color != rule.color) await ReplaceRules.save([for (final r in rules) r.id == rule.id ? r.copyWith(color: color) : r]);
+      if (text != initialText) await RuleNotes.set(widget.aid, rule.id, text);
+      if (color != rule.color) await ReplaceRules.save([for (final r in ReplaceRules.all()) r.id == rule.id ? r.copyWith(color: color) : r]);
     }
     if (mounted) {
       ref.invalidate(chapterProvider);
@@ -1083,6 +1087,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     _chapterTitle = title;
     final f = FontStore.resolve(prefs.font);
     final style = readerStyle(prefs, palette.fg, family: f.family, fallback: f.fallback);
+    ref.watch(bookCharactersChangesProvider);
     final noted = RuleNotes.keysView(widget.aid);
     final addon = ref.watch(unlockAddonProvider);
     final bottomPad = MediaQuery.viewPaddingOf(context).bottom;

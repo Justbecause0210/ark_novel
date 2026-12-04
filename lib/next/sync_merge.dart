@@ -15,6 +15,7 @@ import 'characters.dart';
 import 'files.dart';
 import 'highlights.dart';
 import 'library.dart';
+import 'note_versions.dart';
 import 'progress.dart';
 import 'rules.dart';
 import 'stats.dart';
@@ -60,12 +61,12 @@ class SyncMerge {
   static Future<void> tombstone(Iterable<String> keys) => writeWithTombstones(keys, const {});
 
   /// 删除时间先于列表写入。同一批次在首个 await 前发布到 Hive 内存，其他变更会读到最新的表。
-  static Future<void> writeWithTombstones(Iterable<String> keys, Map<String, Object?> writes) {
+  static Future<void> writeWithTombstones(Iterable<String> keys, Map<String, Object?> writes, {Map<String, int> minimumTimes = const {}}) {
     if (keys.isEmpty) return writes.isEmpty ? Future.value() : _box.putAll(writes);
     final now = DateTime.now().millisecondsSinceEpoch;
     final tomb = tombs();
     for (final key in keys) {
-      tomb[key] = max(now, tomb[key] ?? 0);
+      tomb[key] = max(max(now, tomb[key] ?? 0), minimumTimes[key] ?? 0);
     }
     return _box.putAll({'sync:tomb': tomb, ...writes});
   }
@@ -119,7 +120,7 @@ class SyncMerge {
       'stats:day', 'stats:book', 'stats:chapters', 'stats:meta', 'stats:last',
     };
     const prefixes = [
-      'progress:', 'read:', 'readchars:', 'rating:', 'ratingTs:', 'vrate:', 'vrateTs:', 'notes:', 'chars:', 'shelfOrder:',
+      'progress:', 'read:', 'readchars:', 'rating:', 'ratingTs:', 'vrate:', 'vrateTs:', 'notes:', 'noteMeta:', 'chars:', 'shelfOrder:',
       'vcover2:', 'vpick:', 'vpickTs:', 'vols:', 'updates:at:', 'p.', 'r.', 'stats:days:', 'stats:ch:',
     ];
     return exact.contains(key) || LibraryStore.isBookPatch(key) || prefixes.any(key.startsWith);
@@ -133,6 +134,9 @@ class SyncMerge {
 
   static Map<String, dynamic> _buildSnapshot(String deviceId, Map<String, dynamic>? avatar) {
     Map<String, dynamic> byAid(String prefix) => {for (final k in _keys(prefix)) k.substring(prefix.length): _box.get(k)};
+    final notes = byAid('notes:');
+    final noteMeta = byAid('noteMeta:');
+    validateSnapshotNotes(notes, noteMeta);
     return {
       'v': 3,
       'device': deviceId,
@@ -148,7 +152,8 @@ class SyncMerge {
       'vrate': byAid('vrate:'),
       'vrateTs': byAid('vrateTs:'),
       'rules': _box.get('rules') ?? const [],
-      'notes': byAid('notes:'),
+      'notes': notes,
+      'noteMeta': noteMeta,
       'chars': byAid('chars:'),
       'tomb': tombs(),
       'books': LibraryStore.snapshot(),
@@ -447,7 +452,7 @@ class SyncMerge {
       if (tsChanged) puts['vrateTs:${e.key}'] = localTs;
     }
 
-    // 规则：按编号建索引 O(1) 合并，同一条取修改时间较新的；备注：并集，本机优先
+    // 规则：按编号建索引 O(1) 合并，同一条取修改时间较新的
     int ts(Map r) => (r['ts'] as int?) ?? 0;
     final localRules = validRows(_box.get('rules'), validRule);
     final rules = <Map>[];
@@ -475,18 +480,7 @@ class SyncMerge {
       }
     }
     if (rulesChanged) puts['rules'] = rules;
-    for (final e in ((remote['notes'] as Map?) ?? const {}).entries) {
-      final local = Map<String, String>.from(((_box.get('notes:${e.key}') as Map?) ?? const {}).map((k, v) => MapEntry('$k', '$v')));
-      var notesChanged = false;
-      for (final n in (e.value as Map).entries) {
-        final nk = '${n.key}';
-        if (!local.containsKey(nk)) {
-          local[nk] = '${n.value}';
-          notesChanged = true;
-        }
-      }
-      if (notesChanged) puts['notes:${e.key}'] = local;
-    }
+    _mergeNotes(remote, puts);
 
     // 人物/设定词典：按书籍与 id 建索引 O(1) 合并，取修改时间 ts 较新的；删除用 `ch:$aid:$id` 墓碑同步
     var charsChanged = false;
@@ -888,11 +882,49 @@ class SyncMerge {
     final rateChanged = puts.keys.any((k) => k.startsWith('vrate:'));
     if (rateChanged) Volumes.metaChanges.value++;
     if (coverChanged || rateChanged) Volumes.changes.value++;
-    if (charsChanged) BookCharacters.changes.value++;
+    if (charsChanged || domains.contains('notes')) BookCharacters.changes.value++;
     if (statsChanged || purge.isNotEmpty) ReadingStats.changes.value++;
     changedDomains?.addAll(domains);
     LibraryStore.noteRemovedElsewhere(readAfter);
     return true;
+  }
+
+  /// 同一备注各自比较版本；旧版正文只填补本机从未记录过的键。
+  static void _mergeNotes(Map<String, dynamic> remote, Map<String, Object?> puts) {
+    final notes = remote['notes'] as Map? ?? const {};
+    final metadata = remote['noteMeta'] as Map? ?? const {};
+    for (final aid in {...notes.keys, ...metadata.keys}) {
+      final texts = notes[aid] as Map? ?? const {};
+      final versions = metadata[aid] as Map? ?? const {};
+      final localTexts = _box.get('notes:$aid');
+      final localVersions = _box.get('noteMeta:$aid');
+      validateBookNoteMetadata(localTexts, localVersions ?? const {});
+      final mergedTexts = {for (final e in (localTexts as Map? ?? const {}).entries) '${e.key}': '${e.value}'};
+      final mergedVersions = Map<String, dynamic>.from(localVersions ?? const {});
+      for (final key in {...texts.keys, ...versions.keys}) {
+        final id = '$key';
+        final incoming = NoteVersion.fromMap(versions[key]);
+        if (incoming == null) {
+          if (!mergedVersions.containsKey(id)) mergedTexts.putIfAbsent(id, () => '${texts[key]}');
+          continue;
+        }
+        final current = NoteVersion.fromMap(mergedVersions[id]);
+        final order = current == null ? 1 : incoming.compareTo(current);
+        if (order < 0) continue;
+        if (order == 0) {
+          // 同一设备从备份分叉时可能产生相同版本的不同正文，固定比较顺序以便收敛。
+          if (incoming.deleted || (texts[key] as String).compareTo(mergedTexts[id]!) <= 0) continue;
+        }
+        mergedVersions[id] = incoming.toMap();
+        if (incoming.deleted) {
+          mergedTexts.remove(id);
+        } else {
+          mergedTexts[id] = texts[key] as String;
+        }
+      }
+      if (!_deepEquals(mergedTexts, localTexts ?? const {})) puts['notes:$aid'] = mergedTexts;
+      if (!_deepEquals(mergedVersions, localVersions ?? const {})) puts['noteMeta:$aid'] = mergedVersions;
+    }
   }
 
   /// 本机分类换了 id：书架顺序、标签顺序和存着分类 id 的设置跟着改。

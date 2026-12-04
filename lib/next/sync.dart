@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier, compute, debugPrint, kIsWeb, visibleForTesting;
@@ -13,6 +12,7 @@ import 'package:path/path.dart' as p;
 import 'app_prefs.dart';
 import 'diag_log.dart';
 import 'meta_cache.dart';
+import 'note_versions.dart' show persistentSyncDeviceId;
 import 'session.dart' show sharedHttpAdapterProvider;
 import 'sync_merge.dart';
 import 'sync_validation.dart';
@@ -64,6 +64,10 @@ bool _looksLargeSnapshot(Map<String, dynamic> snap) {
     addCollection(snap[k]);
     if (score >= 250) return true;
   }
+  for (final book in (snap['noteMeta'] as Map? ?? const {}).values) {
+    addCollection(book);
+    if (score >= 250) return true;
+  }
   final upd = snap['updates'];
   if (upd is Map) {
     addCollection(upd['feed']);
@@ -84,7 +88,7 @@ bool _looksLargeSnapshot(Map<String, dynamic> snap) {
 /// 合并规则（都是幂等的，重复同步不会翻倍），核心实现见 [SyncMerge]，WebDAV 传输见 [WebDavClient]：
 /// - 阅读进度：按时间，新的赢
 /// - 阅读历史：每本书取最近一次；书签：同一章 40 字以内视为同一个，取较新的；规则：按编号并集，本机优先
-/// - 已读章节：并集；已读字数、评分：取较大 / 本机没有才用对方的；备注：并集，本机优先
+/// - 已读章节：并集；已读字数、评分：取较大 / 本机没有才用对方的；备注：逐条按版本同步修改和删除，旧设备的无版本备注只补缺失项
 /// - 书签、规则的删除靠"墓碑"同步（编号 → 删除时间，留 90 天）；规则的修改按修改时间，新的赢
 /// - 阅读统计：其他设备的统计**单独存放**，显示时和本机相加，所以两边同时读也不会互相覆盖
 class Sync {
@@ -161,14 +165,7 @@ class Sync {
 
   static String bookmarkKey(Map b) => SyncMerge.bookmarkKey(b);
 
-  static String get deviceId {
-    var id = _box.get('sync:device') as String?;
-    if (id == null) {
-      id = 'd${Random.secure().nextInt(1 << 32).toRadixString(36)}${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}';
-      _box.put('sync:device', id);
-    }
-    return id;
-  }
+  static String get deviceId => persistentSyncDeviceId();
 
   /// 本机要同步的数据（不含从别的设备并入的统计）。
   static Map<String, dynamic> snapshot() => SyncMerge.snapshot(deviceId);
@@ -267,7 +264,7 @@ class Sync {
   }
 
   static String _currentScope() => jsonEncode([
-    2, // 旧版 ETag 没有记录对应设备统计的时间；升级后重新拉取以建立基准。
+    3, // 升级后重读对端快照，应用旧客户端未处理的备注版本和删除标记。
     url.replaceFirst(RegExp(r'/+$'), ''), user, folder, deviceId, _box.get('sync:restoreGeneration') ?? 0,
     AppPrefs.read(P.syncShelfPrefs, false), AppPrefs.read(P.syncReaderPrefs, false), AppPrefs.read(P.syncAppearance, false), AppPrefs.read(P.syncAvatar, true),
   ]);

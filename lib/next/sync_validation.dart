@@ -1,4 +1,5 @@
 import 'app_prefs.dart';
+import 'note_versions.dart';
 
 bool validVolume(Object? v) => v is Map && v['t'] is String && v['c'] is List && (v['c'] as List).every((c) => c is String) && (v['i'] == null || v['i'] is String);
 
@@ -12,6 +13,30 @@ bool validUpdate(Object? v) => v is Map && const ['aid', 'cid', 'title', 'img', 
 Iterable<Map> validRows(Object? raw, bool Function(Object?) valid) =>
     raw is List ? raw.whereType<Map>().where(valid) : const <Map>[];
 
+/// 校验一本书的版本与正文。旧版的正文可以没有版本，墓碑可以单独存在。
+void validateBookNoteMetadata(Object? notes, Object? metadata) {
+  if ((notes != null && notes is! Map) || metadata is! Map) throw const FormatException('备注数据格式无效');
+  final texts = notes as Map? ?? const {};
+  for (final entry in metadata.entries) {
+    final version = NoteVersion.fromMap(entry.value);
+    if (entry.key is! String || version == null) throw const FormatException('备注版本无效');
+    if (version.deleted ? texts.containsKey(entry.key) : texts[entry.key] is! String) {
+      throw const FormatException('备注版本与正文不一致');
+    }
+  }
+}
+
+void validateSnapshotNotes(Object? notes, Object? metadata) {
+  if (notes != null && (notes is! Map || notes.entries.any((e) => e.key is! String || e.value is! Map))) {
+    throw const FormatException('同步文件的备注格式无效');
+  }
+  if (metadata is! Map) throw const FormatException('同步文件的备注版本格式无效');
+  for (final entry in metadata.entries) {
+    if (entry.key is! String) throw const FormatException('备注的书籍编号无效');
+    validateBookNoteMetadata((notes as Map?)?[entry.key], entry.value);
+  }
+}
+
 /// 同步文件是外部输入。先检查整份快照的身份和统计，错误时不写任何本机数据。
 /// v1/v2 的旧快照允许没有 at；新快照必须有时间，不能绕过过期判断。
 void validateSyncSnapshot(Map<String, dynamic> remote) {
@@ -22,6 +47,7 @@ void validateSyncSnapshot(Map<String, dynamic> remote) {
   }
   final at = remote['at'];
   if ((at != null || version == 3) && (at is! int || at <= 0)) throw const FormatException('同步文件的时间无效');
+  validateSnapshotNotes(remote['notes'], remote.containsKey('noteMeta') ? remote['noteMeta'] : const {});
   final stats = remote['stats'];
   if (stats == null) return; // 旧快照可能没有统计
   bool ints(Object? v) => v is Map && v.keys.every((k) => k is String) && v.values.every((n) => n is int && n >= 0);
