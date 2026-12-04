@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 
 import '../motion.dart';
+import 'page_physics.dart';
 
 /// 外部（点击翻页、朗读等）驱动翻页用。
 class PageCurlController {
@@ -96,7 +97,7 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
   // 拖动状态
   double _startX = 0, _startY = 0, _cornerY = 0, _dy = 0;
   bool _dragging = false;
-  bool _edgeFired = false; // 一次拖动里只通知一次"到头了"，否则会连续切好几章
+  int _edgeDirection = 0; // 没有相邻页时，松手仍拖向章外才换章
 
   void _bindController(PageCurlController? controller) {
     controller
@@ -244,7 +245,7 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
     _startX = d.localPosition.dx;
     _startY = d.localPosition.dy;
     _dragging = true;
-    _edgeFired = false;
+    _edgeDirection = 0;
     _dir = 0;
   }
 
@@ -253,13 +254,11 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
     final dx = d.localPosition.dx - _startX;
     var enteredAnim = false;
     if (_dir == 0) {
+      _edgeDirection = 0;
       if (dx.abs() < 8) return;
       final dir = dx < 0 ? 1 : -1;
       if ((dir == 1 && !_canNext) || (dir == -1 && !_canPrev)) {
-        if (!_edgeFired) {
-          _edgeFired = true;
-          (dir == 1 ? widget.onReachEnd : widget.onReachStart)?.call();
-        }
+        if (dx.abs() >= SwipePagePhysics.commitDistance(_size.width)) _edgeDirection = dir;
         return;
       }
       _dir = dir;
@@ -279,8 +278,13 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
   }
 
   void _onDragEnd(DragEndDetails d) {
+    if (!_dragging) return;
     _dragging = false;
-    if (_dir == 0) return;
+    if (_dir == 0) {
+      if (_edgeDirection > 0) widget.onReachEnd?.call();
+      if (_edgeDirection < 0) widget.onReachStart?.call();
+      return;
+    }
     final v = d.velocity.pixelsPerSecond.dx;
     final complete = _dir == 1 ? (_t > 0.3 || v < -700) : (_t < 0.7 || v > 700);
     _animateTo(_dir == 1 ? (complete ? 1 : 0) : (complete ? 0 : 1), velocity: v);
@@ -410,7 +414,12 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
           onHorizontalDragUpdate: _onDragUpdate,
           onHorizontalDragEnd: _onDragEnd,
           onHorizontalDragCancel: _onDragCancel,
-          child: ClipRect(child: body),
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            // Flutter 可将已赢得手势竞争的 PointerCancel 报成 drag end。
+            onPointerCancel: (_) => _onDragCancel(),
+            child: ClipRect(child: body),
+          ),
         );
       },
     );

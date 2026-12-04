@@ -97,6 +97,7 @@ class _ScrollBodyState extends State<ScrollBody> {
   Duration? _lastAutoReport;
   bool _reportScheduled = false;
   int _restoreToken = 0;
+  double? _layoutWidth;
 
   void _syncBlocks() {
     final text = widget.chapter.text;
@@ -160,7 +161,7 @@ class _ScrollBodyState extends State<ScrollBody> {
     return null;
   }
 
-  void _jumpToOffset(int offset, {bool animate = false, int hopsLeft = 3, int? token}) {
+  void _jumpToOffset(int offset, {bool animate = false, int hopsLeft = 3, int? token, double? firstGuess}) {
     if (!mounted || !_controller.hasClients) return;
     final tok = token ?? ++_restoreToken;
     final pos = _controller.position;
@@ -188,7 +189,7 @@ class _ScrollBodyState extends State<ScrollBody> {
     final frac = (target / widget.chapter.text.length).clamp(0.0, 1.0);
     final double guess;
     if (hopsLeft == 3) {
-      guess = (frac * max).clamp(0.0, max);
+      guess = (firstGuess ?? frac * max).clamp(0.0, max);
     } else {
       // 已挂载块在目标前/后时，按当前视口步长继续逼近目标块
       var minStart = widget.chapter.text.length;
@@ -268,10 +269,33 @@ class _ScrollBodyState extends State<ScrollBody> {
 
   bool get _ownsNav => mounted && (widget.nav == null || identical(widget.nav?._owner, this));
 
+  // 百分比定位沿用滚动范围；把正文段映射到字符，预览和松手共用同一个落点。
+  int? _scrubTextOffset(double fraction) {
+    if (!_ownsNav || !_controller.hasClients || !_controller.position.hasContentDimensions || !widget.chapter.hasBodyText) return null;
+    final pos = _controller.position;
+    final target = fraction * pos.maxScrollExtent;
+    final imageSliver = _imageSliver;
+    final textExtent = imageSliver?.geometry != null ? imageSliver!.constraints.precedingScrollExtent : pos.maxScrollExtent + pos.viewportDimension;
+    if (target >= textExtent || textExtent <= 0) return null;
+    return (target / textExtent * widget.chapter.text.length).floor().clamp(0, widget.chapter.text.length - 1);
+  }
+
   void _bindNav() => widget.nav?.bind(this,
     next: () => _page(1), prev: () => _page(-1), scrollBy: _nudge, autoScrollStep: _autoStep, reportAutoOffset: _reportAutoOffset,
+    previewOffset: _scrubTextOffset,
+    scrollFraction: () {
+      if (!_ownsNav || !_controller.hasClients || !_controller.position.hasContentDimensions) return null;
+      final pos = _controller.position;
+      return pos.maxScrollExtent <= 0 ? 0 : (pos.pixels / pos.maxScrollExtent).clamp(0.0, 1.0);
+    },
     toFraction: (f) {
-      if (_ownsNav && _controller.hasClients) _controller.jumpTo(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
+      if (!_ownsNav || !_controller.hasClients) return;
+      final target = _scrubTextOffset(f);
+      if (target != null && f > 0 && f < 1) {
+        _jumpToOffset(target, firstGuess: f * _controller.position.maxScrollExtent);
+      } else {
+        _controller.jumpTo(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
+      }
     },
   );
 
@@ -437,6 +461,20 @@ class _ScrollBodyState extends State<ScrollBody> {
     final hasText = c.hasBodyText;
     final mediaSize = MediaQuery.sizeOf(context);
     final width = mediaSize.width - widget.margin * 2;
+    // 侧栏开合或窗口变宽时，旧像素位置不再对应原段落。先取排版前的字符，再按新版面定位。
+    if (_layoutWidth != null && _layoutWidth != width && _controller.hasClients && _controller.position.pixels > 0) {
+      final anchor = _charAtTop();
+      final token = ++_restoreToken;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_ownsNav || token != _restoreToken) return;
+        if (anchor > c.text.length && c.images.isNotEmpty) {
+          _restoreImage((anchor - c.text.length - 1).clamp(0, c.images.length - 1), token);
+        } else {
+          _jumpToOffset(anchor, token: token);
+        }
+      });
+    }
+    _layoutWidth = width;
     final imgDecodeSize = Size(math.max(1.0, width), math.max(1.0, mediaSize.height));
     final head = hasText ? PaginateCache.headingHeightCached(widget.title, widget.style, width) : 0.0;
     final viewPadding = MediaQuery.viewPaddingOf(context);
@@ -699,10 +737,10 @@ class _PullBookmarkState extends State<PullBookmark> with SingleTickerProviderSt
     if (!was && next >= _threshold) HapticFeedback.mediumImpact();
   }
 
-  void _release() {
+  void _release({bool commit = true}) {
     final cur = _pull.value;
     if (cur <= 0) return;
-    if (cur >= _threshold) widget.onPull?.call();
+    if (commit && cur >= _threshold) widget.onPull?.call();
     final start = _shown;
     _pull.value = 0;
     final gen = ++_springGen;
@@ -784,15 +822,19 @@ class _PullBookmarkState extends State<PullBookmark> with SingleTickerProviderSt
         );
       },
     );
-    return widget.drag
+    // Flutter 对已经识别的拖动在系统取消时也会派发结束回调。先收回提示，避免结束回调切换书签。
+    return Listener(
+      onPointerCancel: (_) => _release(commit: false),
+      child: widget.drag
         ? GestureDetector(
             supportedDevices: const {PointerDeviceKind.touch, PointerDeviceKind.stylus, PointerDeviceKind.invertedStylus}, // 鼠标拖动留给选字，触控板双指留给翻页
             onVerticalDragUpdate: (d) => _update(_pull.value + d.delta.dy),
             onVerticalDragEnd: (_) => _release(),
-            onVerticalDragCancel: _release,
+            onVerticalDragCancel: () => _release(commit: false),
             child: body,
           )
-        : NotificationListener<ScrollNotification>(onNotification: _onScroll, child: body);
+        : NotificationListener<ScrollNotification>(onNotification: _onScroll, child: body),
+    );
   }
 }
 

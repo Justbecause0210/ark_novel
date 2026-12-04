@@ -24,6 +24,11 @@ class _RulesPageState extends ConsumerState<RulesPage> {
 
   Future<void> _commit(List<ReplaceRule> next) async {
     await ReplaceRules.save(next);
+    _refresh();
+  }
+
+  void _refresh() {
+    if (!mounted) return;
     ref.invalidate(chapterProvider);
     setState(() => _rules = ReplaceRules.all());
   }
@@ -43,8 +48,8 @@ class _RulesPageState extends ConsumerState<RulesPage> {
 
   Future<void> _deleteAt(int index) async {
     final removed = _rules[index];
-    final next = [..._rules]..removeAt(index);
-    await _commit(next);
+    final removedNotes = await ReplaceRules.remove(removed);
+    _refresh();
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -53,10 +58,9 @@ class _RulesPageState extends ConsumerState<RulesPage> {
           content: Text('已删除规则「${removed.kind == RuleKind.replace ? removed.pattern : removed.label}」'),
           action: SnackBarAction(
             label: hz(context, '撤销'),
-            onPressed: () {
-              final restored = [..._rules];
-              restored.insert(index.clamp(0, restored.length), removed);
-              _commit(restored);
+            onPressed: () async {
+              await ReplaceRules.undoRemove(removed, index, removedNotes);
+              _refresh();
             },
           ),
         ),

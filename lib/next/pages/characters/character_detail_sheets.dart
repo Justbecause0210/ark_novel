@@ -230,17 +230,7 @@ class _CharacterDetailSheetState extends ConsumerState<_CharacterDetailSheet> {
 }
 
 /// 阅读器中点击绑定了人物词条的高亮词时弹出的「角色浮窗底栏」。
-Future<void> showCharacterReaderSheet(
-  BuildContext context, {
-  required String aid,
-  required BookCharacter character,
-  required String currentCid,
-  required ReaderPalette palette,
-  required Color accent,
-  required void Function(List<String> searchTerms) onSearchAppearances,
-  required VoidCallback onOpenDictionary,
-  required VoidCallback onChanged,
-}) {
+Future<void> showCharacterReaderSheet(BuildContext context, ReaderPalette palette, Color accent, Widget child) {
   final sheetTheme = readerThemeData(Theme.of(context), palette, accent);
   return showModalBottomSheet<void>(
     context: context,
@@ -249,20 +239,15 @@ Future<void> showCharacterReaderSheet(
     backgroundColor: palette.bg,
     builder: (_) => Theme(
       data: sheetTheme,
-      child: _ReaderCharacterSheet(
-        aid: aid,
-        initial: character,
-        currentCid: currentCid,
-        onSearchAppearances: onSearchAppearances,
-        onOpenDictionary: onOpenDictionary,
-        onChanged: onChanged,
-      ),
+      child: child,
     ),
   );
 }
 
-class _ReaderCharacterSheet extends ConsumerStatefulWidget {
-  const _ReaderCharacterSheet({
+class ReaderCharacterPanel extends ConsumerStatefulWidget {
+  const ReaderCharacterPanel({
+    super.key,
+    this.docked = false,
     required this.aid,
     required this.initial,
     required this.currentCid,
@@ -271,6 +256,7 @@ class _ReaderCharacterSheet extends ConsumerStatefulWidget {
     required this.onChanged,
   });
 
+  final bool docked;
   final String aid;
   final BookCharacter initial;
   final String currentCid;
@@ -279,12 +265,13 @@ class _ReaderCharacterSheet extends ConsumerStatefulWidget {
   final VoidCallback onChanged;
 
   @override
-  ConsumerState<_ReaderCharacterSheet> createState() => _ReaderCharacterSheetState();
+  ConsumerState<ReaderCharacterPanel> createState() => _ReaderCharacterPanelState();
 }
 
-class _ReaderCharacterSheetState extends ConsumerState<_ReaderCharacterSheet> {
+class _ReaderCharacterPanelState extends ConsumerState<ReaderCharacterPanel> {
   late BookCharacter _char = widget.initial;
-  late final TextEditingController _note = TextEditingController(text: BookCharacters.noteOf(widget.initial));
+  late String _savedNote = BookCharacters.noteOf(widget.initial);
+  late final TextEditingController _note = TextEditingController(text: _savedNote);
   bool _revealed = false;
   bool _loadingMoegirl = false;
   String? _moegirlTip;
@@ -295,6 +282,16 @@ class _ReaderCharacterSheetState extends ConsumerState<_ReaderCharacterSheet> {
     BookCharacters.ensureAvatarDirLoaded().then((_) {
       if (mounted) setState(() {});
     });
+  }
+
+  @override
+  void didUpdateWidget(ReaderCharacterPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _char = widget.initial;
+    final latest = BookCharacters.noteOf(_char);
+    if (latest != _savedNote && _note.text == _savedNote) _note.text = latest;
+    _savedNote = latest;
+    if (oldWidget.currentCid != widget.currentCid || oldWidget.initial.spoilerVol != _char.spoilerVol) _revealed = false;
   }
 
   @override
@@ -329,7 +326,7 @@ class _ReaderCharacterSheetState extends ConsumerState<_ReaderCharacterSheet> {
   Future<void> _saveNote() async {
     await BookCharacters.setNote(_char, _note.text);
     widget.onChanged();
-    if (mounted) Navigator.pop(context);
+    if (mounted && !widget.docked) Navigator.pop(context);
   }
 
   @override
@@ -474,27 +471,27 @@ class _ReaderCharacterSheetState extends ConsumerState<_ReaderCharacterSheet> {
                 ),
               ),
               const SizedBox(height: 14),
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
                 children: [
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
                     onPressed: () {
-                      Navigator.pop(context);
+                      if (!widget.docked) Navigator.pop(context);
                       widget.onSearchAppearances(_char.searchTerms);
                     },
                     icon: const Icon(Icons.search, size: 16),
                     label: const Text('搜索全书出场'),
                   ),
-                  const SizedBox(width: 8),
                   TextButton(
                     style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                     onPressed: () {
-                      Navigator.pop(context);
+                      if (!widget.docked) Navigator.pop(context);
                       widget.onOpenDictionary();
                     },
                     child: const Text('人物词典'),
                   ),
-                  const Spacer(),
                   AppReveal(
                     visible: !hideSpoiler,
                     beginScale: 0.92,

@@ -76,6 +76,9 @@ dev_dependencies:
   flutter_launcher_icons: ^0.14.4
 
 flutter:
+  config:
+    # macOS 的 flutter_inappwebview 通过 CocoaPods 构建。
+    enable-swift-package-manager: false
   uses-material-design: true
 
   assets:

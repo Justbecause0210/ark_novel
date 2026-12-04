@@ -32,7 +32,7 @@ import '../volumes.dart';
 import '../widgets.dart';
 import '../x_list.dart';
 import 'book_search_sheet.dart';
-import 'novel_page.dart' show novelProvider;
+import '../novel_providers.dart' show novelProvider;
 
 part 'characters/character_detail_sheets.dart';
 part 'characters/character_bgm_import.dart';

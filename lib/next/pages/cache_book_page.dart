@@ -10,7 +10,7 @@ import '../library.dart' show LibraryStore;
 import '../motion.dart';
 import '../routes.dart';
 import '../widgets.dart';
-import 'novel_page.dart';
+import '../novel_providers.dart';
 import '../text.dart';
 
 /// 单本书的缓存管理：按卷列出章节，标出已缓存的，可选中若干章下载或删除。

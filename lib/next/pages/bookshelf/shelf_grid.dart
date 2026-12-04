@@ -297,34 +297,36 @@ class _ShelfState extends ConsumerState<_Shelf> {
     unawaited(ref.read(updateProvider.notifier).refresh());
   }
 
-  Future<void> _setCats() async {
+  Future<void> _setCats([String? aid]) async {
+    final books = aid == null ? {..._selected} : {aid};
     final lib = ref.read(libraryProvider);
     if (lib.cats.isEmpty) {
       unawaited(context.push(Routes.categories));
       return;
     }
     // 只选了一本时预先勾上它现在的分类
-    final initial = _selected.length == 1 ? lib.books[_selected.first]?.cats ?? const <String>[] : const <String>[];
+    final initial = books.length == 1 ? lib.books[books.first]?.cats ?? const <String>[] : const <String>[];
     final cats = await pickCategories(context, lib.cats, initial);
-    if (cats == null) return;
-    await ref.read(libraryProvider.notifier).setCats(_selected, cats);
-    if (mounted) setState(_selected.clear);
+    if (!mounted || cats == null) return;
+    await ref.read(libraryProvider.notifier).setCats(books, cats);
+    if (mounted && aid == null) setState(_selected.clear);
   }
 
   /// 书架上的封面是第一卷的卷封面，所以换的是第一卷的
-  Future<void> _pickCover() async {
-    final vols = Volumes.of(_selected.first);
+  Future<void> _pickCover([String? aid]) async {
+    final id = aid ?? _selected.first;
+    final vols = Volumes.of(id);
     if (vols.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('先打开一次这本书的详情，目录加载后才能选封面')));
       return;
     }
-    await pickVolumeCover(context, _selected.first, vols.first);
-    if (mounted) setState(_selected.clear);
+    await pickVolumeCover(context, id, vols.first);
+    if (mounted && aid == null) setState(_selected.clear);
   }
 
   /// 改书架上显示的名字（只在本机，网站上不变），留空恢复原名
-  Future<void> _rename() async {
-    final b = ref.read(libraryProvider).books[_selected.first];
+  Future<void> _rename([String? aid]) async {
+    final b = ref.read(libraryProvider).books[aid ?? _selected.first];
     if (b == null) return;
     final controller = TextEditingController(text: b.shown);
     final alts = titleAlternatives(b.title);
@@ -361,9 +363,9 @@ class _ShelfState extends ConsumerState<_Shelf> {
       ),
     );
     WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose()); // 退出动画还在用它，晚一帧再释放
-    if (name == null) return;
+    if (!mounted || name == null) return;
     await ref.read(libraryProvider.notifier).rename(b.aid, name);
-    if (mounted) setState(_selected.clear);
+    if (mounted && aid == null) setState(_selected.clear);
   }
 
   /// 选中的书整本下载离线缓存：一本下完再下一本（同时下会被网站限流），在后台跑，进度在离线缓存页看
@@ -528,6 +530,8 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
                           onRead: (b, cid) => _openAndRefresh(Routes.reader(b.aid, cid), b.aid),
                           onToggleSelect: (b) => _toggle(b.aid),
+                          menuButtonOf: _bookMenuButton,
+                          onContextMenu: _bookContextMenu,
                         )
                       : Shelf3DView(
                           books: books,
@@ -543,6 +547,8 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
                           onRead: (b, cid) => _openAndRefresh(Routes.reader(b.aid, cid), b.aid),
                           onToggleSelect: (b) => _toggle(b.aid),
+                          menuButtonOf: _bookMenuButton,
+                          onContextMenu: _bookContextMenu,
                         ),
               ),
             ),
@@ -567,7 +573,10 @@ class _ShelfState extends ConsumerState<_Shelf> {
               // 一格 = 封面（右边留出后面几卷的边）+ 下面两行字（随系统字号伸缩防溢出）
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: n, mainAxisSpacing: 16, crossAxisSpacing: 14, mainAxisExtent: mainExtent),
               itemCount: books.length,
-              itemBuilder: (context, i) => _stackTile(_windowBook(context, books, i), coverSize: coverSize),
+              itemBuilder: (context, i) {
+                final book = _windowBook(context, books, i);
+                return _coverWithMenu(book, _stackTile(book, coverSize: coverSize));
+              },
             );
           },
         );
@@ -599,7 +608,10 @@ class _ShelfState extends ConsumerState<_Shelf> {
                 ? SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: n, mainAxisSpacing: 8, crossAxisSpacing: 8, childAspectRatio: 0.72)
                 : novelGridDelegate(c.maxWidth, columns: n, textScale: textScale),
             itemCount: books.length,
-            itemBuilder: (context, i) => _gridTile(_windowBook(context, books, i), compact: compact, coverSize: coverSize),
+            itemBuilder: (context, i) {
+              final book = _windowBook(context, books, i);
+              return _coverWithMenu(book, _gridTile(book, compact: compact, coverSize: coverSize));
+            },
           );
         },
       );
@@ -865,13 +877,51 @@ class _ShelfState extends ConsumerState<_Shelf> {
     );
   }
 
+  List<PopupMenuEntry<VoidCallback>> _bookActions(LibBook book) => [
+    PopupMenuItem(value: () => _pickCover(book.aid), child: const Text('换首卷封面')),
+    PopupMenuItem(value: () => _rename(book.aid), child: const Text('改名')),
+    PopupMenuItem(value: () => _setCats(book.aid), child: const Text('分类')),
+    PopupMenuItem(value: () => _toggle(book.aid), child: const Text('选择多本')),
+  ];
+
+  Future<void> _bookContextMenu(LibBook book, Offset globalPosition) async {
+    if (_selected.isNotEmpty) {
+      _toggle(book.aid);
+      return;
+    }
+    final overlay = Navigator.of(context).overlay!.context.findRenderObject() as RenderBox;
+    final anchor = overlay.globalToLocal(globalPosition);
+    final action = await showMenu<VoidCallback>(
+      context: context,
+      position: RelativeRect.fromRect(Rect.fromLTWH(anchor.dx, anchor.dy, 0, 0), Offset.zero & overlay.size),
+      items: _bookActions(book),
+    );
+    if (mounted) action?.call();
+  }
+
+  Widget _bookMenuButton(LibBook book) => PopupMenuButton<VoidCallback>(
+    tooltip: hz(context, '书籍操作'),
+    icon: const Icon(Icons.more_horiz),
+    style: IconButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh),
+    iconSize: 19,
+    padding: EdgeInsets.zero,
+    constraints: const BoxConstraints(minWidth: 136),
+    onSelected: (action) => action(),
+    itemBuilder: (_) => _bookActions(book),
+  );
+
+  Widget _coverWithMenu(LibBook book, Widget tile) => Stack(
+    fit: StackFit.expand,
+    children: [tile, if (_selected.isEmpty) Positioned(top: 2, left: 2, child: _bookMenuButton(book))],
+  );
+
   Widget _gridTile(LibBook b, {required bool compact, required Size coverSize}) {
     final resume = _resume(b);
     final badge = _badge(b);
     if (!compact) {
       return GestureDetector(
         onLongPress: () => _toggle(b.aid),
-        onSecondaryTap: () => _toggle(b.aid),
+        onSecondaryTapUp: (event) => _bookContextMenu(b, event.globalPosition),
         child: NovelCard(
           title: b.shown,
           aid: b.aid,
@@ -894,7 +944,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
           onLongPress: () => _toggle(b.aid),
-          onSecondaryTap: () => _toggle(b.aid),
+          onSecondaryTapUp: (event) => _bookContextMenu(b, event.globalPosition),
           onTap: () => _tap(b),
           child: Stack(
             fit: StackFit.expand,
@@ -937,7 +987,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
         child: GestureDetector(
           onTap: () => !_tapSelects ? _openAndRefresh(Routes.volumes(b.aid), b.aid) : _toggle(b.aid),
           onLongPress: () => _toggle(b.aid),
-          onSecondaryTap: () => _toggle(b.aid),
+          onSecondaryTapUp: (event) => _bookContextMenu(b, event.globalPosition),
           child: _ShelfStackTile(book: b, catId: widget.catId, activeTab: widget.activeTab, badge: badge, coverSize: coverSize),
         ),
       ),
@@ -951,17 +1001,20 @@ class _ShelfState extends ConsumerState<_Shelf> {
     final isSelected = _selected.contains(b.aid);
     final resume = _resume(b);
     return GestureDetector(
-      onSecondaryTap: () => _toggle(b.aid),
+      onSecondaryTapUp: (event) => _bookContextMenu(b, event.globalPosition),
       child: ListTile(
         selected: isSelected,
         leading: SizedBox(width: 40, height: 54, child: _ShelfBookCover(book: b, coverOf: _cover, decodeSize: const Size(40, 54))),
         title: Text(b.shown, maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text([if (n > 0) '未读 $n 章', if (cached > 0) '已缓存 $cached 章', if (b.done) '已完结', if (p == null) '还没读'].join(' · ')),
-        trailing: AppIconSwap(
-          child: isSelected
-              ? Icon(Icons.check_circle, key: const ValueKey('sel'), color: Theme.of(context).colorScheme.primary)
-              : (resume != null ? KeyedSubtree(key: const ValueKey('res'), child: resume) : const SizedBox.shrink(key: ValueKey('none'))),
-        ),
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          AppIconSwap(
+            child: isSelected
+                ? Icon(Icons.check_circle, key: const ValueKey('sel'), color: Theme.of(context).colorScheme.primary)
+                : (resume != null ? KeyedSubtree(key: const ValueKey('res'), child: resume) : const SizedBox.shrink(key: ValueKey('none'))),
+          ),
+          if (_selected.isEmpty) _bookMenuButton(b),
+        ]),
         onTap: () => _tap(b),
         onLongPress: () => _toggle(b.aid),
       ),
@@ -975,6 +1028,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
     padding: EdgeInsets.fromLTRB(0, topPadding, 0, 24),
     header: autoSwitched ? const XNote('自定义排序下自动切换为列表视图，按住右侧把手可拖动调整顺序。') : null,
     itemCount: books.length,
+    buildDefaultDragHandles: false,
     onReorderItem: (from, to) {
       final list = [...books];
       list.insert(to, list.removeAt(from));
@@ -983,12 +1037,20 @@ class _ShelfState extends ConsumerState<_Shelf> {
     },
     itemBuilder: (context, i) {
       final book = _windowBook(context, books, i);
-      return ListTile(
+      return GestureDetector(
         key: ValueKey(book.aid),
-        leading: SizedBox(width: 40, height: 54, child: _ShelfBookCover(book: book, coverOf: _cover, decodeSize: const Size(40, 54))),
-        title: Text(book.shown, maxLines: 2, overflow: TextOverflow.ellipsis),
-        trailing: ReorderableDragStartListener(index: i, child: const Icon(Icons.drag_handle)),
-        onTap: () => context.push(Routes.novel(book.aid)),
+        onSecondaryTapUp: (event) => _bookContextMenu(book, event.globalPosition),
+        child: ListTile(
+          selected: _selected.contains(book.aid),
+          leading: SizedBox(width: 40, height: 54, child: _ShelfBookCover(book: book, coverOf: _cover, decodeSize: const Size(40, 54))),
+          title: Text(book.shown, maxLines: 2, overflow: TextOverflow.ellipsis),
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            if (_selected.isEmpty) _bookMenuButton(book),
+            ReorderableDragStartListener(index: i, child: const SizedBox.square(dimension: 40, child: Icon(Icons.drag_handle))),
+          ]),
+          onLongPress: () => _toggle(book.aid),
+          onTap: () => _tap(book),
+        ),
       );
     },
   );

@@ -13,6 +13,7 @@ import 'package:ark_novel/next/data.dart';
 import 'package:ark_novel/next/read_state.dart';
 import 'package:ark_novel/next/updates.dart';
 import 'package:ark_novel/next/sync.dart';
+import 'package:ark_novel/next/sync_refresh.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';

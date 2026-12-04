@@ -206,24 +206,7 @@ class ReaderTtsBar extends StatelessWidget {
 }
 
 /// 打开目录 / 书签 / 摘录 / 备注弹窗（统一套用阅读器当前明暗主题，支持下拉关闭，目录按展开态懒构建）。
-Future<void> showReaderCatalogueSheet(
-  BuildContext context, {
-  required String aid,
-  String bookTitle = '',
-  required List<CatVolume> volumes,
-  required String currentCid,
-  required ReaderPalette palette,
-  required Color accent,
-  required Future<(int, int)?> Function(BuildContext ctx, Bookmark b) resolveBookmarkPage,
-  required void Function(String cid) onSelectChapter,
-  required void Function(Bookmark b) onSelectBookmark,
-  void Function(HighlightEntry h)? onSelectHighlight,
-  void Function(HighlightEntry h)? onEditHighlight,
-  required void Function(ReplaceRule rule) onEditNote,
-  VoidCallback? onOpenCharacters,
-  VoidCallback? onBookmarksChanged,
-  VoidCallback? onHighlightsChanged,
-}) {
+Future<void> showReaderCatalogueSheet(BuildContext context, ReaderPalette palette, Color accent, Widget Function(ScrollController) builder) {
   final sheetTheme = readerThemeData(Theme.of(context), palette, accent);
   return showModalBottomSheet<void>(
     context: context,
@@ -235,22 +218,7 @@ Future<void> showReaderCatalogueSheet(
       child: DraggableScrollableSheet(
         expand: false,
         initialChildSize: 0.75,
-        builder: (sheetCtx, scroll) => _ReaderCatalogueSheet(
-          aid: aid,
-          bookTitle: bookTitle,
-          volumes: volumes,
-          currentCid: currentCid,
-          scrollController: scroll,
-          resolveBookmarkPage: resolveBookmarkPage,
-          onSelectChapter: onSelectChapter,
-          onSelectBookmark: onSelectBookmark,
-          onSelectHighlight: onSelectHighlight,
-          onEditHighlight: onEditHighlight,
-          onEditNote: onEditNote,
-          onOpenCharacters: onOpenCharacters,
-          onBookmarksChanged: onBookmarksChanged,
-          onHighlightsChanged: onHighlightsChanged,
-        ),
+        builder: (_, scroll) => builder(scroll),
       ),
     ),
   );
@@ -273,8 +241,10 @@ class _ChapterRow extends _CatRow {
   final CatChapter chapter;
 }
 
-class _ReaderCatalogueSheet extends StatefulWidget {
-  const _ReaderCatalogueSheet({
+class ReaderCataloguePanel extends StatefulWidget {
+  const ReaderCataloguePanel({
+    super.key,
+    this.docked = false,
     required this.aid,
     required this.bookTitle,
     required this.volumes,
@@ -291,6 +261,7 @@ class _ReaderCatalogueSheet extends StatefulWidget {
     this.onHighlightsChanged,
   });
 
+  final bool docked;
   final String aid;
   final String bookTitle;
   final List<CatVolume> volumes;
@@ -307,10 +278,10 @@ class _ReaderCatalogueSheet extends StatefulWidget {
   final VoidCallback? onHighlightsChanged;
 
   @override
-  State<_ReaderCatalogueSheet> createState() => _ReaderCatalogueSheetState();
+  State<ReaderCataloguePanel> createState() => _ReaderCataloguePanelState();
 }
 
-class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with SingleTickerProviderStateMixin {
+class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with SingleTickerProviderStateMixin {
   late final TabController _tabs = TabController(length: 4, vsync: this)..addListener(_onTabChanged);
   final _currentKey = GlobalKey();
   late final Set<int> _expanded;
@@ -335,6 +306,16 @@ class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with Singl
     _tabs.removeListener(_onTabChanged);
     _tabs.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(ReaderCataloguePanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.currentCid != widget.currentCid || oldWidget.volumes != widget.volumes) {
+      final index = widget.volumes.indexWhere((v) => v.chapters.any((c) => c.cid == widget.currentCid));
+      if (index >= 0) _expanded.add(index);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToCurrent());
+    }
   }
 
   void _onTabChanged() {
@@ -433,7 +414,7 @@ class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with Singl
                 ],
               ),
               onTap: () {
-                Navigator.pop(context);
+                if (!widget.docked) Navigator.pop(context);
                 widget.onSelectChapter(c.cid);
               },
             );
@@ -479,7 +460,7 @@ class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with Singl
                       },
                     ),
                     onTap: () {
-                      Navigator.pop(context);
+                      if (!widget.docked) Navigator.pop(context);
                       widget.onSelectBookmark(b);
                     },
                   );
@@ -564,7 +545,7 @@ class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with Singl
                             tooltip: hz(context, '编辑摘录'),
                             icon: Icon(Icons.edit_outlined, size: 18, color: scheme.onSurfaceVariant),
                             onPressed: () {
-                              Navigator.pop(context);
+                              if (!widget.docked) Navigator.pop(context);
                               widget.onEditHighlight!(h);
                             },
                           ),
@@ -580,7 +561,7 @@ class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with Singl
                       ],
                     ),
                     onTap: () {
-                      Navigator.pop(context);
+                      if (!widget.docked) Navigator.pop(context);
                       widget.onSelectHighlight?.call(h);
                     },
                   );
@@ -602,7 +583,7 @@ class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with Singl
                       subtitle: Text('管理本书人物档案、自动高亮与防剧透笔记', style: TextStyle(color: scheme.onSurfaceVariant)),
                       trailing: Icon(Icons.chevron_right, color: scheme.onSurfaceVariant),
                       onTap: () {
-                        Navigator.pop(context);
+                        if (!widget.docked) Navigator.pop(context);
                         openChars();
                       },
                     ),
@@ -623,7 +604,7 @@ class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with Singl
                       title: const Text('人物 / 设定词典'),
                       trailing: Icon(Icons.chevron_right, color: scheme.onSurfaceVariant),
                       onTap: () {
-                        Navigator.pop(context);
+                        if (!widget.docked) Navigator.pop(context);
                         openChars();
                       },
                     );
@@ -635,7 +616,7 @@ class _ReaderCatalogueSheetState extends State<_ReaderCatalogueSheet> with Singl
                     subtitle: Text(notes[r.id]!, maxLines: 3, overflow: TextOverflow.ellipsis, style: TextStyle(color: scheme.onSurfaceVariant)),
                     trailing: Icon(Icons.edit_outlined, size: 18, color: scheme.onSurfaceVariant),
                     onTap: () {
-                      Navigator.pop(context);
+                      if (!widget.docked) Navigator.pop(context);
                       widget.onEditNote(r);
                     },
                   );
@@ -771,6 +752,8 @@ Future<void> showReaderTtsSheet(
 Future<void> showReaderSettingsSheet(
   BuildContext hostContext, {
   required int initialTab,
+  bool sidebarOpen = false,
+  VoidCallback? onToggleSidebar,
   required ValueChanged<int> onTabChanged,
   required VoidCallback onOpenTtsSettings,
   required Future<void> Function() onOpenMoreSettings,
@@ -813,14 +796,25 @@ Future<void> showReaderSettingsSheet(
                     height: MediaQuery.sizeOf(context).height * 0.56,
                     child: Column(
                       children: [
-                        XSegments<int>(
-                          value: currentTab,
-                          options: const {0: '显示', 1: '排版', 2: '翻页'},
-                          onChanged: (v) {
-                            setSheet(() => currentTab = v);
-                            onTabChanged(v);
-                          },
-                        ),
+                        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                          if (prefs.wideSidebar && MediaQuery.sizeOf(hostContext).width >= 900 && onToggleSidebar != null)
+                            IconButton(
+                              tooltip: hz(context, sidebarOpen ? '收起侧栏' : '展开侧栏'),
+                              icon: Icon(sidebarOpen ? Icons.chevron_right : Icons.chevron_left),
+                              onPressed: () {
+                                Navigator.pop(context);
+                                onToggleSidebar();
+                              },
+                            ),
+                          Flexible(child: XSegments<int>(
+                            value: currentTab,
+                            options: const {0: '显示', 1: '排版', 2: '翻页'},
+                            onChanged: (v) {
+                              setSheet(() => currentTab = v);
+                              onTabChanged(v);
+                            },
+                          )),
+                        ]),
                         Expanded(
                           child: _ScrollFade(
                             color: pal.bg,
@@ -1011,6 +1005,7 @@ Future<void> showReaderSettingsSheet(
                                           ],
                                         ),
                                       ),
+                                      XSwitch(title: '宽屏阅读侧栏', value: prefs.wideSidebar, onChanged: (v) => set(prefs.copyWith(wideSidebar: v))),
                                       XSwitch(title: '沉浸式阅读', value: prefs.fullscreen, onChanged: (v) => set(prefs.copyWith(fullscreen: v))),
                                       XSwitch(title: '页脚信息', value: prefs.showStatus, onChanged: (v) => set(prefs.copyWith(showStatus: v))),
                                       XTile(
