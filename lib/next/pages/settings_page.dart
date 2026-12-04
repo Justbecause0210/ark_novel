@@ -27,7 +27,7 @@ import '../security.dart';
 import '../session.dart';
 import '../settings.dart';
 import '../swipe.dart';
-import '../sync.dart' show refreshAllSyncedProviders;
+import '../sync_refresh.dart';
 import '../theme.dart';
 import '../theme_squire.dart';
 import '../unlock.dart';

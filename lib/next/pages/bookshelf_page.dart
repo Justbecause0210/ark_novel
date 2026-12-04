@@ -26,6 +26,7 @@ import '../routes.dart';
 import '../session.dart';
 import '../settings.dart';
 import '../shelf_3d.dart';
+import '../shelf_options.dart';
 import '../shelf_spine.dart';
 import '../shelf_tabs.dart';
 import '../theme.dart';
@@ -40,6 +41,8 @@ import 'categories_page.dart';
 import 'cover_picker_page.dart';
 import 'volumes_page.dart';
 import '../text.dart';
+
+export '../shelf_options.dart';
 
 part 'bookshelf/shelf_options.dart';
 part 'bookshelf/resume_bar.dart';

@@ -16,6 +16,7 @@ import 'package:ark_novel/next/settings.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:ark_novel/next/pages/bookshelf_page.dart' show ShelfOptions, ShelfSort, shelfOptionsProvider;
 import 'package:ark_novel/next/sync.dart';
+import 'package:ark_novel/next/sync_refresh.dart';
 import 'package:ark_novel/next/volumes.dart';
 
 void main() {

@@ -39,7 +39,7 @@ import '../motion.dart';
 import '../net_state.dart';
 import '../pages/book_search_sheet.dart';
 import '../pages/characters_page.dart';
-import '../pages/novel_page.dart';
+import '../novel_providers.dart';
 import '../pages/rules_page.dart' show showRuleDialog;
 import '../progress.dart';
 import '../read_state.dart';

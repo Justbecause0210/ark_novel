@@ -25,7 +25,7 @@ import '../volume_covers.dart';
 import '../volumes.dart' show Vol, Volumes, volumeChangeForProvider;
 import '../widgets.dart';
 import 'cover_picker_page.dart';
-import 'novel_page.dart';
+import '../novel_providers.dart';
 import '../text.dart';
 
 part 'volumes/volume_stack.dart';
