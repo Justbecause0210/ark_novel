@@ -290,6 +290,7 @@ class _BodyState extends ConsumerState<_Body> {
     final read = ReadState.readView(aid);
     final markedCids = Bookmarks.bookmarkedCids(aid);
     final doneVols = Volumes.done(aid);
+    final swipe = ref.watch(swipePrefsProvider);
     final unread = _unreadCount(read, Volumes.of(aid));
     final latest = _latestChapters;
     final startCid = progress?.cid ?? _firstCid();
@@ -543,7 +544,11 @@ class _BodyState extends ConsumerState<_Body> {
           ],
         ),
         Text(
-          '左右滑动章节可标已读或加书签 · 长按或右键章节可多选缓存',
+          [
+            if (_picked.isEmpty && swipe.right != SwipeAct.off) '右滑：${swipe.right.label}',
+            if (_picked.isEmpty && swipe.left != SwipeAct.off) '左滑：${swipe.left.label}',
+            '长按或右键章节可多选缓存',
+          ].join(' · '),
           style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
         ),
         const SizedBox(height: 4),
