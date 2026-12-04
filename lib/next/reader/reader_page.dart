@@ -39,7 +39,7 @@ import '../motion.dart';
 import '../net_state.dart';
 import '../pages/book_search_sheet.dart';
 import '../pages/characters_page.dart';
-import '../pages/novel_page.dart';
+import '../novel_providers.dart';
 import '../pages/rules_page.dart' show showRuleDialog;
 import '../progress.dart';
 import '../read_state.dart';
@@ -57,6 +57,7 @@ import '../widgets.dart';
 import 'auto_scroll.dart';
 import 'paginator.dart';
 import 'reader_bg.dart';
+import 'jump_history.dart';
 import 'reader_body.dart';
 import 'reader_chrome.dart';
 import 'reader_sheets.dart';
@@ -151,9 +152,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   DateTime _scrubUntil = DateTime(0);
   bool get _scrubbing => DateTime.now().isBefore(_scrubUntil);
   void _beginScrub() => _scrubUntil = DateTime.now().add(const Duration(milliseconds: 650));
-  // 返回之前的位置（Kindle 那样）：拖进度条、切章、从目录跳走前记下离开的位置，菜单里出一个「返回」按钮，点了能来回切
-  ({String cid, int offset, String title, String label})? _back;
-  int _backTurns = 0; // 跳走后又自己翻了几页：翻够 3 页就当已经接着读下去了，不再提示返回
+  final _history = ReaderJumpHistory();
+  ReaderLocation? get _back => _history.previous;
   bool _showBackBanner = false;
   Timer? _backBannerTimer;
   String? _bookTitle;
@@ -164,6 +164,92 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   late final ReaderAutoScrollController _autoScroll;
   final _pace = ReaderPaceCache();
   int _bookmarkPanel = 0;
+  final _sidebarScroll = ScrollController();
+  bool _sidebarOpen = false;
+  double? _windowBodyWidth;
+  double _reservedWidth = 0;
+  bool _awaitingResize = false;
+  late final _sidebarSlide = AnimationController(vsync: this, duration: AppMotion.standard);
+  late final _sidebarPosition = Tween(begin: const Offset(1, 0), end: Offset.zero)
+      .chain(CurveTween(curve: AppMotion.decelerate)).animate(_sidebarSlide);
+  int _sidebarRequest = 0;
+  static const _sidebarChannel = MethodChannel('ark/reader_sidebar');
+  bool get _macSidebar => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  String? _sidebarCharacterId;
+
+  bool _allowsSidebar(ReaderPrefs prefs) =>
+      prefs.wideSidebar && (MediaQuery.sizeOf(context).width >= 900 || (_macSidebar && _sidebarOpen));
+  static const double _sidebarWidth = 340;
+
+  double _sidebarExtent(ReaderPrefs prefs) {
+    final width = MediaQuery.sizeOf(context).width;
+    if (!_macSidebar) return _allowsSidebar(prefs) && _sidebarOpen ? _sidebarWidth : 0;
+    if (_windowBodyWidth case final base?) {
+      // AppKit's method reply and Flutter's resize frame can arrive in either order.
+      // Use only the window area already delivered to this frame.
+      final growth = (width - base).clamp(0.0, _sidebarWidth);
+      if (!_awaitingResize && (growth - _reservedWidth).abs() < 0.01) {
+        _windowBodyWidth = null;
+      }
+      return growth;
+    }
+    return _reservedWidth;
+  }
+
+  Future<bool> _setSidebar(bool open) async {
+    if (open == _sidebarOpen) return true;
+    final generation = ++_sidebarRequest;
+    final currentWidth = MediaQuery.sizeOf(context).width;
+    final reduce = AppMotion.reduce(context);
+    setState(() {
+      if (_macSidebar) _windowBodyWidth ??= currentWidth - _reservedWidth;
+      _awaitingResize = _macSidebar;
+      _sidebarOpen = open;
+    });
+    if (!_macSidebar) return true;
+    if (!open && !reduce) {
+      try {
+        await _sidebarSlide.reverse().orCancel;
+      } on TickerCanceled {
+        return true;
+      }
+      if (!mounted || generation != _sidebarRequest) return true;
+    }
+    final double width;
+    try {
+      width = await _sidebarChannel.invokeMethod<double>('resize', {'open': open}) ?? 0;
+    } on PlatformException {
+      if (mounted && generation == _sidebarRequest) {
+        setState(() {
+          _awaitingResize = false;
+          _sidebarOpen = _reservedWidth > 0;
+          _sidebarSlide.value = _sidebarOpen ? 1 : 0;
+        });
+      }
+      return false;
+    }
+    if (!mounted || generation != _sidebarRequest) return true;
+    setState(() {
+      _awaitingResize = false;
+      _reservedWidth = width;
+      _sidebarOpen = width > 0;
+      if (!reduce && _sidebarOpen) {
+        _sidebarSlide.forward();
+      } else {
+        _sidebarSlide.value = _sidebarOpen ? 1 : 0;
+      }
+    });
+    return !open || width > 0;
+  }
+
+  Future<void> _toggleSidebar() async {
+    final open = !_sidebarOpen;
+    final ok = await _setSidebar(open);
+    if (mounted && open && !ok && !_sidebarOpen) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请将窗口向右移，为左侧栏留出空间；全屏时请先退出全屏')));
+    }
+  }
+
   List<CatVolume>? _catalogue;
   List<CatChapter> _chapters = const [];
   Map<String, int> _chapterIndex = const {};
@@ -291,6 +377,20 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   @override
   void initState() {
     super.initState();
+    if (_macSidebar) {
+      _sidebarChannel.setMethodCallHandler((call) async {
+        if (mounted && call.method == 'closed') {
+          setState(() {
+            _sidebarRequest++;
+            _sidebarOpen = false;
+            _windowBodyWidth = null;
+            _reservedWidth = 0;
+            _awaitingResize = false;
+            _sidebarSlide.value = 0;
+          });
+        }
+      });
+    }
     NextApp.markReaderActive(true);
     final initPrefs = ref.read(readerPrefsProvider);
     if (initPrefs.font == 2) FontStore.ensureLoaded().ignore();
@@ -472,6 +572,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   @override
   void dispose() {
+    if (_macSidebar) {
+      _sidebarChannel.setMethodCallHandler(null);
+      if (_sidebarOpen || _windowBodyWidth != null || _reservedWidth > 0) _sidebarChannel.invokeMethod<double>('resize', {'open': false}).ignore();
+    }
     NextApp.markReaderActive(false);
     _routeAnim?.removeStatusListener(_onRouteStatus);
     _routeAnim = null;
@@ -511,6 +615,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     _status.dispose();
     _pos.dispose();
     _slide.dispose();
+    _sidebarSlide.dispose();
+    _sidebarScroll.dispose();
     _nav.page.dispose();
     _autoScroll.dispose();
     _tts.dispose();
@@ -548,6 +654,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     final key = e.logicalKey;
     final shift = HardwareKeyboard.instance.isShiftPressed;
+    final command = HardwareKeyboard.instance.isMetaPressed;
+    final alt = HardwareKeyboard.instance.isAltPressed;
+    if ((command && (key == LogicalKeyboardKey.bracketLeft || key == LogicalKeyboardKey.bracketRight)) ||
+        (alt && (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight))) {
+      if (e is KeyDownEvent) _moveHistory(forward: key == LogicalKeyboardKey.bracketRight || key == LogicalKeyboardKey.arrowRight);
+      return KeyEventResult.handled;
+    }
     final scroll = mode == 0;
     if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.pageDown || (key == LogicalKeyboardKey.space && !shift)) {
       _autoScroll.pauseByUser();
@@ -562,9 +675,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _autoScroll.pauseByUser();
       scroll ? _nav.scrollBy?.call(-80) : _nav.prev?.call();
     } else if (key == LogicalKeyboardKey.bracketRight && next != null) {
-      _go(next.cid);
+      _jump(next.cid);
     } else if (key == LogicalKeyboardKey.bracketLeft && prev != null) {
-      _go(prev.cid);
+      _jump(prev.cid);
     } else if (key == LogicalKeyboardKey.escape) {
       _bar ? _toggleBar() : _leaveReader();
     } else {
@@ -611,7 +724,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// 跳到某章的某个位置。[offset] 默认章首；往前翻章时传 [kToEnd]，落在上一章的最后一页。
   /// 手动切章会停掉朗读（[keepTts] 是朗读自己读完一章后的自动续读）；往后翻时把离开的这章标为已读。
   /// [lead] 和 [seamless] 是从正文翻进相邻章节时用的：画面已经翻到位了，不再放换章动画。
-  void _go(String cid, {int offset = 0, bool keepTts = false, bool keepAutoScroll = false, int lead = 0, bool seamless = false}) {
+  void _go(String cid, {int offset = 0, bool keepTts = false, bool keepAutoScroll = false, int lead = 0, bool seamless = false, bool browsing = false, bool keepMenu = false}) {
     if (cid == _cid && offset == _offset) return;
     if (cid != _cid && ref.read(readerPrefsProvider).chapterToast) {
       final t = _chapterById(cid)?.title;
@@ -626,7 +739,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _autoScroll.pauseByUser();
     }
     final next = _nextChapter;
-    final forward = next != null && cid == next.cid;
+    final forward = !browsing && next != null && cid == next.cid;
     final leavingLocked = ref.read(chapterProvider((widget.aid, _cid))).value?.locked == true;
     // 往后翻出了这一卷、这卷刚好读完：换过去之后弹庆祝卡片
     final finished = forward && !leavingLocked && Volumes.indexOf(widget.aid, cid) != Volumes.indexOf(widget.aid, _cid) ? _justFinished() : null;
@@ -644,7 +757,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _initial = offset;
       _shown = null;
       _epoch++;
-      _bar = false;
+      if (!keepMenu) _bar = false;
     });
   }
 
@@ -704,7 +817,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   /// 这章是一卷的第一章时，那一卷的封面（宽屏双页才用）
   String? _coverOf(String cid, ReaderPrefs prefs, String fallback) {
-    if (!prefs.dual || MediaQuery.sizeOf(context).width < 900) return null;
+    final width = MediaQuery.sizeOf(context).width - _sidebarExtent(prefs);
+    if (!prefs.dual || width < 900) return null;
     return volumeCoverOf(ref, widget.aid, cid, fallback);
   }
 
@@ -718,11 +832,20 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     ReadState.mark(widget.aid, _cid, len);
   }
 
-  void _markBack() {
+  void _jump(String cid, {int offset = 0}) {
+    if (cid == _cid && offset == _offset) return;
+    _markBack();
+    _go(cid, offset: offset, browsing: true);
+  }
+
+  ReaderLocation get _location {
     final len = ref.read(chapterProvider((widget.aid, _cid))).value?.text.length ?? 0;
     final label = ref.read(readerPrefsProvider).mode == 0 ? '${len == 0 ? 0 : (_offset * 100 ~/ len).clamp(0, 100)}%' : '第 ${_nav.page.value.$1 + 1} 页';
-    _back = (cid: _cid, offset: _offset, title: _chapterTitle, label: label);
-    _backTurns = 0;
+    return (cid: _cid, offset: _offset, title: _chapterById(_cid)?.title ?? _chapterTitle, label: label);
+  }
+
+  void _markBack() {
+    _history.record(_location);
     _backBannerTimer?.cancel();
     _showBackBanner = true;
     _backBannerTimer = Timer(const Duration(seconds: 5), () {
@@ -730,28 +853,22 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     });
   }
 
-  /// 回到记下的位置，同时把现在的位置记成新的「返回」点
-  void _returnBack() {
-    final b = _back;
-    if (b == null) return;
+  void _returnBack() => _moveHistory(forward: false);
+
+  void _moveHistory({required bool forward}) {
+    final target = _history.move(_location, forward: forward);
+    if (target == null) return;
     _backBannerTimer?.cancel();
     _showBackBanner = false;
-    _markBack();
-    if (b.cid != _cid) {
-      _go(b.cid, offset: b.offset);
+    _beginScrub();
+    if (target.cid == _cid && target.offset == _offset) {
+      setState(() {});
       return;
     }
-    ReadingProgress.save(widget.aid, _cid, b.offset);
-    _beginScrub(); // 重新定位触发的保存进度不收起菜单、不算翻页
-    setState(() {
-      _initial = b.offset;
-      _shown = null;
-      _epoch++;
-    });
+    _go(target.cid, offset: target.offset, browsing: true, keepMenu: true);
   }
 
   void _saveOffset(int offset) {
-    if (_back != null && !_scrubbing && offset != _offset && ++_backTurns >= 3) _back = null;
     // 翻了页（点、滑、音量键）就收起菜单；拖底部进度条跳页、朗读/自动阅读跟着翻页时不收
     if (_bar && !_scrubbing && !_tts.isFollowing && !_autoScroll.isStepping && offset != _offset) {
       setState(() => _bar = false);
@@ -932,11 +1049,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       ),
     );
     if (picked == null) return;
-    await ReplaceRules.save(
-      old == null
-          ? [...rules, ReplaceRule(pattern: pattern, replacement: '', kind: RuleKind.color, color: picked, id: 'c${DateTime.now().microsecondsSinceEpoch}', aid: widget.aid)]
-          : [for (final r in rules) if (!identical(r, old)) r else if (picked != -1) r.copyWith(color: picked)],
-    );
+    if (old != null && picked == -1) {
+      await ReplaceRules.remove(old);
+    } else {
+      final current = ReplaceRules.all();
+      await ReplaceRules.save(
+        old == null
+            ? [...current, ReplaceRule(pattern: pattern, replacement: '', kind: RuleKind.color, color: picked, id: 'c${DateTime.now().microsecondsSinceEpoch}', aid: widget.aid)]
+            : [for (final r in current) r.id == old.id ? r.copyWith(color: picked) : r],
+      );
+    }
     if (mounted) ref.invalidate(chapterProvider);
   }
 
@@ -948,7 +1070,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   /// 点高亮文字：显示并修改备注，也可以换颜色、取消高亮。
   Future<void> _editNote(ReplaceRule rule) async {
-    final controller = TextEditingController(text: RuleNotes.get(widget.aid, rule.id));
+    final initialText = RuleNotes.get(widget.aid, rule.id);
+    final controller = TextEditingController(text: initialText);
     var color = rule.color;
     final result = await showDialog<String>(
       context: context,
@@ -976,13 +1099,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose()); // 弹窗关掉的这一帧还在用
     if (result == null) return;
     final text = controller.text;
-    final rules = ReplaceRules.all();
     if (result == 'remove') {
-      await ReplaceRules.save([for (final r in rules) if (r.id != rule.id) r]);
-      await RuleNotes.set(widget.aid, rule.id, '');
+      await ReplaceRules.remove(rule);
     } else {
-      await RuleNotes.set(widget.aid, rule.id, text);
-      if (color != rule.color) await ReplaceRules.save([for (final r in rules) r.id == rule.id ? r.copyWith(color: color) : r]);
+      if (text != initialText) await RuleNotes.set(widget.aid, rule.id, text);
+      if (color != rule.color) await ReplaceRules.save([for (final r in ReplaceRules.all()) r.id == rule.id ? r.copyWith(color: color) : r]);
     }
     if (mounted) {
       ref.invalidate(chapterProvider);
@@ -1083,6 +1204,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     _chapterTitle = title;
     final f = FontStore.resolve(prefs.font);
     final style = readerStyle(prefs, palette.fg, family: f.family, fallback: f.fallback);
+    ref.watch(bookCharactersChangesProvider);
     final noted = RuleNotes.keysView(widget.aid);
     final addon = ref.watch(unlockAddonProvider);
     final bottomPad = MediaQuery.viewPaddingOf(context).bottom;
@@ -1120,15 +1242,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           : null,
     );
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: overlayStyle,
-      child: PopScope(
-        canPop: !_bar,
-        onPopInvokedWithResult: (didPop, _) {
-          if (didPop) _autoScroll.stop();
-          if (!didPop && _bar) _toggleBar();
-        },
-        child: Focus(
+    ref.listen(readerPrefsProvider.select((p) => p.wideSidebar), (_, enabled) {
+      if (!enabled && _sidebarOpen) unawaited(_setSidebar(false));
+    });
+    final readingSurface = Focus(
           autofocus: true,
           onKeyEvent: (_, e) => _onKey(e, prev, next, prefs.mode),
           child: Listener(
@@ -1534,19 +1651,22 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                         builder: (context, slide, _) {
                                           final paged = prefs.mode != 0;
                                           final c = content.value!;
-                                          final len = c.text.length;
-                                          final imgs = c.images.length;
                                           final total = paged ? pg.$2 : 100;
-                                          final cur = paged
-                                              ? pg.$1
-                                              : (len > 0
-                                                    ? (_pos.value * 100 ~/ len).clamp(0, 100)
-                                                    : (imgs > 1 && _pos.value > 0 ? ((_pos.value - 1) * 100 ~/ (imgs - 1)).clamp(0, 100) : 0));
+                                          final sliderMax = paged ? total - 1 : 100;
+                                          final cur = paged ? pg.$1.toDouble() : 100 * (_nav.scrollFraction?.call() ?? 0.0);
                                           final shown = (slide ?? cur.toDouble()).round();
                                           final label = paged ? '${shown + 1} / $total' : '$shown%';
+                                          final targetOffset = slide == null ? null : _nav.previewOffset?.call(paged ? shown.toDouble() : slide / 100);
+                                          final excerpt = targetOffset == null ? '' : c.excerptAt(targetOffset);
                                           return Column(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
+                                              if (excerpt.isNotEmpty)
+                                                Padding(
+                                                  key: const ValueKey('reader_scrub_preview'),
+                                                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+                                                  child: Text(excerpt, maxLines: 2, overflow: TextOverflow.ellipsis, style: appTheme.textTheme.bodyMedium?.copyWith(color: palette.fg)),
+                                                ),
                                               Padding(
                                                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
                                                 child: Row(
@@ -1571,7 +1691,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                       child: _back == null
                                                           ? const SizedBox.shrink()
                                                           : ConstrainedBox(
-                                                              constraints: const BoxConstraints(maxWidth: 220),
+                                                              constraints: BoxConstraints(maxWidth: (MediaQuery.sizeOf(context).width * 0.4).clamp(80, 220).toDouble()),
                                                               child: TextButton.icon(
                                                                 style: TextButton.styleFrom(foregroundColor: palette.fg, visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 10), side: BorderSide(color: palette.fg.withValues(alpha: 0.25))),
                                                                 onPressed: _returnBack,
@@ -1580,6 +1700,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                               ),
                                                             ),
                                                     ),
+                                                    if (_history.next != null && slide == null)
+                                                      IconButton(
+                                                        tooltip: hz(context, '前进到下一处'),
+                                                        icon: const Icon(Icons.redo_rounded),
+                                                        onPressed: () => _moveHistory(forward: true),
+                                                      ),
                                                   ],
                                                 ),
                                               ),
@@ -1593,26 +1719,30 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                     onPressed: prev == null
                                                         ? null
                                                         : () {
-                                                            _markBack();
-                                                            _go(prev.cid);
+                                                            _jump(prev.cid);
                                                           },
                                                   ),
                                                   Expanded(
                                                     child: total > 1
                                                         ? SliderTheme(
                                                             data: _menuSlider(context, accent, palette),
-                                                            child: Slider(
-                                                              min: 0,
-                                                              max: (total - 1).toDouble(),
-                                                              divisions: paged ? total - 1 : null,
-                                                              value: (slide ?? cur.toDouble()).clamp(0, total - 1).toDouble(),
-                                                              onChanged: (v) => _slide.value = v,
-                                                              onChangeEnd: (v) {
-                                                                _slide.value = null;
-                                                                _markBack();
-                                                                _beginScrub(); // 跳页（含仿真翻页动画完成时）触发的保存进度不收起菜单
-                                                                paged ? _nav.toPage?.call(v.round()) : _nav.toFraction?.call(v / 100);
-                                                              },
+                                                            child: Listener(
+                                                              onPointerCancel: (_) => _slide.value = null,
+                                                              child: Slider(
+                                                                min: 0,
+                                                                max: sliderMax.toDouble(),
+                                                                divisions: paged ? total - 1 : null,
+                                                                value: (slide ?? cur.toDouble()).clamp(0, sliderMax).toDouble(),
+                                                                onChanged: (v) => _slide.value = v,
+                                                                onChangeEnd: (v) {
+                                                                  if (_slide.value == null) return;
+                                                                  _slide.value = null;
+                                                                  if (paged ? v.round() == pg.$1 : (v - cur).abs() < 0.0001) return;
+                                                                  _markBack();
+                                                                  _beginScrub(); // 跳页（含仿真翻页动画完成时）触发的保存进度不收起菜单
+                                                                  paged ? _nav.toPage?.call(v.round()) : _nav.toFraction?.call(v / 100);
+                                                                },
+                                                              ),
                                                             ),
                                                           )
                                                         : const SizedBox(height: 48),
@@ -1625,8 +1755,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                                     onPressed: next == null
                                                         ? null
                                                         : () {
-                                                            _markBack();
-                                                            _go(next.cid);
+                                                            _jump(next.cid);
                                                           },
                                                   ),
                                                 ],
@@ -1644,6 +1773,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                         final autoActive = _autoScroll.isActive;
                                         return Row(
                                           children: [
+                                            if (_allowsSidebar(prefs))
+                                              IconButton(
+                                                key: const ValueKey('reader_sidebar_toggle'),
+                                                tooltip: hz(context, _sidebarOpen ? '收起侧栏' : '展开侧栏'),
+                                                icon: Icon(_sidebarOpen ? Icons.chevron_right : Icons.chevron_left, color: palette.fg),
+                                                onPressed: _toggleSidebar,
+                                              ),
                                             for (final item in <(IconData, String, VoidCallback, VoidCallback?)>[
                                               (Icons.format_list_bulleted_rounded, '目录', () => _openCatalogueSheet(novel?.catalogue ?? const [], palette, accent), null),
                                               (Bookmarks.has(widget.aid, _cid, _offset) ? Icons.bookmark : Icons.bookmark_border, '书签', _addBookmark, null),
@@ -1700,7 +1836,47 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
               ),
             ),
           ),
-        ),
+        );
+    final extent = _sidebarExtent(prefs);
+    final sidebar = extent > 0;
+    final characterId = _sidebarCharacterId;
+    final character = sidebar && characterId != null ? BookCharacters.byId(widget.aid, characterId) : null;
+    final media = MediaQuery.of(context);
+    final readerMedia = sidebar ? media.copyWith(size: Size(media.size.width - extent, media.size.height)) : media;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlayStyle,
+      child: PopScope(
+        canPop: !_bar,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) _autoScroll.stop();
+          if (!didPop && _bar) _toggleBar();
+        },
+        child: Row(children: [
+          SizedBox(
+            width: extent,
+            child: !sidebar ? null : ClipRect(child: SlideTransition(
+              position: _macSidebar ? _sidebarPosition : const AlwaysStoppedAnimation(Offset.zero),
+              child: Theme(
+                data: readerTheme,
+                child: Material(
+                  color: palette.bg,
+                  child: SafeArea(child: Column(children: [
+                    Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                      if (character != null)
+                        IconButton(tooltip: hz(context, '返回目录'), icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => _sidebarCharacterId = null)),
+                      const Spacer(),
+                      IconButton(tooltip: hz(context, '收起侧栏'), icon: const Icon(Icons.chevron_right), onPressed: () => _setSidebar(false)),
+                    ]),
+                    Expanded(child: character == null
+                        ? _cataloguePanel(novel?.catalogue ?? const [], _sidebarScroll, _bookmarkPanel, docked: true)
+                        : _characterPanel(character, palette, accent, docked: true)),
+                  ])),
+                ),
+              ),
+            )),
+          ),
+          Expanded(child: MediaQuery(data: readerMedia, child: readingSurface)),
+        ]),
       ),
     );
   }
@@ -1820,29 +1996,35 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// 正文里的章节标题跟阅读设置的「繁体」走（不跟界面繁体）
   String _bodyTitle(String t) => ref.read(readerPrefsProvider).hant ? Hant.loaded?.convert(t) ?? t : t;
 
-  void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent) {
+  void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent) async {
+    if (_allowsSidebar(ref.read(readerPrefsProvider))) {
+      setState(() => _sidebarCharacterId = null);
+      if (await _setSidebar(true) || !mounted) return;
+    }
     final panel = ++_bookmarkPanel;
-    showReaderCatalogueSheet(
-      context,
+    await showReaderCatalogueSheet(context, palette, accent, (scroll) => _cataloguePanel(volumes, scroll, panel)).whenComplete(() {
+      if (panel == _bookmarkPanel) _bookmarkPanel++;
+    });
+  }
+
+  Widget _cataloguePanel(List<CatVolume> volumes, ScrollController scroll, int panel, {bool docked = false}) {
+    return ReaderCataloguePanel(
+      docked: docked,
+      scrollController: scroll,
       aid: widget.aid,
       bookTitle: _bookTitle ?? '',
       volumes: volumes,
       currentCid: _cid,
-      palette: palette,
-      accent: accent,
       resolveBookmarkPage: (ctx, b) => bookmarkPage(ref, ctx, b.aid, b.cid, b.chapter, b.offset, panel: panel, panelActive: () => mounted && panel == _bookmarkPanel),
       onSelectChapter: (cid) {
         if (cid == _cid) return;
-        _markBack();
-        _go(cid);
+        _jump(cid);
       },
       onSelectBookmark: (b) {
-        _markBack();
-        _go(b.cid, offset: b.offset);
+        _jump(b.cid, offset: b.offset);
       },
       onSelectHighlight: (h) {
-        _markBack();
-        _go(h.cid, offset: h.start);
+        _jump(h.cid, offset: h.start);
       },
       onEditHighlight: _editHighlight,
       onEditNote: _editNote,
@@ -1853,26 +2035,31 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       onHighlightsChanged: () {
         if (mounted) setState(() {});
       },
-    ).whenComplete(() {
-      if (panel == _bookmarkPanel) _bookmarkPanel++;
-    });
+    );
   }
 
   /// 点击正文高亮词：若绑定了人物词典词条优先弹出「角色浮窗底栏」，否则走原备注编辑逻辑。
-  void _onMarkTap(Mark m, ReaderPalette palette, Color accent) {
+  void _onMarkTap(Mark m, ReaderPalette palette, Color accent) async {
     final char = BookCharacters.byRuleId(widget.aid, m.rule.id);
     if (char == null) {
-      _editNote(m.rule);
+      await _editNote(m.rule);
       return;
     }
+    if (_allowsSidebar(ref.read(readerPrefsProvider))) {
+      setState(() => _sidebarCharacterId = char.id);
+      if (await _setSidebar(true) || !mounted) return;
+    }
+    await showCharacterReaderSheet(context, palette, accent, _characterPanel(char, palette, accent));
+  }
+
+  Widget _characterPanel(BookCharacter char, ReaderPalette palette, Color accent, {bool docked = false}) {
     final catalogue = ref.read(readerNovelProvider(widget.aid)).value?.catalogue ?? const <CatVolume>[];
-    showCharacterReaderSheet(
-      context,
+    return ReaderCharacterPanel(
+      key: ValueKey(char.id),
+      docked: docked,
       aid: widget.aid,
-      character: char,
+      initial: char,
       currentCid: _cid,
-      palette: palette,
-      accent: accent,
       onSearchAppearances: (terms) {
         if (terms.isEmpty) return;
         _openSearchSheet(
@@ -1929,8 +2116,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _setUi();
       return;
     }
-    _markBack();
-    _go(hit.cid, offset: hit.offset);
+    _jump(hit.cid, offset: hit.offset);
   }
 
   Future<void> _openCharactersPage() async {
@@ -1953,6 +2139,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     showReaderSettingsSheet(
       context,
       initialTab: _settingsTab,
+      sidebarOpen: _sidebarOpen,
+      onToggleSidebar: _toggleSidebar,
       onTabChanged: (tab) => _settingsTab = tab,
       onOpenTtsSettings: () {
         final prefs = ref.read(readerPrefsProvider);

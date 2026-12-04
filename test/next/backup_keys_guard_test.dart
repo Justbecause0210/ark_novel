@@ -18,6 +18,7 @@ void main() {
       'sync:pass',
       'sync:folder',
       'sync:device',
+      'sync:noteClock',
       'sync:last',
       'sync:restoreGeneration',
       'lib:ops',
@@ -52,6 +53,7 @@ void main() {
       'r.paragraphSpacing',
       'chars:100',
       'notes:100',
+      'noteMeta:100',
     ];
     for (final k in mustBeBackedUp) {
       expect(Backup.isLocalKey(k), isFalse, reason: '$k should be included in full backup');

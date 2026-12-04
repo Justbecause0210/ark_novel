@@ -176,6 +176,78 @@ void main() {
       expect(SyncMerge.tombs().containsKey('ch:$aid:${disabled.id}'), isTrue);
     });
 
+    test('单个换绑、导入覆盖、批量关闭高亮都迁移备注并为旧键记录删除', () async {
+      const aid = 'rebind';
+      final box = Hive.box('session');
+      Map version(String key) => box.get('noteMeta:$aid')[key] as Map;
+      final character = await BookCharacters.upsert(const BookCharacter(id: 'hero', aid: aid, name: '主角'), enableHighlight: false, note: '备注');
+      var prior = version('chr_hero')['counter'] as int;
+      final rebound = await BookCharacters.upsert(character.copyWith(ruleId: 'custom'), enableHighlight: true);
+      expect(BookCharacters.noteOf(rebound), '备注');
+      expect(version('chr_hero')['deleted'], isTrue);
+      expect(version('custom')['counter'], greaterThan(prior));
+      prior = version('custom')['counter'] as int;
+      final imported = (await BookCharacters.importMany(aid, [rebound.copyWith(ruleId: 'other')])).single;
+      expect(BookCharacters.noteOf(imported), '备注');
+      expect(version('custom')['deleted'], isTrue);
+      expect(version('other')['counter'], greaterThan(prior));
+      expect(ReplaceRules.all().map((r) => r.id), ['other']);
+      await BookCharacters.setHighlightForAll(aid, predicate: (_) => false);
+      expect(version('other')['deleted'], isTrue);
+      expect(version('chr_hero')['deleted'], isFalse);
+      expect(RuleNotes.of(aid), {'chr_hero': '备注'});
+      await BookCharacters.deleteMany(aid, {'hero'});
+      expect(version('chr_hero')['deleted'], isTrue);
+      expect(RuleNotes.of(aid), isEmpty);
+    });
+
+    test('共用规则的人物分别换绑和删除时保留共用笔记，迁移遇到同键两份正文时均可找回', () async {
+      const aid = 'shared';
+      final first = await BookCharacters.upsert(const BookCharacter(id: '1', aid: aid, name: '甲', ruleId: 'shared'), note: '共用备注');
+      await BookCharacters.upsert(const BookCharacter(id: '2', aid: aid, name: '乙', ruleId: 'shared'));
+      await BookCharacters.upsert(const BookCharacter(id: '3', aid: aid, name: '丙', ruleId: 'shared'));
+      await RuleNotes.set(aid, 'chr_1', '原有人物备注');
+      final disabled = await BookCharacters.upsert(first, enableHighlight: false, note: '共用备注');
+      expect(BookCharacters.noteOf(disabled), '原有人物备注\n\n共用备注');
+      expect(RuleNotes.get(aid, 'shared'), '共用备注');
+      expect(ReplaceRules.all().single.id, 'shared');
+      await BookCharacters.delete(aid, '2');
+      final third = BookCharacters.byId(aid, '3')!;
+      expect(BookCharacters.noteOf(third), '共用备注');
+      expect(BookCharacters.isHighlightActive(third), isTrue);
+    });
+
+    test('删除全局规则并撤销，独立备注同步删除与重建，人物仍可查看自己的笔记', () async {
+      const rule = ReplaceRule(id: 'custom', pattern: '主角', replacement: '', kind: RuleKind.highlight);
+      final bound = await BookCharacters.upsert(const BookCharacter(id: 'hero', aid: 'a', name: '主角', ruleId: 'custom'), note: '人物笔记');
+      await ReplaceRules.save([rule]);
+      await RuleNotes.set('b', rule.id, '乙书笔记');
+      await RuleNotes.set('c', rule.id, '丙书笔记');
+      final box = Hive.box('session');
+      Map version(String aid) => box.get('noteMeta:$aid')[rule.id] as Map;
+      final before = version('a');
+      final removed = await ReplaceRules.remove(rule);
+      expect(removed, {'b': '乙书笔记', 'c': '丙书笔记'});
+      expect(BookCharacters.noteOf(bound), '人物笔记');
+      expect(version('a'), before);
+      expect(version('b')['deleted'], isTrue);
+      expect(version('c')['deleted'], isTrue);
+      expect(ReplaceRules.all(), isEmpty);
+      final futureTomb = DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch;
+      await box.put('sync:tomb', {'r:custom': futureTomb});
+      await RuleNotes.set('b', rule.id, '删除后从别处写入');
+      await ReplaceRules.undoRemove(rule, 0, removed);
+      final restoredTs = (box.get('rules') as List).single['ts'] as int;
+      expect(restoredTs, greaterThan(futureTomb));
+      expect(RuleNotes.get('b', rule.id), '删除后从别处写入');
+      expect(ReplaceRules.all().single.id, rule.id);
+      expect(RuleNotes.get('c', rule.id), '丙书笔记');
+      expect(version('b')['deleted'], isFalse);
+      expect(version('c')['deleted'], isFalse);
+      await ReplaceRules.remove(rule);
+      expect(SyncMerge.tombs()['r:custom'], greaterThanOrEqualTo(restoredTs));
+    });
+
     test('防剧透判断：spoilerVol == 0 不折叠，>0 时当前阅读卷 < spoilerVol 折叠', () async {
       const aid = '2502';
       await Volumes.saveCatalogue(aid, [
@@ -377,16 +449,14 @@ void main() {
             builder: (context) => Scaffold(
               body: ElevatedButton(
                 onPressed: () => showCharacterReaderSheet(
-                  context,
+                  context, const ReaderPalette(Color(0xFFF6F1E7), Color(0xFF2B2A27)), Colors.blue, ReaderCharacterPanel(
                   aid: aid,
-                  character: ch,
+                  initial: ch,
                   currentCid: 'c1',
-                  palette: const ReaderPalette(Color(0xFFF6F1E7), Color(0xFF2B2A27)),
-                  accent: Colors.blue,
                   onSearchAppearances: (terms) => searchedTerms = terms,
                   onOpenDictionary: () {},
                   onChanged: () {},
-                ),
+                )),
                 child: const Text('打开角色浮窗'),
               ),
             ),

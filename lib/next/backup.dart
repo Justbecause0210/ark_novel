@@ -43,6 +43,7 @@ class Backup {
     'sync:pass',
     'sync:folder',
     'sync:device',
+    'sync:noteClock',
     'sync:avatarUp',
     'sync:avatarFile',
     'sync:last',
@@ -292,6 +293,10 @@ class Backup {
     final checked = await Hive.openBox('session', path: stage.path, crashRecovery: false);
     try {
       for (final key in checked.keys.whereType<String>()) {
+        if (key.startsWith('noteMeta:')) {
+          final aid = key.substring('noteMeta:'.length);
+          validateBookNoteMetadata(checked.get('notes:$aid'), checked.get(key));
+        }
         final valid = key.startsWith('vols:') ? validVolume : switch (key) {'rules' => validRule, 'updates' => validUpdate, _ => null};
         if (valid == null) continue;
         final rows = checked.get(key);

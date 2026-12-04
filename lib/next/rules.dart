@@ -1,10 +1,13 @@
+import 'dart:math' show max;
 import 'dart:typed_data' show Int32List;
 
 import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import 'characters.dart' show BookCharacters;
 import 'hant.dart';
+import 'note_versions.dart';
 import 'sync_merge.dart';
 import 'sync_validation.dart';
 
@@ -134,16 +137,52 @@ class ReplaceRules {
         if (e['id'] != null) e['id'] as String: e,
     };
     final now = DateTime.now().millisecondsSinceEpoch;
+    final tombs = SyncMerge.tombs();
     final out = <Map<String, Object>>[];
     for (final (i, r) in rules.indexed) {
       final id = r.id.isEmpty ? 'r${DateTime.now().microsecondsSinceEpoch}$i' : r.id;
       final o = old[id];
       final same = o != null && o['p'] == r.pattern && o['r'] == r.replacement && o['e'] == r.enabled && o['k'] == r.kind.index && o['c'] == r.color && o['n'] == r.name && o['a'] == r.aid;
-      out.add({'p': r.pattern, 'r': r.replacement, 'e': r.enabled, 'k': r.kind.index, 'c': r.color, 'n': r.name, 'a': r.aid, 'id': id, 'ts': same ? (o['ts'] as int?) ?? 0 : now});
+      final previousTs = o?['ts'] as int? ?? 0;
+      final updatedTs = same ? previousTs : max(now, max(previousTs, tombs['r:$id'] ?? 0) + 1);
+      out.add({'p': r.pattern, 'r': r.replacement, 'e': r.enabled, 'k': r.kind.index, 'c': r.color, 'n': r.name, 'a': r.aid, 'id': id, 'ts': updatedTs});
     }
     final kept = {for (final e in out) e['id']};
-    await SyncMerge.writeWithTombstones([...tombstones, for (final id in old.keys) if (!kept.contains(id)) 'r:$id'], {'rules': out, ...writes});
+    final removed = {for (final id in old.keys) if (!kept.contains(id)) 'r:$id': old[id]!['ts'] as int? ?? 0};
+    await SyncMerge.writeWithTombstones({...tombstones, ...removed.keys}, {'rules': out, ...writes}, minimumTimes: removed);
     notifyChanged();
+  }
+
+  /// 从规则管理或阅读器删除规则；仍用于人物词条的备注继续保留。
+  /// 返回按书号保存的原备注，供规则管理页撤销本次操作。
+  static Future<Map<String, String>> remove(ReplaceRule rule) async {
+    final removedNotes = <String, String>{};
+    final writes = <String, Object?>{};
+    final aids = {
+      if (rule.aid.isNotEmpty && rule.kind == RuleKind.highlight) rule.aid,
+      for (final key in _box.keys.whereType<String>())
+        if (key.startsWith('notes:') && (_box.get(key) as Map?)?.containsKey(rule.id) == true) key.substring(6),
+    };
+    for (final aid in aids) {
+      if (BookCharacters.of(aid).any((c) => c.effectiveNoteKey == rule.id)) continue;
+      final notes = RuleNotes.of(aid);
+      final removed = notes.remove(rule.id);
+      if (removed != null) removedNotes[aid] = removed;
+      writes.addAll(NoteVersions.localWrites(aid, notes, deletedKeys: [rule.id], counterFloor: writes['sync:noteClock'] as int?));
+    }
+    await save(all()..removeWhere((r) => r.id == rule.id), writes: writes, tombstones: ['r:${rule.id}']);
+    return removedNotes;
+  }
+
+  static Future<void> undoRemove(ReplaceRule rule, int index, Map<String, String> removedNotes) async {
+    final rules = all();
+    if (!rules.any((r) => r.id == rule.id)) rules.insert(index.clamp(0, rules.length), rule);
+    final writes = <String, Object?>{};
+    for (final entry in removedNotes.entries) {
+      final notes = RuleNotes.of(entry.key)..putIfAbsent(rule.id, () => entry.value);
+      writes.addAll(NoteVersions.localWrites(entry.key, notes, counterFloor: writes['sync:noteClock'] as int?));
+    }
+    await save(rules, writes: writes);
   }
 
   /// 外部（如同步合并）写入 `rules` 后调用：清缓存并通知下游刷新。
@@ -527,8 +566,11 @@ class RuleNotes {
 
   static Future<void> set(String aid, String ruleId, String text) async {
     final map = of(aid);
-    text.trim().isEmpty ? map.remove(ruleId) : map[ruleId] = text;
-    await _box.put('notes:$aid', map);
+    final deleting = text.trim().isEmpty;
+    deleting ? map.remove(ruleId) : map[ruleId] = text;
+    final writes = NoteVersions.localWrites(aid, map, deletedKeys: deleting ? [ruleId] : const []);
+    if (writes.isEmpty) return;
+    await _box.putAll(writes);
     _cache.remove(aid);
   }
 }

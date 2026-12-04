@@ -202,6 +202,8 @@ class Shelf3DView extends StatefulWidget {
     required this.onOpen,
     required this.onRead,
     required this.onToggleSelect,
+    this.menuButtonOf,
+    this.onContextMenu,
   });
 
   final List<LibBook> books;
@@ -228,6 +230,8 @@ class Shelf3DView extends StatefulWidget {
   final void Function(LibBook book) onOpen;
   final void Function(LibBook book, String cid) onRead;
   final void Function(LibBook book) onToggleSelect;
+  final Widget Function(LibBook book)? menuButtonOf;
+  final void Function(LibBook book, Offset position)? onContextMenu;
 
   @override
   State<Shelf3DView> createState() => _Shelf3DViewState();
@@ -478,6 +482,18 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
     if (i != null) _tap(i);
   }
 
+  void _onSecondaryTap(TapUpDetails event) {
+    final position = event.globalPosition;
+    final i = _hitAtGlobal(position);
+    if (i == null) return;
+    final menu = widget.onContextMenu;
+    if (menu == null || widget.selected.isNotEmpty) {
+      _onSelectGlobal(position);
+    } else {
+      menu(widget.books[i], position);
+    }
+  }
+
   void _onSelectGlobal(Offset globalPos) {
     final i = _hitAtGlobal(globalPos);
     if (i != null) widget.onToggleSelect(widget.books[i]);
@@ -618,7 +634,7 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
           behavior: HitTestBehavior.translucent,
           onTapUp: (d) => _onTapGlobal(d.globalPosition),
           onLongPressStart: (d) => _onSelectGlobal(d.globalPosition),
-          onSecondaryTapUp: (d) => _onSelectGlobal(d.globalPosition),
+          onSecondaryTapUp: _onSecondaryTap,
           child: Stack(
             alignment: Alignment.center,
             children: [
@@ -643,6 +659,7 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
                 ),
               ),
               PageView.builder(
+                key: ObjectKey(pc),
                 controller: pc,
                 itemCount: books.length,
                 // 不用 PageView 自带的一次一页：快速一甩能划过好几本，停下时再对齐到某一本
@@ -802,7 +819,10 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
           const SizedBox(height: 14),
           SizedBox(
             height: 40 * textScale,
-            child: Center(child: button),
+            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              button,
+              if (!selecting && widget.menuButtonOf != null) ...[const SizedBox(width: 6), widget.menuButtonOf!(book)],
+            ]),
           ),
         ],
       ),

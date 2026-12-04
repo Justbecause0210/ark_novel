@@ -148,6 +148,8 @@ class ShelfSpineView extends StatefulWidget {
     required this.onOpen,
     required this.onRead,
     required this.onToggleSelect,
+    this.menuButtonOf,
+    this.onContextMenu,
     this.unreadOf,
     this.volumeCountOf,
   });
@@ -165,6 +167,8 @@ class ShelfSpineView extends StatefulWidget {
   final void Function(LibBook book) onOpen;
   final void Function(LibBook book, String cid) onRead;
   final void Function(LibBook book) onToggleSelect;
+  final Widget Function(LibBook book)? menuButtonOf;
+  final void Function(LibBook book, Offset position)? onContextMenu;
   final int Function(LibBook book)? unreadOf;
   final int Function(LibBook book)? volumeCountOf;
 
@@ -512,6 +516,18 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     if (i != null) _tapIndex(i);
   }
 
+  void _onSecondaryTap(TapUpDetails event) {
+    final position = event.globalPosition;
+    final i = _pressedIndex(position);
+    if (i == null) return;
+    final menu = widget.onContextMenu;
+    if (menu == null || widget.selected.isNotEmpty) {
+      _onSelectGlobal(position);
+    } else {
+      menu(widget.books[i], position);
+    }
+  }
+
   void _onSelectGlobal(Offset globalPos) {
     final i = _pressedIndex(globalPos);
     if (i != null) _selectIndex(i);
@@ -766,7 +782,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                     () => TapGestureRecognizer(debugOwner: this),
                     (tap) {
                       tap.onTapUp = (d) => _onTapGlobal(d.globalPosition);
-                      tap.onSecondaryTapUp = (d) => _onSelectGlobal(d.globalPosition);
+                      tap.onSecondaryTapUp = _onSecondaryTap;
                     },
                   ),
                   LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
@@ -1044,7 +1060,10 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
           const SizedBox(height: 14),
           SizedBox(
             height: 40 * textScale,
-            child: Center(child: button),
+            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              button,
+              if (!selecting && widget.menuButtonOf != null) ...[const SizedBox(width: 6), widget.menuButtonOf!(book)],
+            ]),
           ),
         ],
       ),

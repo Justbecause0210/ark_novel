@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
+import 'package:go_router/go_router.dart';
 
 import '../data.dart';
 import '../env.dart';
 import '../motion.dart';
 import '../session.dart';
+import '../routes.dart';
 import '../widgets.dart';
 import '../text.dart';
 
@@ -43,13 +45,17 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     super.dispose();
   }
 
-  void _search([String? text]) {
+  Future<void> _search([String? text]) async {
     final keyword = (text ?? _controller.text).trim();
     if (keyword.isEmpty) return;
     _controller.text = keyword;
     FocusScope.of(context).unfocus();
-    _box.put('searchHistory', [keyword, ..._history.where((e) => e != keyword)].take(20).toList());
+    if (!isWebPreview && ref.read(sessionProvider) is SessionLoggedOut) {
+      await context.push(Routes.login);
+      if (!mounted || ref.read(sessionProvider) is! SessionLoggedIn) return;
+    }
     setState(() => _keyword = keyword);
+    await _box.put('searchHistory', [keyword, ..._history.where((e) => e != keyword)].take(20).toList());
   }
 
   @override

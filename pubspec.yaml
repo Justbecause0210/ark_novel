@@ -3,7 +3,7 @@ description: "Ark Novel — 第三方轻小说文库（wenku8）客户端"
 
 publish_to: 'none'
 
-version: 1.10.0+51
+version: 1.11.0+52
 
 environment:
   sdk: ^3.12.2
@@ -76,6 +76,9 @@ dev_dependencies:
   flutter_launcher_icons: ^0.14.4
 
 flutter:
+  config:
+    # macOS 的 flutter_inappwebview 通过 CocoaPods 构建。
+    enable-swift-package-manager: false
   uses-material-design: true
 
   assets:

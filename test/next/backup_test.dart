@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/rules.dart';
+import 'package:ark_novel/next/sync.dart';
 import 'package:ark_novel/next/updates.dart';
 import 'package:ark_novel/next/volumes.dart';
 import 'package:path/path.dart' as p;
@@ -112,6 +113,62 @@ void main() {
     await z.close();
   }
 
+  test('完整备份还原备注版本和删除记录，保留目标设备身份及本机版本高水位', () async {
+    final box = await Hive.openBox('session');
+    await box.put('sync:device', 'source');
+    await RuleNotes.set('book', 'kept', '原文');
+    await RuleNotes.set('book', 'removed', '资料');
+    await RuleNotes.set('book', 'removed', '');
+    final versions = box.get('noteMeta:book');
+    final backup = Backup.make();
+    expect((jsonDecode(backup)['box'] as Map).containsKey('sync:noteClock'), isFalse);
+    await Backup.pack(zip, backup, support);
+    await box.putAll({'sync:device': 'target', 'sync:noteClock': 80});
+    await box.close();
+    await Backup.unpack(zip, support);
+    await Backup.apply(support);
+    final target = await Hive.openBox('session');
+    expect(Sync.deviceId, 'target');
+    expect(RuleNotes.of('book'), {'kept': '原文'});
+    expect(target.get('noteMeta:book'), versions);
+    await Sync.merge({
+      'v': 1, 'device': 'oldDevice',
+      'notes': {'book': {'kept': '已过期', 'removed': '旧设备保留的内容', 'missing': '补录'}},
+    });
+    expect(RuleNotes.of('book'), {'kept': '原文', 'missing': '补录'});
+    await RuleNotes.set('book', 'removed', '重新写');
+    final rewritten = target.get('noteMeta:book')['removed'];
+    expect(rewritten['writer'], 'target');
+    expect(rewritten['counter'], greaterThan(80));
+    expect(rewritten['deleted'], false);
+  });
+
+  test('旧 JSON 合并备份只补缺项，保留已编辑和已删除的备注', () async {
+    await Hive.openBox('session');
+    await RuleNotes.set('book', 'kept', '新内容');
+    await RuleNotes.set('book', 'removed', '');
+    await Backup.restore(jsonEncode({
+      'v': 1, 'device': 'legacy', 'backup': 2,
+      'notes': {'book': {'kept': '过期内容', 'removed': '不应还原', 'other': '旧摘录'}},
+    }));
+    expect(RuleNotes.of('book'), {'kept': '新内容', 'other': '旧摘录'});
+  });
+
+  test('无版本的旧 ZIP 恢复后可编辑并首次生成备注版本', () async {
+    await writeZip({'data.json': jsonEncode({
+      'backup': 3, 'at': DateTime.now().millisecondsSinceEpoch,
+      'box': {'notes:book': {'legacy': '旧文字'}},
+    })});
+    await Backup.unpack(zip, support);
+    await Backup.apply(support);
+    final box = await Hive.openBox('session');
+    expect(RuleNotes.get('book', 'legacy'), '旧文字');
+    expect(box.get('noteMeta:book'), isNull);
+    await RuleNotes.set('book', 'legacy', '新文字');
+    expect(Sync.snapshot()['notes']['book']['legacy'], '新文字');
+    expect(Sync.snapshot()['noteMeta']['book']['legacy']['writer'], Sync.deviceId);
+  });
+
   test('新库无法写入或读回时，旧进度和附件仍完整，放弃恢复后正常启动', () async {
     final box = await Hive.openBox('session');
     await box.put('progress:1', ['old', 12, 123]);
@@ -122,6 +179,7 @@ void main() {
     for (final invalid in [
       {'x' * 256: true},
       {'progress:1': ['broken']},
+      {'noteMeta:1': {'r': {'counter': 1, 'deleted': false, 'writer': 'dA'}}},
       {'lib:books': {'1': false}},
       {'vols:1': [{'t': '第一卷'}]},
       {'updates': [{'aid': '1', 'cid': 'c1', 'time': 3}]},

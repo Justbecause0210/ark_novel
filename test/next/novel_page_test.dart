@@ -12,12 +12,16 @@ import 'package:ark_novel/models/custom_exception.dart';
 import 'package:ark_novel/models/reply_item.dart';
 import 'package:ark_novel/models/user_info.dart';
 import 'package:ark_novel/next/cache.dart';
+import 'package:ark_novel/next/bangumi.dart';
+import 'package:ark_novel/next/volumes.dart';
+import 'package:ark_novel/next/pages/volumes_page.dart';
 import 'package:ark_novel/next/chapter_list.dart';
 import 'package:ark_novel/next/data.dart';
 import 'package:ark_novel/next/pages/comments_page.dart';
 import 'package:ark_novel/next/pages/novel_page.dart';
 import 'package:ark_novel/next/routes.dart';
 import 'package:ark_novel/next/session.dart';
+import 'package:ark_novel/next/swipe.dart';
 import 'package:ark_novel/next/widgets.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -75,6 +79,11 @@ class _FakeApi extends Api {
   }
 }
 
+class _EmptyBangumi extends Fake implements BangumiCovers {
+  @override
+  Future<BgmSeries?> series(String aid) async => null;
+}
+
 class _FixedSession extends SessionController {
   _FixedSession(this._initial);
 
@@ -127,6 +136,79 @@ void main() {
       await Hive.close().timeout(const Duration(seconds: 2));
     } catch (_) {}
     if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+  });
+
+  testWidgets('分卷目录首次加载失败可重试，成功返回空目录才显示无分卷', (tester) async {
+    const aid = 'offline-empty';
+    var requests = 0;
+    await tester.pumpWidget(ProviderScope(
+      retry: (_, _) => null,
+      overrides: [
+        sessionStoreProvider.overrideWithValue(store),
+        sessionProvider.overrideWith(() => _FixedSession(const SessionLoggedOut())),
+        novelProvider(aid).overrideWith((ref) {
+          requests++;
+          return requests == 1 ? Stream.error(StateError('offline')) : Stream.value(_makeNovel(catalogue: []));
+        }),
+      ],
+      child: const MaterialApp(home: VolumesPage(aid: aid)),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('分卷目录加载失败'), findsOneWidget);
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(requests, 2);
+    expect(find.text('这本书没有分卷信息'), findsOneWidget);
+  });
+
+  testWidgets('目录刷新失败仍展示缓存分卷，点击第二卷标题旁的编辑图标可直接选该卷封面', (tester) async {
+    const aid = 'offline-vols';
+    final catalogue = [
+      for (final title in ['第一卷', '第二卷']) CatVolume(title: title, chapters: [CatChapter(title: '正文', cid: title)]),
+    ];
+    await tester.runAsync(() => Volumes.saveCatalogue(aid, catalogue));
+    await tester.pumpWidget(ProviderScope(
+      retry: (_, _) => null,
+      overrides: [
+        sessionStoreProvider.overrideWithValue(store),
+        novelProvider(aid).overrideWith((ref) => Stream.error(StateError('offline'))),
+        bangumiProvider.overrideWithValue(_EmptyBangumi()),
+      ],
+      child: const MaterialApp(home: VolumesPage(aid: aid)),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('分卷目录加载失败'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('换这一卷的封面'));
+    await tester.pumpAndSettle();
+    expect(find.text('选封面 · 第二卷'), findsOneWidget);
+  });
+
+  testWidgets('目录提示跟随当前左右滑动作，关闭手势后只保留多选提示', (tester) async {
+    const aid = 'swipe-hints';
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sessionStoreProvider.overrideWithValue(store),
+        novelProvider(aid).overrideWith((ref) => Stream.value(_makeNovel(catalogue: []))),
+      ],
+      child: const MaterialApp(home: NovelPageView(aid: aid)),
+    ));
+    await tester.pumpAndSettle();
+    final ref = ProviderScope.containerOf(tester.element(find.byType(NovelPageView)));
+    final prefs = ref.read(swipePrefsProvider.notifier);
+    await tester.runAsync(() async {
+      prefs.set(right: SwipeAct.cache, left: SwipeAct.off);
+      await Hive.box('session').flush();
+    });
+    await tester.pump();
+    expect(find.text('右滑：缓存本章 · 长按或右键章节可多选缓存'), findsOneWidget);
+    await tester.runAsync(() async {
+      prefs.set(right: SwipeAct.off);
+      await Hive.box('session').flush();
+    });
+    await tester.pump();
+    expect(find.text('长按或右键章节可多选缓存'), findsOneWidget);
   });
 
   testWidgets('P0：流式刷新追加新章节后开启标题序号不再显示 null.', (tester) async {

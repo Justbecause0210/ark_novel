@@ -20,6 +20,7 @@ void main() {
   test('ReaderPrefs 新字段默认值、copyWith、相等性与 Hive 持久化读写', () async {
     const def = ReaderPrefs();
     expect(def.autoScrollSpeed, 60);
+    expect(def.wideSidebar, isFalse);
     expect(def.autoTurnSeconds, 8);
     expect(def.bgTexture, 0);
     expect(def.bgImageOpacity, 0.35);
@@ -30,6 +31,7 @@ void main() {
 
     final updated = def.copyWith(
       autoScrollSpeed: 120,
+      wideSidebar: true,
       autoTurnSeconds: 12,
       bgTexture: 2,
       bgImageOpacity: 0.5,
@@ -61,6 +63,7 @@ void main() {
     addTearDown(c1.dispose);
     c1.read(readerPrefsProvider.notifier).update(updated);
     expect(box.get('r.autoScrollSpeed'), 120);
+    expect(box.get('r.wideSidebar'), isTrue);
     expect(box.get('r.autoTurnSeconds'), 12);
     expect(box.get('r.bgTexture'), 2);
     expect(box.get('r.bgImageOpacity'), 0.5);

@@ -23,6 +23,7 @@ import '../session.dart';
 import '../settings.dart';
 import '../shelf_tabs.dart' show shelfSearching, shelfSelecting;
 import '../sync.dart';
+import '../sync_refresh.dart';
 import '../theme.dart';
 import '../theme_art.dart';
 import '../updates.dart';

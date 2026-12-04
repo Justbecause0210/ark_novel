@@ -53,6 +53,8 @@
 **阅读**
 - 翻页模式：上下滚动、左右滑动、仿真翻页、覆盖翻页；宽屏支持双页显示，跨章节连续翻页
 - 操作方式：点击、拖动、鼠标滚轮、键盘方向键 / 空格，Android 支持音量键翻页（长按连续翻页）
+- 启用「宽屏阅读侧栏」后，点击阅读菜单或设置面板左侧的箭头可展开或收回左侧栏，查看目录、书签、摘录、备注和人物卡。在 Mac 上，窗口向左加宽，保留正文的屏幕位置、行宽和分页。
+- 拖动章内进度条可预览目标段落。目录、搜索和主动跳页支持逐步后退、前进，Mac 快捷键为 ⌘[ 和 ⌘]。
 - 排版设置：字号、行距、页边距、字体（内置霞鹜文楷、思源宋体，支持导入本地字体）、背景配色、亮度遮罩
 - 朗读（TTS）：当前句高亮、自动翻页、定时停止、自动连读下一章
 - 正则规则：支持正文替换和高亮（可用于过滤固定文本、标记人名或添加批注）
@@ -60,6 +62,7 @@
 **书架与记录**
 - 本地书架：支持离线使用；登录后可与网站书架双向同步，离线时的变更会在联网后同步
 - 分类与整理：支持一书多分类、筛选（未读 / 已缓存 / 已完结）、多种排序及视图切换
+- 书架上的「…」或鼠标右键可打开单本菜单，长按可进入批量选择。
 - 卷册显示：按卷展示封面，支持从 [Bangumi](https://bgm.tv) 获取单卷封面或手动选择图片
 - 检查更新：支持逐本检查新章节，按更新时间分组显示
 - 阅读记录：书签、历史记录、书籍墙、阅读时长统计（支持按书清除）和单书阅读报告导出
@@ -71,7 +74,7 @@
 - 封面超分：内置 Real-ESRGAN 模型，可在本地放大模糊封面（仅 Android）
 
 **同步与备份**
-- WebDAV 同步：支持同步阅读进度、书架、书签、统计、正则规则和设置，可勾选同步项
+- WebDAV 同步：支持同步阅读进度、书架、书签、统计、正则规则、人物与高亮备注和设置，可勾选同步项。升级后的设备可同步备注的编辑与删除；旧设备上传的无版本备注只补缺失项
 - 本地备份：导出为 zip 压缩包，包含书架、进度、统计、评分和设置（不含封面、正文缓存及账号密码）
 
 **其他**
@@ -87,28 +90,24 @@
 |---|---|
 | Android | 支持 arm64、armeabi-v7a、x86_64（不加 `--target-platform` 时打通用包） |
 | macOS | 支持，需自行编译 |
-| iOS / Windows / Linux | 不支持 |
+| Windows | CI 持续验证 Release 编译，日常功能兼容性尚未验证 |
+| iOS / Linux | 不支持 |
 | Web | 仅用于开发时通过 `tool/preview_proxy.dart` 预览界面 |
 
 ## 编译
 
-本项目不提供安装包，请自行编译使用（见顶部说明）。
+安装 Flutter stable **3.47.4**。构建 Android 需要 JDK 17 和 Android SDK，构建 macOS 需要 Xcode 和 CocoaPods。
 
-1. 安装 [Flutter](https://docs.flutter.dev/get-started/install)（开发环境为 stable 3.47）；编译 macOS 版需安装 Xcode
-2. 克隆仓库并安装依赖：`flutter pub get`
-3. 编译：
+在仓库根目录运行：
 
-   ```bash
-   # Android
-   flutter build apk --release --target-platform android-arm64 --dart-define=cronetHttpNoPlay=true --obfuscate --split-debug-info=build/symbols -t lib/next/main.dart
+```bash
+flutter pub get
+./tool/build.sh check    # 静态分析和测试
+./tool/build.sh android  # Android arm64，使用内置 Cronet
+./tool/build.sh macos    # 在 Mac 上编译
+```
 
-   # macOS
-   flutter build macos --release -t lib/next/main.dart
-   ```
-
-   - `cronetHttpNoPlay`：使用内置 Cronet 网络栈，不依赖 Google Play 服务
-   - `--obfuscate --split-debug-info`：拆分调试符号以减小体积，崩溃堆栈需通过 `build/symbols` 还原
-4. 运行测试：`flutter test`
+构建脚本将调试符号写入 `build/app/outputs/symbols`。公开仓库只提供源码。
 
 项目入口为 `lib/next/main.dart`（`lib/main.dart` 仅作转发）。
 

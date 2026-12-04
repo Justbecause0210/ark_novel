@@ -243,17 +243,29 @@ class _Summary extends StatelessWidget {
           // 固定两行的高度（随系统字号伸缩）：卷名一行还是两行，下面的字都不动
           SizedBox(
             height: 50 * textScale,
-            child: MaskedRollSwitcher(
-              direction: direction,
-              semanticLabel: vol.title,
-              child: Text(
-                vol.title,
-                key: ValueKey(index),
-                textAlign: TextAlign.center,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w700, height: 1.25),
-              ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Flexible(
+                  child: MaskedRollSwitcher(
+                    direction: direction,
+                    semanticLabel: vol.title,
+                    child: Text(
+                      vol.title,
+                      key: ValueKey(index),
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w700, height: 1.25),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: hz(context, '换这一卷的封面'),
+                  icon: const Icon(Icons.edit_outlined, size: 20, color: Colors.white),
+                  onPressed: () => pickVolumeCover(context, aid, vol),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 6),
@@ -386,30 +398,19 @@ class _DetailsState extends State<_Details> {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    IconButton.outlined(
-                      tooltip: hz(context, '简介与书评'),
-                      visualDensity: VisualDensity.compact,
-                      style: IconButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        side: const BorderSide(color: Colors.white38),
+                    if (!widget.wide) ...[
+                      IconButton.outlined(
+                        tooltip: hz(context, '换这一卷的封面'),
+                        visualDensity: VisualDensity.compact,
+                        style: IconButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          side: const BorderSide(color: Colors.white38),
+                        ),
+                        onPressed: () => pickVolumeCover(context, aid, v),
+                        icon: const Icon(Icons.edit_outlined, size: 20),
                       ),
-                      onPressed: () => context.push(Routes.novel(aid)).then((_) {
-                        if (mounted) setState(() {});
-                      }),
-                      icon: const Icon(Icons.info_outline, size: 20),
-                    ),
-                    const SizedBox(width: 6),
-                    IconButton.outlined(
-                      tooltip: hz(context, '换封面'),
-                      visualDensity: VisualDensity.compact,
-                      style: IconButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        side: const BorderSide(color: Colors.white38),
-                      ),
-                      onPressed: () => pickVolumeCover(context, aid, v),
-                      icon: const Icon(Icons.image_outlined, size: 20),
-                    ),
-                    const SizedBox(width: 6),
+                      const SizedBox(width: 6),
+                    ],
                     IconButton.outlined(
                       tooltip: hz(context, '阅读报告'),
                       visualDensity: VisualDensity.compact,

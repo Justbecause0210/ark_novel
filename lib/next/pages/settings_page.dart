@@ -27,7 +27,7 @@ import '../security.dart';
 import '../session.dart';
 import '../settings.dart';
 import '../swipe.dart';
-import '../sync.dart' show refreshAllSyncedProviders;
+import '../sync_refresh.dart';
 import '../theme.dart';
 import '../theme_squire.dart';
 import '../unlock.dart';
@@ -678,6 +678,7 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
       const XGroupTitle('翻页'),
       _hl('翻页方式', XChoice<int>(title: '翻页方式', value: prefs.mode, options: const {0: '上下滚动', 1: '左右滑动', 2: '仿真翻页', 3: '覆盖翻页'}, onChanged: (v) => set(prefs.copyWith(mode: v)))),
       AppCollapse(visible: prefs.mode == 1, child: XSwitch(title: '翻页动画', value: prefs.pageAnim, onChanged: (v) => set(prefs.copyWith(pageAnim: v)))),
+      XSwitch(title: '宽屏阅读侧栏', value: prefs.wideSidebar, onChanged: (v) => set(prefs.copyWith(wideSidebar: v))),
       XSwitch(title: '宽屏双页', subtitle: '宽屏时并排两页', value: prefs.dual, onChanged: (v) => set(prefs.copyWith(dual: v))),
       _hl('点击区域', XChoice<int>(title: '点击区域', value: prefs.tapZone, options: tapZones, onChanged: (v) => set(prefs.copyWith(tapZone: v)))),
       AppCollapse(visible: prefs.tapZone != 4, child: XChoice<int>(title: '反转点击区域', value: prefs.tapInvert, options: const {0: '不反转', 1: '左右反转', 2: '上下反转', 3: '全部反转'}, onChanged: (v) => set(prefs.copyWith(tapInvert: v)))),

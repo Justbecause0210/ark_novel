@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -eu
 
-selector="$(cd "$(dirname "$0")" && pwd)/pr-platforms.sh"
+scripts=$(cd "$(dirname "$0")" && pwd)
+selector="$scripts/pr-platforms.sh"
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 cd "$fixture"
@@ -25,7 +26,7 @@ expect_platforms() {
 
 all=android,macos,windows
 printf 'name: fixture\nversion: 1.0.1+2\n' > pubspec.yaml
-expect_platforms version-only ''
+expect_platforms version-only "$all"
 printf 'flutter:\n  assets:\n    - assets/icon.png\n' >> pubspec.yaml
 expect_platforms assets-manifest "$all"
 printf 'changed\n' > pubspec.lock
@@ -44,3 +45,13 @@ touch .github/scripts/pr-platforms.sh
 expect_platforms platform-selector "$all"
 touch README.md
 expect_platforms docs-only ''
+mkdir -p docs
+git mv lib/next/session.dart docs/session.txt
+expect_platforms moved-adapter "$all"
+if bash "$scripts/require-release-commit.sh" HEAD^ HEAD > guard.log 2>&1; then
+  echo "FAIL moving app code out of lib requires a release commit" >&2
+  exit 1
+fi
+grep -q '^::error::' guard.log || { cat guard.log >&2; exit 1; }
+git commit --amend -qm 'fix: move adapter'
+bash "$scripts/require-release-commit.sh" HEAD^ HEAD
