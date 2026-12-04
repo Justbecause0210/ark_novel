@@ -3,6 +3,7 @@ import 'package:ark_novel/next/pages/bookshelf_page.dart';
 import 'package:ark_novel/next/session.dart';
 import 'package:ark_novel/next/shelf_spine.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -22,6 +23,49 @@ void main() {
   });
 
   tearDown(Hive.close);
+
+  for (final display in [0, 1, 2, 3, 4, 5, '自定义排序']) {
+    testWidgets('书架布局 $display 从可见菜单进入单本操作并多选', (tester) async {
+      if (display is int) {
+        await Hive.box('session').put('shelfDisplay', display);
+      } else {
+        await Hive.box('session').put('shelfSort', ShelfSort.custom.index);
+      }
+      await tester.pumpWidget(ProviderScope(
+        overrides: [sessionProvider.overrideWith(_Guest.new)],
+        child: const MaterialApp(home: BookshelfPage()),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('书籍操作').hitTestable().first);
+      await tester.pumpAndSettle();
+      expect(find.text('换首卷封面'), findsOneWidget);
+      expect(find.text('改名'), findsOneWidget);
+      expect(find.text('分类'), findsOneWidget);
+      await tester.tap(find.text('选择多本'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('取消多选').hitTestable(), findsOneWidget);
+    });
+  }
+
+  testWidgets('书架右键改名作用于点到的书，长按仍直接多选', (tester) async {
+    await Hive.box('session').put('shelfDisplay', 2);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [sessionProvider.overrideWith(_Guest.new)],
+      child: const MaterialApp(home: BookshelfPage()),
+    ));
+    await tester.pumpAndSettle();
+    final book = find.text('书 2').hitTestable().first;
+    await tester.tap(book, kind: PointerDeviceKind.mouse, buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('改名'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, '书 2');
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.longPress(book);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('取消多选').hitTestable(), findsOneWidget);
+  });
 
   testWidgets('点连载后方向键选择分类内的书，立即回车打开选中的分卷页', (tester) async {
     final router = GoRouter(routes: [
