@@ -287,7 +287,8 @@ class _VolumesPageState extends ConsumerState<VolumesPage> with SingleTickerProv
   Widget build(BuildContext context) {
     final aid = widget.aid;
     ref.watch(volumeChangeForProvider(aid));
-    final novel = ref.watch(novelProvider(aid)).value; // 顺带把目录存下来，也用来显示章节名
+    final detail = ref.watch(novelProvider(aid));
+    final novel = detail.value; // 顺带把目录存下来，也用来显示章节名
     final vols = Volumes.of(aid);
     final title = LibraryStore.shown(aid, novel?.detail.title ?? (LibraryStore.get(aid)?['title'] as String?) ?? ReadingStats.info(aid).title);
     final fallback = novel?.detail.imgUrl ?? (LibraryStore.get(aid)?['img'] as String?) ?? '';
@@ -302,22 +303,25 @@ class _VolumesPageState extends ConsumerState<VolumesPage> with SingleTickerProv
     final Widget body;
     if (vols.isEmpty) {
       final baseTheme = Theme.of(context);
-      body = novel == null
-          ? const Center(child: CircularProgressIndicator(color: Colors.white))
-          : Theme(
-              data: baseTheme.copyWith(
-                colorScheme: ColorScheme.dark(
-                  primary: Colors.white,
-                  onPrimary: Colors.black,
-                  surface: base,
-                  onSurface: Colors.white,
-                  onSurfaceVariant: Colors.white70,
-                  outline: Colors.white38,
-                ),
-                textTheme: baseTheme.textTheme.apply(bodyColor: Colors.white, displayColor: Colors.white),
-              ),
-              child: const StatePanel(title: '这本书没有分卷信息'),
-            );
+      body = Theme(
+        data: baseTheme.copyWith(
+          colorScheme: ColorScheme.dark(
+            primary: Colors.white,
+            onPrimary: Colors.black,
+            surface: base,
+            onSurface: Colors.white,
+            onSurfaceVariant: Colors.white70,
+            outline: Colors.white38,
+          ),
+          textTheme: baseTheme.textTheme.apply(bodyColor: Colors.white, displayColor: Colors.white),
+        ),
+        child: detail.when(
+          skipLoadingOnRefresh: false,
+          data: (_) => const StatePanel(title: '这本书没有分卷信息'),
+          loading: () => const Center(child: CircularProgressIndicator(color: Colors.white)),
+          error: (error, _) => StatePanel(title: '分卷目录加载失败', error: error, onRetry: () => ref.invalidate(novelProvider(aid))),
+        ),
+      );
     } else {
       final v = vols[cur];
       final carousel = _Carousel(
