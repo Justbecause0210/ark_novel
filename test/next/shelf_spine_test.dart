@@ -1,4 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
+
+import 'package:ark_novel/next/cover_color.dart';
+import 'package:ark_novel/next/image_cache.dart';
 
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/shelf_spine.dart';
@@ -65,6 +70,8 @@ void main() {
     double height = 620,
     Set<String> selected = const {},
     bool hero = true,
+    bool preloadEnabled = true,
+    String Function(LibBook)? coverOf,
     void Function(String)? log,
     String? initial,
     ValueChanged<String>? onFocus,
@@ -81,7 +88,8 @@ void main() {
             onFocusChanged: onFocus,
             selected: selected,
             heroEnabled: hero,
-            coverOf: (_) => '',
+            preloadEnabled: preloadEnabled,
+            coverOf: coverOf ?? (_) => '',
             badgeOf: (_) => null,
             subtitleOf: (b) => 'sub-${b.aid}',
             actionOf: (b) => b.aid == '1' ? (label: '继续读', cid: '101') : (label: '开始读', cid: null),
@@ -94,6 +102,56 @@ void main() {
       ),
     ),
   );
+
+  testWidgets('快拖离开预热范围后跳过迟到封面的解码，反向拖回时仍会预热', (t) async {
+    const url = 'https://example.com/preload.jpg';
+    final store = _DelayedCoverStore();
+    final books = List.generate(10, (i) => LibBook(aid: '$i', title: '书 $i', img: i == 2 ? url : ''));
+    await t.pumpWidget(ProviderScope(
+      overrides: [imageStoreProvider.overrideWithValue(store), coverColorProvider(url).overrideWith((_) async => Colors.grey)],
+      child: shelf(books, coverOf: (b) => b.img),
+    ));
+    await t.pump();
+    final pc = t.widget<PageView>(find.byType(PageView)).controller!;
+    expect(store.loads, 1);
+    pc.jumpToPage(8);
+    await t.pump();
+    final before = store.peeks;
+    store.finishLoad();
+    await t.pump();
+    expect(store.peeks, before, reason: '已经离开的封面不应再交给解码器');
+    pc.jumpToPage(0);
+    await t.pump();
+    await t.pump();
+    expect(store.loads, 2);
+    expect(store.peeks, greaterThan(before));
+  });
+
+  testWidgets('切走分类后跳过迟到的预热，切回来后恢复相邻封面预热', (t) async {
+    const url = 'https://example.com/inactive.jpg';
+    final store = _DelayedCoverStore();
+    final active = ValueNotifier(true);
+    addTearDown(active.dispose);
+    await t.pumpWidget(ProviderScope(
+      overrides: [imageStoreProvider.overrideWithValue(store), coverColorProvider(url).overrideWith((_) async => Colors.grey)],
+      child: ValueListenableBuilder<bool>(
+        valueListenable: active,
+        builder: (_, enabled, _) => shelf(books, preloadEnabled: enabled, coverOf: (b) => b.aid == '3' ? url : ''),
+      ),
+    ));
+    await t.pump();
+    expect(store.loads, 1);
+    active.value = false;
+    await t.pump();
+    store.finishLoad();
+    await t.pump();
+    expect(store.peeks, 0);
+    active.value = true;
+    await t.pump();
+    await t.pump();
+    expect(store.loads, 2);
+    expect(store.peeks, greaterThan(0));
+  });
 
   testWidgets('多选的正面和窄书脊都显示实心勾选标记', (tester) async {
     await tester.pumpWidget(shelf(books, width: 800, initial: '2', selected: {'1', '2', '3'}));
@@ -491,4 +549,36 @@ void main() {
     // 书脊里不再为每个字符构建独立 Text（除底部信息栏与徽章外，书脊标题走 CustomPaint）
     expect(find.descendant(of: find.byKey(const ValueKey('shelf-spine-stage')), matching: find.byType(CustomPaint)), findsAtLeastNWidgets(3));
   });
+}
+
+class _DelayedCoverStore extends Fake implements ImageStore {
+  final ready = Completer<Uint8List>();
+  int loads = 0, peeks = 0;
+  Uint8List? bytes;
+
+  void finishLoad() {
+    bytes = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==');
+    ready.complete(bytes);
+  }
+
+  @override
+  Future<Uint8List> load(String rawUrl) {
+    loads++;
+    return ready.future;
+  }
+
+  @override
+  Uint8List? peek(String rawUrl) {
+    peeks++;
+    return bytes;
+  }
+
+  @override
+  Uint8List? peekThumb(String rawUrl) => null;
+
+  @override
+  Future<Uint8List> loadThumb(String rawUrl, {bool lowPriority = false, bool forceRetry = false, bool skipSr = false}) => Completer<Uint8List>().future;
+
+  @override
+  void cancelThumb(String rawUrl) {}
 }

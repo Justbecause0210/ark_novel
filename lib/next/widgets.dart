@@ -351,13 +351,14 @@ class NetImage extends ConsumerStatefulWidget {
 
   /// 提前下载，并按 [size]（逻辑像素，图片要放进的格子）解码进图片缓存：之后同样大小的 NetImage 直接出图。
   /// 翻页时下一页才建出来，大插图解码要一两百毫秒，不提前做就会先空一下。
-  /// [decode] 为 false 时只下载（存进本机），不解码。
+  /// [decode] 为 false 时只下载。异步取图完成后可用 [shouldDecode] 跳过已经移出预热范围的图片。
   static Future<void> precache(
     BuildContext context,
     String url,
     Size size, {
     BoxFit fit = BoxFit.cover,
     bool decode = true,
+    bool Function()? shouldDecode,
     bool thumbnail = false,
     bool lowPriority = false,
     int? maxDecodeWidth,
@@ -375,7 +376,7 @@ class NetImage extends ConsumerStatefulWidget {
     } catch (_) {
       return; // 下不下来就等真正显示时再说
     }
-    if (!decode || !context.mounted) return;
+    if (!decode || !context.mounted || shouldDecode?.call() == false) return;
     final baked = thumbnail && _isThumbBakedSafe(store, url);
     final crop = baked ? null : splitCrop(url).crop;
     final dpr = MediaQuery.devicePixelRatioOf(context);

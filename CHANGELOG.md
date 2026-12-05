@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.11.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.11.0...ark_novel-v1.11.1) (2026-12-05)
+
+
+### Features
+
+* 将界面配色精简为 12 套并兼容旧配色选择 ([745e015](https://github.com/chenshi221/ark_novel/commit/745e01513245cb789f5808d48f2e5917ba646b7c))
+
+
+### Bug Fixes
+
+* 在 Mac 窗口持续隐藏后回收图片缓存并保留快速切回体验 ([8f9e654](https://github.com/chenshi221/ark_novel/commit/8f9e65409d77ccf3d9bedb1a9ec475ea9bb54fb7))
+* 快速滑动书脊或切换分类时跳过已移出范围的封面解码 ([3a50ff2](https://github.com/chenshi221/ark_novel/commit/3a50ff2ebaa31e5680532d47caf7f97afeee49c5))
+
 ## [1.11.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.10.0...ark_novel-v1.11.0) (2026-12-04)
 
 

@@ -812,7 +812,7 @@ class SyncMerge {
       final lTs = (_box.get('sync:appearanceTs') as int?) ?? 0;
       if (rTs > lTs) {
         if (ap['themeMode'] case final int m when m >= 0 && m < ThemeMode.values.length) puts['themeMode'] = m;
-        if (ap['palette'] case final int i when i >= 0 && i < appPalettes.length) puts['palette'] = i;
+        if (ap['palette'] case final int i when paletteIndexForId(i) >= 0) puts['palette'] = i;
         _putPrefs(ap['p'], (k) => k.startsWith('p.ui.'), puts);
         puts['sync:appearanceTs'] = rTs;
       }

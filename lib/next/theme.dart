@@ -32,8 +32,9 @@ const List<String> kSerifFallback = ['Noto Serif SC', 'Source Han Serif SC', 'So
 /// 配色方案：强调色 + 浅色 / 深色各一个底色，整个界面（背景、卡片、边框、导航）都跟着换。
 /// 卡片、分隔线等表面色不再逐个手调，按 [SurfaceTones.of] 从底色和强调色统一推导，所有配色的层次感一致。
 class AppPalette {
-  const AppPalette(this.name, this.accentLight, this.accentDark, {required this.bgLight, required this.bgDark, this.art, this.secondary, this.scene = false});
+  const AppPalette(this.id, this.name, this.accentLight, this.accentDark, {required this.bgLight, required this.bgDark, this.art, this.secondary, this.indicator, this.ink, this.scene = false});
 
+  final int id;
   final String name;
 
   /// 角色主题的图片前缀（assets/theme/`art`_0..3.webp 导航图标，以及横幅、空状态等插画，见 theme_doodle.dart）；普通配色为 null
@@ -44,6 +45,8 @@ class AppPalette {
 
   /// 插画主题（遗迹·晴空）：书架和「我的」顶部插画、手画导航图标、旗形角标、方一点的圆角、文楷标题
   final bool scene;
+  /// 可选的浅色 / 深色指示线和正文用色。
+  final (Color, Color)? indicator, ink;
   final Color accentLight, accentDark;
   final Color bgLight, bgDark;
 
@@ -75,23 +78,38 @@ class SurfaceTones {
   }
 }
 
+// 本地设置和同步使用固定 id，已停用的 id 也不能复用。
 const appPalettes = [
-  AppPalette('陶土', Color(0xFFC15F3C), Color(0xFFDE8462), bgLight: AppColors.cream, bgDark: AppColors.night),
-  AppPalette('靛蓝', Color(0xFF3E5BA6), Color(0xFF9BB0E6), bgLight: Color(0xFFF6F7F9), bgDark: Color(0xFF1B1D23)),
-  AppPalette('森绿', Color(0xFF3D7655), Color(0xFF93C3A2), bgLight: Color(0xFFF6F7F4), bgDark: Color(0xFF1B1E1B)),
-  AppPalette('玫瑰', Color(0xFFB04868), Color(0xFFE896AE), bgLight: Color(0xFFFAF7F7), bgDark: Color(0xFF221D1F)),
-  AppPalette('琥珀', Color(0xFFA26E1A), Color(0xFFE2B867), bgLight: Color(0xFFFAF8F2), bgDark: Color(0xFF211E18)),
-  AppPalette('杏菜·汽水', Color(0xFF2F6CCF), Color(0xFF80B2F2), // 强调色取发色（蓝）
+  AppPalette(0, '陶土', Color(0xFFC15F3C), Color(0xFFDE8462), bgLight: AppColors.cream, bgDark: AppColors.night),
+  AppPalette(1, '靛蓝', Color(0xFF3E5BA6), Color(0xFF9BB0E6), bgLight: Color(0xFFF6F7F9), bgDark: Color(0xFF1B1D23)),
+  AppPalette(2, '森绿', Color(0xFF3D7655), Color(0xFF93C3A2), bgLight: Color(0xFFF6F7F4), bgDark: Color(0xFF1B1E1B)),
+  AppPalette(4, '琥珀', Color(0xFFA26E1A), Color(0xFFE2B867), bgLight: Color(0xFFFAF8F2), bgDark: Color(0xFF211E18)),
+  AppPalette(5, '杏菜·汽水', Color(0xFF2F6CCF), Color(0xFF80B2F2), // 强调色取发色（蓝）
       bgLight: Color(0xFFF4F8FC), bgDark: Color(0xFF171C27), art: 'anna', secondary: Color(0xFFF4935E)),
-  AppPalette('知花·草莓牛奶', Color(0xFFAE3646), Color(0xFFEE8693), // 发色（酒红）
+  AppPalette(6, '知花·草莓牛奶', Color(0xFFAE3646), Color(0xFFEE8693), // 发色（酒红）
       bgLight: Color(0xFFFCF6F7), bgDark: Color(0xFF241C1E), art: 'chika', secondary: Color(0xFF29A9E0)),
-  AppPalette('天爱星·薄荷会长', Color(0xFF2F5577), Color(0xFF93B8D8), // 发色（藏青）往薄荷底色的青调靠一点，不再生硬
+  AppPalette(7, '天爱星·薄荷会长', Color(0xFF2F5577), Color(0xFF93B8D8), // 发色（藏青）往薄荷底色的青调靠一点，不再生硬
       bgLight: Color(0xFFF3F8F5), bgDark: Color(0xFF171E21), art: 'amane', secondary: Color(0xFFEE6C9A)),
-  AppPalette('石墨', Color(0xFF3B3B39), Color(0xFFD4D2CC), bgLight: Color(0xFFF6F6F5), bgDark: Color(0xFF1E1E1F)),
-  // 放在最后：配色按序号存，插在中间会让已经选了后面配色的人换掉
-  AppPalette('遗迹·晴空', Color(0xFFA8452F), Color(0xFFE08A68), // 石柱的赭红；第二强调色是旗子的芥末黄
+  AppPalette(8, '石墨', Color(0xFF3B3B39), Color(0xFFD4D2CC), bgLight: Color(0xFFF6F6F5), bgDark: Color(0xFF1E1E1F)),
+  AppPalette(9, '遗迹·晴空', Color(0xFFA8452F), Color(0xFFE08A68), // 石柱的赭红；第二强调色是旗子的芥末黄
       bgLight: Color(0xFFF7F2E8), bgDark: Color(0xFF14232A), secondary: Color(0xFFD9A03F), scene: true),
+  AppPalette(11, '藤影书窗', Color(0xFF525288), Color(0xFFC8ADC4), bgLight: Color(0xFFF1F0ED), bgDark: Color(0xFF22202E)),
+  AppPalette(12, '月下青瓷', Color(0xFF134857), Color(0xFF57C3C2), bgLight: Color(0xFFEEF7F2), bgDark: Color(0xFF132C33)),
+  AppPalette(14, '藏印', Color(0xFF7C1823), Color(0xFFE9C4AA), bgLight: Color(0xFFF8F4ED), bgDark: Color(0xFF302A29),
+      indicator: (Color(0xFFED5126), Color(0xFFEC7696)), ink: (Color(0xFF363433), Color(0xFFF8F4ED))),
 ];
+
+/// 将历史配色编号映射到当前列表位置。未知编号返回 -1。
+int paletteIndexForId(int id) {
+  final activeId = switch (id) {
+    3 => 6, // 玫瑰 → 知花·草莓牛奶
+    10 => 4, // 金粟书灯 → 琥珀
+    13 => 14, // 海棠笺 → 藏印
+    15 => 8, // 夜航 → 石墨
+    _ => id,
+  };
+  return appPalettes.indexWhere((p) => p.id == activeId);
+}
 
 /// 滑块没拖到的那段轨道：默认色在浅底上看不见，用文字色的淡影。阅读设置面板换了底色，也用这两个。
 SliderThemeData appSliderTheme(ColorScheme s) => SliderThemeData(inactiveTrackColor: s.onSurface.withValues(alpha: 0.14));
@@ -114,7 +132,7 @@ Color _onColor(Color bg, {bool preferDark = false}) {
 }
 
 /// [pureBlack]：深色时底色用纯黑（AMOLED 屏黑色像素不发光），卡片和边框也按同样比例从纯黑推导，压到接近黑。
-ThemeData buildAppTheme(Brightness brightness, [AppPalette palette = const AppPalette('陶土', Color(0xFFC15F3C), Color(0xFFDE8462), bgLight: AppColors.cream, bgDark: AppColors.night), bool pureBlack = false]) {
+ThemeData buildAppTheme(Brightness brightness, [AppPalette palette = const AppPalette(0, '陶土', Color(0xFFC15F3C), Color(0xFFDE8462), bgLight: AppColors.cream, bgDark: AppColors.night), bool pureBlack = false]) {
   final dark = brightness == Brightness.dark;
   final black = dark && pureBlack;
   final bg = black ? Colors.black : palette.bg(dark);
@@ -124,7 +142,8 @@ ThemeData buildAppTheme(Brightness brightness, [AppPalette palette = const AppPa
   final line = t.line;
   final raised = t.lowest;
   final secondary = palette.secondary ?? (dark ? AppColors.paperSoft : AppColors.inkSoft);
-  final onSurface = dark ? AppColors.paper : AppColors.ink;
+  final onSurface = dark ? (palette.ink?.$2 ?? AppColors.paper) : (palette.ink?.$1 ?? AppColors.ink);
+  final indicator = dark ? palette.indicator?.$2 : palette.indicator?.$1;
   final tertiaryContainer = Color.alphaBlend((palette.secondary ?? primary).withValues(alpha: dark ? 0.22 : 0.16), card);
   final desktop = isDesktop;
   final scheme = ColorScheme(
@@ -133,6 +152,7 @@ ThemeData buildAppTheme(Brightness brightness, [AppPalette palette = const AppPa
     onPrimary: _onColor(primary, preferDark: dark),
     secondary: secondary,
     onSecondary: _onColor(secondary, preferDark: true),
+    tertiary: indicator ?? primary,
     tertiaryContainer: tertiaryContainer,
     onTertiaryContainer: onSurface,
     error: dark ? const Color(0xFFF2B8B5) : const Color(0xFFB3261E),
@@ -222,6 +242,7 @@ ThemeData buildAppTheme(Brightness brightness, [AppPalette palette = const AppPa
       indicatorShape: palette.scene ? RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)) : null,
       elevation: 0,
     ),
+    progressIndicatorTheme: indicator == null ? null : ProgressIndicatorThemeData(color: indicator),
     dividerTheme: DividerThemeData(color: scheme.outline, thickness: 1, space: 1),
     sliderTheme: appSliderTheme(scheme),
     switchTheme: appSwitchTheme(scheme),
