@@ -348,9 +348,9 @@ void main() {
 
   testWidgets('ProfilePage：sceneMotion 开关实时生效且未登录点头像可跳登录页', (tester) async {
     await resetBox(tester);
-    final ruinsIdx = appPalettes.indexWhere((p) => p.scene);
+    final ruinsId = appPalettes.firstWhere((p) => p.scene).id;
     await tester.runAsync(() async {
-      await Hive.box('session').put('palette', ruinsIdx);
+      await Hive.box('session').put('palette', ruinsId);
       await AppPrefs.write(P.sceneMotion, true);
     });
     var pushedLogin = false;

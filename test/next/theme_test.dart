@@ -90,10 +90,30 @@ void main() {
     }
   });
 
+  test('精简后配色固定编号兼容旧选择', () {
+    expect(appPalettes.length, 12);
+    for (final (index, palette) in appPalettes.indexed) {
+      expect(paletteIndexForId(palette.id), index);
+    }
+    for (final entry in {3: '知花·草莓牛奶', 10: '琥珀', 13: '藏印', 15: '石墨'}.entries) {
+      expect(appPalettes[paletteIndexForId(entry.key)].name, entry.value);
+    }
+    expect(paletteIndexForId(16), -1);
+  });
+
+  test('藏印的标签线和进度条跟随昼夜配色', () {
+    final palette = appPalettes.firstWhere((p) => p.name == '藏印');
+    for (final (brightness, color) in [(Brightness.light, const Color(0xFFED5126)), (Brightness.dark, const Color(0xFFEC7696))]) {
+      final theme = buildAppTheme(brightness, palette);
+      expect(theme.colorScheme.tertiary, color);
+      expect(theme.progressIndicatorTheme.color, color);
+    }
+  });
+
   testWidgets('RuinsNavIcon.shouldRepaint 在 gold 或 bg 变化时返回 true', (tester) async {
     CustomPainter painterOf(WidgetTester t) => t.widget<CustomPaint>(find.descendant(of: find.byType(RuinsNavIcon), matching: find.byType(CustomPaint))).painter!;
 
-    final base = buildAppTheme(Brightness.light, appPalettes.last);
+    final base = buildAppTheme(Brightness.light, appPalettes.firstWhere((p) => p.scene));
     await tester.pumpWidget(Theme(data: base, child: const Center(child: RuinsNavIcon(0, selected: true))));
     final p0 = painterOf(tester);
 
@@ -166,7 +186,7 @@ void main() {
   testWidgets('RuinsScene 拆分静动态 RepaintBoundary，PennantBadge/PennantRule/DoodleRule 均带 RepaintBoundary', (tester) async {
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildAppTheme(Brightness.light, appPalettes.last),
+        theme: buildAppTheme(Brightness.light, appPalettes.firstWhere((p) => p.scene)),
         home: const Scaffold(
           body: Column(
             children: [

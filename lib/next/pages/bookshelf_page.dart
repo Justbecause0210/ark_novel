@@ -603,7 +603,7 @@ class _ShelfTabStrip extends ConsumerWidget {
                 tabScroll: tabScroll,
                 stripKey: stripKey,
                 tabKeys: tabKeys,
-                color: scheme.primary,
+                color: scheme.tertiary,
               ),
             ),
           ),

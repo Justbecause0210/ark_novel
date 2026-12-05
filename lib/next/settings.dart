@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import 'theme.dart';
+
 Box get _box => Hive.box('session');
 
 /// 深浅色：跟随系统 / 浅色 / 深色，记在本地。
@@ -20,13 +22,17 @@ class ThemeModeController extends Notifier<ThemeMode> {
 
 final themeModeProvider = NotifierProvider<ThemeModeController, ThemeMode>(ThemeModeController.new);
 
-/// 配色方案编号（theme.dart 的 appPalettes）。
+/// 对界面提供列表位置，持久化时使用固定配色编号。
 class PaletteController extends Notifier<int> {
   @override
-  int build() => (_box.get('palette') as int?) ?? 7;
+  int build() {
+    final id = _box.get('palette');
+    final index = id is int ? paletteIndexForId(id) : -1;
+    return index >= 0 ? index : paletteIndexForId(7);
+  }
 
   void set(int index) {
-    _box.putAll({'palette': index, 'sync:appearanceTs': DateTime.now().millisecondsSinceEpoch});
+    _box.putAll({'palette': appPalettes[index].id, 'sync:appearanceTs': DateTime.now().millisecondsSinceEpoch});
     state = index;
   }
 }

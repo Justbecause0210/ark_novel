@@ -2,15 +2,18 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ark_novel/next/app.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/main.dart' show configureAppImageCache, enterCompactImageCache, exitCompactImageCache;
 import 'package:ark_novel/next/reader/reader_page.dart' show applyReaderWarmColor, combineReaderColorMatrix, trimReaderChapterCache;
+import 'package:ark_novel/next/router.dart';
 import 'package:ark_novel/next/volume_covers.dart';
 import 'package:ark_novel/next/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:hive_ce/hive.dart';
 
 void main() {
@@ -39,6 +42,37 @@ void main() {
     expect(PaintingBinding.instance.imageCache.maximumSizeBytes, normalBytes);
     expect(PaintingBinding.instance.imageCache.maximumSize, normalCount);
   });
+
+  testWidgets('Mac 窗口持续隐藏才回收文件字节，快速切回和失去焦点保留缓存', (tester) async {
+    await Hive.openBox('session', bytes: Uint8List(0));
+    addTearDown(Hive.close);
+    final store = _HiddenWindowStore();
+    final router = GoRouter(routes: [GoRoute(path: '/', builder: (_, _) => const SizedBox())]);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [imageStoreProvider.overrideWithValue(store), routerProvider.overrideWithValue(router)],
+      child: const NextApp(),
+    ));
+    ProviderScope.containerOf(tester.element(find.byType(NextApp))).read(imageStoreProvider);
+    final binding = tester.binding;
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump(const Duration(seconds: 30));
+    expect(store.trims, 0);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump(const Duration(seconds: 1));
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump(const Duration(seconds: 30));
+    expect(store.trims, 0);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump(const Duration(seconds: 30));
+    expect(store.trims, 1);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 30));
+    expect(store.trims, 1);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   test('applyReaderWarmColor 与 combineReaderColorMatrix 纯暖色变换数值一致', () {
     const samples = [
@@ -239,4 +273,12 @@ class _PendingStore extends _FakeStore {
 
   @override
   void cancel(String rawUrl) => cancels++;
+}
+
+class _HiddenWindowStore extends _FakeStore {
+  _HiddenWindowStore() : super(Uint8List(0));
+  int trims = 0;
+
+  @override
+  void onMemoryPressure() => trims++;
 }
