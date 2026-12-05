@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
@@ -51,6 +52,7 @@ class NextApp extends ConsumerStatefulWidget {
 }
 
 class _NextAppState extends ConsumerState<NextApp> with WidgetsBindingObserver {
+  Timer? _hiddenImageTrim;
   bool _bgCompact = false;
   (int, bool, bool)? _themeKey;
   ThemeData? _lightTheme;
@@ -64,6 +66,7 @@ class _NextAppState extends ConsumerState<NextApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _hiddenImageTrim?.cancel();
     if (_bgCompact) {
       _bgCompact = false;
       exitCompactImageCache();
@@ -88,6 +91,17 @@ class _NextAppState extends ConsumerState<NextApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.macOS) {
+      if (state == AppLifecycleState.hidden) {
+        // 给快速切回的窗口保留文件字节。持续隐藏时也保留解码好的封面，切回即可显示。
+        _hiddenImageTrim ??= Timer(const Duration(seconds: 5), () {
+          if (ref.exists(imageStoreProvider)) ref.read(imageStoreProvider).onMemoryPressure();
+        });
+      } else {
+        _hiddenImageTrim?.cancel();
+        _hiddenImageTrim = null;
+      }
+    }
     if (state == AppLifecycleState.paused) {
       if (!_bgCompact) {
         _bgCompact = true;
