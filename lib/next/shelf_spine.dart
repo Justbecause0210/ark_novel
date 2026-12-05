@@ -141,6 +141,7 @@ class ShelfSpineView extends StatefulWidget {
     required this.selected,
     required this.heroEnabled,
     this.keyboardActive = true,
+    this.preloadEnabled = true,
     required this.coverOf,
     required this.badgeOf,
     required this.subtitleOf,
@@ -160,6 +161,7 @@ class ShelfSpineView extends StatefulWidget {
   final Set<String> selected;
   final bool heroEnabled;
   final bool keyboardActive;
+  final bool preloadEnabled;
   final String Function(LibBook book) coverOf;
   final Widget? Function(LibBook book) badgeOf;
   final String Function(LibBook book) subtitleOf;
@@ -199,7 +201,8 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   double _lastAbsDelta = 0;
   bool _wheelLocked = false;
   double _lastCoverWidth = 0;
-  final _precached = <String>{};
+  var _precached = <String>{};
+  final _preloadWindow = <String>{};
   int _lastPrecachedCur = -1;
 
   // 桌面端微交互：中央封面 3D 视差倾转 + 侧面书脊悬停上抽（空闲自动停帧）
@@ -320,7 +323,10 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   }
 
   void _precacheAround(int center) {
-    if (!mounted || widget.books.isEmpty || _lastCoverWidth <= 0) return;
+    if (!mounted || !widget.preloadEnabled || widget.books.isEmpty || _lastCoverWidth <= 0) return;
+    if (center != _cur.clamp(0, widget.books.length - 1)) return;
+    _preloadWindow.clear();
+    final precached = _precached;
     _lastPrecachedCur = center;
     final size = Size(_lastCoverWidth, _lastCoverWidth / kCoverAspect);
     // 提前预解码前后 2 本封面，兼顾旋转翻出流畅度与显存占用
@@ -328,10 +334,15 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
       for (final idx in d == 0 ? [center] : [center + d, center - d]) {
         if (idx < 0 || idx >= widget.books.length) continue;
         final url = widget.coverOf(widget.books[idx]);
-        if (url.isEmpty || _precached.contains(url)) continue;
-        if (_precached.length >= 128) _precached.remove(_precached.first);
-        _precached.add(url);
-        NetImage.precache(context, url, size).ignore();
+        if (url.isEmpty || !_preloadWindow.add(url) || precached.contains(url)) continue;
+        if (precached.length >= 128) precached.remove(precached.first);
+        precached.add(url);
+        NetImage.precache(context, url, size, shouldDecode: () {
+          if (!identical(precached, _precached)) return false;
+          if (widget.preloadEnabled && _preloadWindow.contains(url)) return true;
+          precached.remove(url); // 返回这本书时仍可重新预热
+          return false;
+        }).ignore();
       }
     }
   }
@@ -361,6 +372,10 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   @override
   void didUpdateWidget(ShelfSpineView old) {
     super.didUpdateWidget(old);
+    if (!widget.preloadEnabled || widget.books.isEmpty) {
+      _preloadWindow.clear();
+      _lastPrecachedCur = -1;
+    }
     if (!widget.keyboardActive || widget.books.isEmpty) _releaseArrow();
     if (old.books.isEmpty || widget.books.isEmpty) return;
     final aid = old.books[_cur.clamp(0, old.books.length - 1)].aid;
@@ -683,9 +698,9 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
         final widthChanged = (_lastCoverWidth - m.d).abs() > 8;
         if (widthChanged) {
           _lastCoverWidth = m.d;
-          _precached.clear();
+          _precached = <String>{};
         }
-        if (widthChanged || _lastPrecachedCur != cur) {
+        if (widget.preloadEnabled && (widthChanged || _lastPrecachedCur != cur)) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) _precacheAround(cur);
           });

@@ -516,6 +516,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
                   builder: (context, tab, _) => o.display == 5
                       ? ShelfSpineView(
                           keyboardActive: tab == widget.catId && !widget.searching,
+                          preloadEnabled: tab == widget.catId,
                           books: books,
                           initialAid: initialFocusAid,
                           onFocusChanged: _saveFocusAid,
