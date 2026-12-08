@@ -130,7 +130,13 @@ class SyncMerge {
   static Map<String, dynamic> snapshot(String deviceId) => _buildSnapshot(deviceId, avatarSnapshot(deviceId));
 
   /// 异步版 [snapshot]：使用异步头像文件检测，避免主线程同步磁盘 I/O。
-  static Future<Map<String, dynamic>> snapshotAsync(String deviceId) async => _buildSnapshot(deviceId, await avatarSnapshotAsync(deviceId));
+  /// 先把还在内存里没落盘的阅读进度写进数据库，免得上传的快照缺最近几秒的进度。
+  static Future<Map<String, dynamic>> snapshotAsync(String deviceId) async {
+    try {
+      await ReadingProgress.flush();
+    } catch (_) {} // 写不进去也照常生成快照，进度留着下次再写
+    return _buildSnapshot(deviceId, await avatarSnapshotAsync(deviceId));
+  }
 
   static Map<String, dynamic> _buildSnapshot(String deviceId, Map<String, dynamic>? avatar) {
     Map<String, dynamic> byAid(String prefix) => {for (final k in _keys(prefix)) k.substring(prefix.length): _box.get(k)};

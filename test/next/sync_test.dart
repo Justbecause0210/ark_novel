@@ -16,6 +16,7 @@ import 'package:ark_novel/next/settings.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:ark_novel/next/pages/bookshelf_page.dart' show ShelfOptions, ShelfSort, shelfOptionsProvider;
 import 'package:ark_novel/next/sync.dart';
+import 'package:ark_novel/next/sync_merge.dart' show SyncMerge;
 import 'package:ark_novel/next/sync_refresh.dart';
 import 'package:ark_novel/next/volumes.dart';
 
@@ -716,6 +717,14 @@ void main() {
     expect(requests, contains('PUT'));
     expect(files.keys, contains('${Sync.deviceId}.json'));
     expect(Sync.lastSync, greaterThan(old));
+  });
+
+  test('生成同步快照前先写入还在内存里的阅读进度', () async {
+    await ReadingProgress.save('77', 'c9', 42);
+    expect(box.get('progress:77'), isNull);
+    final snap = await SyncMerge.snapshotAsync(Sync.deviceId);
+    expect((snap['progress'] as Map)['77']?.take(2), ['c9', 42]);
+    expect((box.get('progress:77') as List).take(2), ['c9', 42]);
   });
 
   test('仅上传不更新「上次同步」：长期只上传的设备仍会触发过期保护', () async {
