@@ -41,7 +41,7 @@ void configureAppImageCache({bool compact = false}) {
     cache.maximumSize = mobile ? 32 : 40;
     cache.maximumSizeBytes = (mobile ? 12 : 16) << 20;
   } else {
-    cache.maximumSize = mobile ? 90 : 120;
+    cache.maximumSize = mobile ? 240 : 320;
     cache.maximumSizeBytes = (mobile ? 28 : 40) << 20;
   }
 }

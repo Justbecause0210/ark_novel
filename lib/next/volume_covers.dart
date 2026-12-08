@@ -15,6 +15,9 @@ import 'library.dart';
 import 'unlock.dart';
 import 'volumes.dart';
 
+/// 书架上一叠书露出后面几卷的边：卷数越多露得越多（0~3 条）
+int stackEdges(int count) => count <= 1 ? 0 : (count <= 4 ? 1 : (count <= 9 ? 2 : 3));
+
 /// 取卷封面：一次只取一卷，新请求的先取（刚滑到眼前的），从网上取的之间隔一会儿，免得被限流。
 /// 插图章节缓存过就直接用缓存，不联网；从网上取到的正文也顺手存进缓存。网络出问题就先停下，下次再说。
 class VolumeCoverQueue {
@@ -180,6 +183,13 @@ class VolumeCoverQueue {
     return null;
   }
 
+  /// 本地记着的某卷封面（失败过的换成临时兜底），没有就返回 null。只读，不排队补图。
+  String? _cachedVol(String aid, String? title, Object? covers) {
+    final url = covers is Map ? covers[title] : null;
+    if (url is String && url.isNotEmpty && !_failedUrls.contains(splitCrop(url).url)) return url;
+    return _tempCovers[(aid, title ?? '')];
+  }
+
   /// 缩略图预热只需第一卷的名字，无需复制章节列表或启动补图任务。
   String cachedBookCover(String aid, String fallback) {
     if (!LibraryStore.contains(aid)) return fallback;
@@ -187,10 +197,26 @@ class VolumeCoverQueue {
     final rows = box.get('vols:$aid');
     final first = rows is List ? rows.firstOrNull : null;
     final title = first is Map ? first['t'] : null;
-    final covers = box.get('vcover2:$aid');
-    final url = covers is Map ? covers[title] : null;
-    if (url is String && url.isNotEmpty && !_failedUrls.contains(splitCrop(url).url)) return url;
-    return _tempCovers[(aid, title is String ? title : '')] ?? fallback;
+    return _cachedVol(aid, title is String ? title : null, box.get('vcover2:$aid')) ?? fallback;
+  }
+
+  /// [volCover] 的只读版：不排队补图也不联网，缺的卷和 [volCover] 一样用书的封面代替。
+  /// 书架上不在当前页的一叠书用它，翻过去变成当前页时两边取到的是同一张图，不会先显示别的再换。
+  String cachedVolCover(String aid, String volTitle, String fallback) {
+    if (!LibraryStore.contains(aid)) return fallback;
+    return _cachedVol(aid, volTitle, Hive.box('session').get('vcover2:$aid')) ?? cachedBookCover(aid, fallback);
+  }
+
+  /// 卷册模式一叠书后面露边的几卷（条数同 [stackEdges]）的本地封面，用来提前解码。只读，不排队补图。
+  List<String> cachedStackBehindCovers(String aid, String fallback) {
+    if (!LibraryStore.contains(aid)) return const [];
+    final rows = Hive.box('session').get('vols:$aid');
+    if (rows is! List) return const [];
+    final titles = [
+      for (final r in rows)
+        if (r is Map && r['t'] is String) r['t'] as String,
+    ];
+    return [for (final t in titles.skip(1).take(stackEdges(titles.length))) cachedVolCover(aid, t, fallback)];
   }
 
   /// 书的封面：第一卷的卷封面（高清）；没有卷信息、还没取到、没插图时用 [fallback]（网站的小封面），文库被拦时临时用 Bangumi 兜底。

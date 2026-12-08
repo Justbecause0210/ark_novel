@@ -163,6 +163,25 @@ class ImageStore {
   /// 同步查询书架缩略图内存缓存（独立 16 MB LRU）。
   Uint8List? peekThumb(String rawUrl) => rawUrl.isEmpty ? null : _hitThumb(thumbKey(rawUrl));
 
+  /// 仅从内存与本地 `imgthumb/` 磁盘缓存读取缩略图，不联网也不触发原图压缩烘焙。
+  Future<Uint8List?> loadCachedThumb(String rawUrl) async {
+    if (rawUrl.isEmpty) return null;
+    final normUrl = _norm(rawUrl);
+    final key = thumbKey(rawUrl);
+    final hit = _hitThumb(key);
+    if (hit != null) return hit;
+    final dir = await _thumbDir();
+    final file = File(p.join(dir.path, _thumbFileName(normUrl, key)));
+    if (!await file.exists()) return null;
+    final bytes = await file.readAsBytes();
+    if (!isValidImageBytes(bytes)) return null;
+    _recentNetworkHits.remove(normUrl);
+    _unbakedThumbs.remove(key);
+    _putThumb(key, bytes);
+    _touch(file).ignore();
+    return bytes;
+  }
+
   /// 异步加载书架缩略图（内存 → `imgthumb/` 磁盘 → 原图烘焙裁剪并压缩落盘；headless 或不支持压缩插件时优雅回退）。
   /// [forceRetry] 可绕过负缓存；[skipSr] 为 true 时跳过超分链路（如提取封面主色）。
   Future<Uint8List> loadThumb(String rawUrl, {bool lowPriority = false, bool forceRetry = false, bool skipSr = false}) {

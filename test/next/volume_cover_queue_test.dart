@@ -107,6 +107,50 @@ void main() {
     expect(bgm.calls, 0);
   });
 
+  test('只读分卷查询与后置露边列表按卷数截断、缺卷回退首卷且不触发补图', () async {
+    final box = await Hive.openBox('session', bytes: Uint8List(0));
+    addTearDown(Hive.close);
+    List<Map<String, Object>> makeVols(int count) => [
+      for (var i = 1; i <= count; i++) {'t': '卷$i', 'c': <String>[], 'i': 'illus$i'},
+    ];
+    await box.putAll({
+      'lib:books': {
+        for (final aid in ['1', '2', '3', '4']) aid: {'aid': aid, 'title': aid, 'img': 'site$aid'},
+      },
+      'vols:1': makeVols(10),
+      'vcover2:1': {'卷1': 'v1', '卷2': 'v2', '卷4': 'v4'},
+      'vols:2': makeVols(5),
+      'vcover2:2': {'卷2': 'b2v2', '卷3': 'b2v3'},
+      'vols:3': makeVols(2),
+      'vcover2:3': {'卷1': 'b3v1', '卷2': ''},
+      'vols:4': makeVols(1),
+      'vcover2:4': {'卷1': 'b4v1'},
+      'vols:99': makeVols(3),
+      'vcover2:99': {'卷2': 'secret'},
+    });
+    final api = _FailingApi();
+    final bgm = _FakeBangumi({});
+    final container = ProviderContainer(overrides: [apiProvider.overrideWithValue(api), bangumiProvider.overrideWithValue(bgm)]);
+    addTearDown(container.dispose);
+    final queue = container.read(volumeCoverQueueProvider);
+
+    expect(queue.cachedVolCover('1', '卷2', 'site1'), 'v2');
+    expect(queue.cachedVolCover('1', '卷3', 'site1'), 'v1');
+    expect(queue.cachedVolCover('2', '卷4', 'site2'), 'site2');
+    expect(queue.cachedVolCover('99', '卷2', 'site99'), 'site99');
+
+    expect(queue.cachedStackBehindCovers('1', 'site1'), ['v2', 'v1', 'v4']);
+    expect(queue.cachedStackBehindCovers('2', 'site2'), ['b2v2', 'b2v3']);
+    expect(queue.cachedStackBehindCovers('3', 'site3'), ['b3v1']);
+    expect(queue.cachedStackBehindCovers('4', 'site4'), isEmpty);
+    expect(queue.cachedStackBehindCovers('99', 'site99'), isEmpty);
+
+    await Future<void>.delayed(Duration.zero);
+    expect(Volumes.cover('1', '卷3'), isNull);
+    expect(api.calls, 0);
+    expect(bgm.calls, 0);
+  });
+
   test('封面队列：连着失败 3 本就停，不把整个书架请求一遍', () async {
     final dir = await Directory.systemTemp.createTemp('vqueue');
     addTearDown(() => dir.delete(recursive: true));
