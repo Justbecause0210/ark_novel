@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.11.2](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.11.1...ark_novel-v1.11.2) (2026-12-08)
+
+
+### Features
+
+* WebDAV 同步默认直连，可在同步页选择是否也走网络代理 ([119889f](https://github.com/chenshi221/ark_novel/commit/119889fba9eefdca0698b34f368aba9cd057d2e9))
+
+
+### Bug Fixes
+
+* 「仅上传本机」不再让过期保护失效 ([ac78823](https://github.com/chenshi221/ark_novel/commit/ac78823aa345e5f039f54e2c5ad95e4d359c949b))
+* 书架首屏没缓存的封面恢复多张同时下载 ([817c349](https://github.com/chenshi221/ark_novel/commit/817c349284e02c14116e28b88d150e14fe8bd795))
+* 人物编辑页说明裁剪的头像只保存在本机 ([82acd9c](https://github.com/chenshi221/ark_novel/commit/82acd9c711e4204d0585d7b37946580fb2f000b1))
+* 保存没写备注的人物时不再产生多余的同步数据 ([9abd1b8](https://github.com/chenshi221/ark_novel/commit/9abd1b8e31f54409106a2f02ffd90bb005d7ab51))
+* 其他设备的评分数据格式不对时不再整份合并失败 ([ac4b71f](https://github.com/chenshi221/ark_novel/commit/ac4b71ffd9efdc4ba162c5cccd9beeebe5bbd6b6))
+* 卷册模式左右切换分类时，后面几卷不再先显示第一卷的封面 ([21f0294](https://github.com/chenshi221/ark_novel/commit/21f02946b26bc5845d09b277d2ea13da6bad44de))
+* 同步上传前先保存最近几秒的阅读进度 ([a5b31b7](https://github.com/chenshi221/ark_novel/commit/a5b31b7699cb70e71b60249abd0d6065602385b5))
+* 启动失败页清理缓存前先确认，避免误删离线章节 ([6d1a1c1](https://github.com/chenshi221/ark_novel/commit/6d1a1c1c3c2b7a15af82eda7f9cc3681ac0327c0))
+* 图片过盾失败后提示真实原因，不再一律说被验证拦截 ([7ee838d](https://github.com/chenshi221/ark_novel/commit/7ee838df8a58753e1492789aa6be038c9cbf00d8))
+* 导出的临时文件不再越积越多，同一本书同时导出也不会互相覆盖 ([41d13c3](https://github.com/chenshi221/ark_novel/commit/41d13c37e4c72c15edaee664c95e28de4b2f1487))
+* 局域网 NAS 等 http 地址的 WebDAV 恢复同步 ([6412065](https://github.com/chenshi221/ark_novel/commit/641206519305bf40e46dd3fbbb0490aea97c05c1))
+* 恢复备份不再改掉另一台设备立体书架停留的位置 ([1182fb8](https://github.com/chenshi221/ark_novel/commit/1182fb8a87c9c62fc3af55a4d2d6ecb6ae9642c6))
+* 恢复备份时阅读统计格式不对不再让整份恢复失败 ([b49849b](https://github.com/chenshi221/ark_novel/commit/b49849b56e20493ca392f080b1a7bfe7b644b7dc))
+* 改了替换规则或繁简设置后，划线不再落到别的字上 ([4cfb810](https://github.com/chenshi221/ark_novel/commit/4cfb8109ce3d8508364060b6c08110eead4582aa))
+* 本机备注数据损坏时不再让每次同步都失败 ([214f5a3](https://github.com/chenshi221/ark_novel/commit/214f5a3b29dbf9fe8f85c40b4a50a4cd1feae6f1))
+* 本机太久没同步或恢复旧备份后，同步仍会拉取其他设备的数据，并可确认后上传 ([a27a64e](https://github.com/chenshi221/ark_novel/commit/a27a64e580505c5e22e0b0b85d5b7027a7eaa8e5))
+* 清理 1.6.0 导入、现已无法打开的本地书 ([f2e48ba](https://github.com/chenshi221/ark_novel/commit/f2e48ba83e03158f55c16cdac691be47eef04ceb))
+* 离线时下拉书架重新连上后，不再提示「同步失败：正在同步」 ([7bddd70](https://github.com/chenshi221/ark_novel/commit/7bddd7074084c4c2f57f580a8c631e409263cfd1))
+* 离线章节库或网页备份库损坏时，可在存储页重建 ([c5065f7](https://github.com/chenshi221/ark_novel/commit/c5065f7815ddfe6b3119caeafc7db607ee6481cc))
+
 ## [1.11.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.11.0...ark_novel-v1.11.1) (2026-12-05)
 
 
