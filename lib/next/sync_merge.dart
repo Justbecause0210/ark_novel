@@ -28,7 +28,7 @@ class LocalSyncExpiredException implements Exception {
   const LocalSyncExpiredException();
 
   @override
-  String toString() => '本机超过 90 天没同步，已停止上传，避免让其他设备删过的数据复活。请先导出完整备份；如需保留并合并本机旧数据，请使用新的同步文件夹，并让其他设备也切换到该文件夹。';
+  String toString() => '本机超过 90 天没和其他设备同步（或恢复了较旧的备份）。已拉取并合并其他设备的数据，但没有上传本机，避免让其他设备删过的书、书签重新出现。确认本机内容没问题后，可以点「仍然上传本机」。';
 }
 
 /// 快照超过 90 天没更新：那之前的墓碑已经清掉，合并会让删掉的东西复活，所以不合并。
@@ -130,12 +130,24 @@ class SyncMerge {
   static Map<String, dynamic> snapshot(String deviceId) => _buildSnapshot(deviceId, avatarSnapshot(deviceId));
 
   /// 异步版 [snapshot]：使用异步头像文件检测，避免主线程同步磁盘 I/O。
-  static Future<Map<String, dynamic>> snapshotAsync(String deviceId) async => _buildSnapshot(deviceId, await avatarSnapshotAsync(deviceId));
+  /// 先把还在内存里没落盘的阅读进度写进数据库，免得上传的快照缺最近几秒的进度。
+  static Future<Map<String, dynamic>> snapshotAsync(String deviceId) async {
+    try {
+      await ReadingProgress.flush();
+    } catch (_) {} // 写不进去也照常生成快照，进度留着下次再写
+    return _buildSnapshot(deviceId, await avatarSnapshotAsync(deviceId));
+  }
 
   static Map<String, dynamic> _buildSnapshot(String deviceId, Map<String, dynamic>? avatar) {
     Map<String, dynamic> byAid(String prefix) => {for (final k in _keys(prefix)) k.substring(prefix.length): _box.get(k)};
     final notes = byAid('notes:');
     final noteMeta = byAid('noteMeta:');
+    for (final aid in noteMeta.keys.toList()) {
+      final fixed = repairBookNoteMetadata(notes[aid], noteMeta[aid]);
+      if (fixed == null) continue;
+      noteMeta[aid] = fixed;
+      _box.put('noteMeta:$aid', fixed).ignore();
+    }
     validateSnapshotNotes(notes, noteMeta);
     return {
       'v': 3,
@@ -225,8 +237,23 @@ class SyncMerge {
   static Future<void> restoreOwnStatsFromSynced(String own) async {
     final raw = _box.get('sync:stats:$own');
     if (raw is! String || raw.isEmpty) return;
-    final m = jsonDecode(raw);
-    if (m is! Map) return;
+    final Map<String, Object?>? puts;
+    try {
+      puts = _ownStatsPuts(jsonDecode(raw));
+    } catch (e, st) {
+      // 统计格式不对只跳过这一步，不能让整份备份恢复失败；原记录留着，仍按「其他设备」计入
+      debugPrint('还原本机统计失败：$e\n$st');
+      return;
+    }
+    if (puts == null) return;
+    await _box.putAll(puts);
+    await _box.deleteAll(['sync:stats:$own', 'sync:statsAt:$own']);
+    _statsCache.remove('sync:stats:$own');
+    ReadingStats.changes.value++;
+  }
+
+  static Map<String, Object?>? _ownStatsPuts(Object? m) {
+    if (m is! Map) return null;
     final puts = <String, Object?>{
       if (m['day'] is Map) 'stats:day': Map<String, int>.from((m['day'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
       if (m['book'] is Map) 'stats:book': Map<String, int>.from((m['book'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
@@ -244,10 +271,7 @@ class SyncMerge {
         if (e.value is Map) puts['stats:ch:${e.key}'] = Map<String, dynamic>.from(e.value as Map);
       }
     }
-    await _box.putAll(puts);
-    await _box.deleteAll(['sync:stats:$own', 'sync:statsAt:$own']);
-    _statsCache.remove('sync:stats:$own');
-    ReadingStats.changes.value++;
+    return puts;
   }
 
   static bool _deepEquals(Object? a, Object? b) {
@@ -409,10 +433,13 @@ class SyncMerge {
       final remoteVal = e.value as int;
       if (remoteVal > localVal) puts['readchars:${e.key}'] = remoteVal;
     }
-    final remoteRatingTs = (remote['ratingTs'] as Map?) ?? const {};
-    for (final e in ((remote['rating'] as Map?) ?? const {}).entries) {
+    // 评分的时间戳来自其他设备，格式不对的当作没有时间（只填补本机空着的评分），不让整份合并失败
+    int ts0(Object? v) => v is int && v > 0 ? v : 0;
+    Map mapOf(Object? v) => v is Map ? v : const {};
+    final remoteRatingTs = mapOf(remote['ratingTs']);
+    for (final e in mapOf(remote['rating']).entries) {
       if (e.value is! int) continue;
-      final rTs = (remoteRatingTs[e.key] as int?) ?? 0;
+      final rTs = ts0(remoteRatingTs[e.key]);
       final lTs = (_box.get('ratingTs:${e.key}') as int?) ?? 0;
       final lVal = (_box.get('rating:${e.key}') as int?) ?? 0;
       if (rTs > 0 && rTs > lTs) {
@@ -422,19 +449,19 @@ class SyncMerge {
         puts['rating:${e.key}'] = e.value;
       }
     }
-    final remoteVrateTs = (remote['vrateTs'] as Map?) ?? const {};
-    for (final e in ((remote['vrate'] as Map?) ?? const {}).entries) {
+    final remoteVrateTs = mapOf(remote['vrateTs']);
+    for (final e in mapOf(remote['vrate']).entries) {
       if (e.value is! Map) continue;
       final local = Map<String, int>.from(((_box.get('vrate:${e.key}') as Map?) ?? const {}).map((k, v) => MapEntry('$k', v as int)));
       final localTs = Map<String, int>.from(((_box.get('vrateTs:${e.key}') as Map?) ?? const {}).map((k, v) => MapEntry('$k', v as int)));
-      final rVolTs = (remoteVrateTs[e.key] as Map?) ?? const {};
+      final rVolTs = mapOf(remoteVrateTs[e.key]);
       var vrateChanged = false;
       var tsChanged = false;
       for (final vr in (e.value as Map).entries) {
         if (vr.value is! int) continue;
         final vol = '${vr.key}';
         final stars = vr.value as int;
-        final rTs = (rVolTs[vol] as int?) ?? 0;
+        final rTs = ts0(rVolTs[vol]);
         final lTs = localTs[vol] ?? 0;
         if (rTs > 0 && rTs > lTs) {
           if (local[vol] != stars) {
@@ -605,6 +632,8 @@ class SyncMerge {
       for (final e in ((remote['books'] as Map?) ?? const {}).entries) {
         final aid = '${e.key}';
         if (e.value is! Map) continue;
+        // 1.6.0 导入的本地书（书号 local:）在别的设备上也打不开，旧版本设备同步过来的不再加进书架
+        if (aid.startsWith('local:')) continue;
         final r = Map<String, dynamic>.from(e.value as Map);
         final rAdded = (r['added'] as int?) ?? 0;
         final rTs = (r['ts'] as int?) ?? 0;
@@ -898,9 +927,10 @@ class SyncMerge {
       final versions = metadata[aid] as Map? ?? const {};
       final localTexts = _box.get('notes:$aid');
       final localVersions = _box.get('noteMeta:$aid');
-      validateBookNoteMetadata(localTexts, localVersions ?? const {});
+      final repaired = repairBookNoteMetadata(localTexts, localVersions);
+      validateBookNoteMetadata(localTexts, repaired ?? localVersions ?? const {});
       final mergedTexts = {for (final e in (localTexts as Map? ?? const {}).entries) '${e.key}': '${e.value}'};
-      final mergedVersions = Map<String, dynamic>.from(localVersions ?? const {});
+      final mergedVersions = Map<String, dynamic>.from(repaired ?? localVersions ?? const {});
       for (final key in {...texts.keys, ...versions.keys}) {
         final id = '$key';
         final incoming = NoteVersion.fromMap(versions[key]);

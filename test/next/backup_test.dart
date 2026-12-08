@@ -380,6 +380,27 @@ void main() {
     expect((jsonDecode(b.get('sync:stats:dA') as String) as Map)['chapters'], 2);
   });
 
+  test('恢复到原设备时，原设备的云端统计格式不对只跳过还原，备份其余内容照常恢复', () async {
+    final box = await Hive.openBox('session');
+    await box.putAll({
+      'sync:device': 'dA',
+      'progress:1': ['c1', 3, 10],
+      'sync:stats:dB': jsonEncode({'day': {'2026-10-20': 'x'}, 'chapters': 5}),
+    });
+    await Backup.pack(zip, Backup.make(), support);
+    await box.clear();
+    await box.put('sync:device', 'dB');
+    await box.close();
+
+    await Backup.unpack(zip, support);
+    await Backup.apply(support);
+
+    final b = await Hive.openBox('session');
+    expect(b.get('progress:1'), ['c1', 3, 10]);
+    expect(b.containsKey('stats:day'), isFalse);
+    expect(b.containsKey('sync:stats:dB'), isTrue);
+  });
+
   test('新导出排除设备私有键（sync:avatarFile、unlock:txt:*）及可再生缓存（bgm:*、ccolor）；旧备份导入向后兼容', () async {
     final box = await Hive.openBox('session');
     await box.putAll({

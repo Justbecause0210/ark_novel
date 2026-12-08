@@ -280,10 +280,23 @@ class _BorrowedHttpClientAdapter implements HttpClientAdapter {
 }
 
 /// 按本地 [SessionStore] 保存的代理与系统网络栈配置构建适配器，让 WebDAV 同步同样走用户配置的代理/原生网络栈。
+/// WebDAV 是否也走为文库设置的代理（本机设置，默认不走：坚果云等国内网盘直连更快更稳）。
+const webDavViaProxyKey = 'sync:viaProxy';
+
+/// 同步实际要用的代理：没开「同步也走代理」时为空串（直连）。
+String webDavProxyFromSessionBox() {
+  if (!Hive.isBoxOpen('session')) return '';
+  final box = Hive.box('session');
+  return (box.get(webDavViaProxyKey) as bool? ?? false) ? (box.get('proxy') as String?) ?? '' : '';
+}
+
+/// 文库设了代理、同步却不走代理：不能复用文库的网络适配器。
+bool webDavBypassesProxy() => Hive.isBoxOpen('session') && ((Hive.box('session').get('proxy') as String?) ?? '').isNotEmpty && webDavProxyFromSessionBox().isEmpty;
+
 HttpClientAdapter? webDavAdapterFromSessionBox() {
   if (kIsWeb || !Hive.isBoxOpen('session')) return null;
   final box = Hive.box('session');
-  final proxy = (box.get('proxy') as String?) ?? '';
+  final proxy = webDavProxyFromSessionBox();
   final nativeNet = (box.get('nativeNet') as bool?) ?? true;
   HttpClientAdapter io() => IOHttpClientAdapter(
     createHttpClient: () => HttpClient()..findProxy = (_) => proxy.isEmpty ? 'DIRECT' : 'PROXY $proxy',
@@ -295,6 +308,25 @@ HttpClientAdapter? webDavAdapterFromSessionBox() {
     // 单元测试（无原生 cupertino/cronet FFI 动态库）或受限环境自动回落到 Dart IO 适配器
     return io();
   }
+}
+
+/// 局域网地址（私有 IPv4、链路本地、IPv6 唯一本地地址、`.local` 主机名）：家里的 NAS 多半只有 http，允许不加密连接。
+/// 公网地址仍然要求 HTTPS，免得账号密码明文经过外网。
+bool isLanHost(String host) {
+  final h = host.toLowerCase();
+  if (h.endsWith('.local') && h.length > '.local'.length) return true;
+  final v4 = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(h);
+  if (v4 != null) {
+    final o = [for (var i = 1; i <= 4; i++) int.parse(v4.group(i)!)];
+    if (o.any((x) => x > 255)) return false;
+    return o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254);
+  }
+  if (h.contains(':')) {
+    final first = int.tryParse(h.split(':').first, radix: 16);
+    if (first == null) return false;
+    return (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
+  }
+  return false;
 }
 
 /// 可注入 [Dio] 的轻量 WebDAV 客户端（GET / PUT / PROPFIND / MKCOL）。
@@ -348,8 +380,8 @@ class WebDavClient {
     final uri = Uri.tryParse(url);
     if (uri == null || uri.host.isEmpty) throw const SyncException('WebDAV 地址无效');
     final loopback = const {'localhost', '127.0.0.1', '::1'}.contains(uri.host);
-    if (uri.scheme != 'https' && !(uri.scheme == 'http' && (loopback || allowInsecureHttp))) {
-      throw const SyncException('WebDAV 传输凭据需要 HTTPS');
+    if (uri.scheme != 'https' && !(uri.scheme == 'http' && (loopback || allowInsecureHttp || isLanHost(uri.host)))) {
+      throw const SyncException('WebDAV 传输凭据需要 HTTPS（局域网地址除外）');
     }
     return _dio.request<T>(url, data: data, options: Options(
       method: method, contentType: contentType, responseType: responseType, followRedirects: false, validateStatus: (_) => true,

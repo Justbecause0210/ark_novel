@@ -1299,7 +1299,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                               _initial = null;
                             }
                             _recordChapter(_cid, title);
-                            final chapterHighlights = HighlightStore.forChapter(widget.aid, _cid);
+                            final chapterHighlights = placeHighlights(c.text, HighlightStore.forChapter(widget.aid, _cid));
                             InlineSpan spanOfHighlight(int from, int to, (int, int)? hl) {
                               final activeHl = _tts.text == c.text
                                   ? hl
@@ -1316,7 +1316,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                               if (!ChapterCache.has(widget.aid, ch.cid) && !ref.exists(p)) return null;
                               final v = ref.watch(p).value;
                               if (v == null) return null;
-                              final peekHighlights = HighlightStore.forChapter(widget.aid, ch.cid);
+                              final peekHighlights = placeHighlights(v.text, HighlightStore.forChapter(widget.aid, ch.cid));
                               return ChapterPeek(
                                 chapter: v,
                                 title: _bodyTitle(ch.title),

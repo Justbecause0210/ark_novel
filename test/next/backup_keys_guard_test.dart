@@ -25,6 +25,9 @@ void main() {
       'cf:www.wenku8.cc',
       'cf:ts:www.wenku8.cc',
       'unlock:txt:123',
+      'shelf3d:',
+      'shelf3d:cat1',
+      'localImportsPurged',
     ];
     for (final k in mustBeLocal) {
       expect(Backup.isLocalKey(k), isTrue, reason: '$k must stay local and never enter backup');

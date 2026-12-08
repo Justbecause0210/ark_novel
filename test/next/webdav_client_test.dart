@@ -6,6 +6,7 @@ import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/meta_cache.dart';
 import 'package:ark_novel/next/sync.dart';
+import 'package:ark_novel/next/webdav_client.dart' show webDavBypassesProxy, webDavProxyFromSessionBox;
 import 'package:ark_novel/next/rules.dart';
 import 'package:ark_novel/next/stats.dart';
 import 'package:dio/dio.dart';
@@ -108,6 +109,32 @@ void main() {
     }
     await clientFor(adapter, url: 'http://dav.example', insecure: true).putJson('a', '{}');
     expect(adapter.requests.map((r) => r.headers['Authorization']), everyElement('Basic dTpw'));
+  });
+
+  test('同步默认不走文库代理，打开「同步也走网络代理」后才用', () async {
+    await box.put('proxy', '127.0.0.1:7890');
+    expect(webDavProxyFromSessionBox(), '');
+    expect(webDavBypassesProxy(), isTrue);
+    await box.put(webDavViaProxyKey, true);
+    expect(webDavProxyFromSessionBox(), '127.0.0.1:7890');
+    expect(webDavBypassesProxy(), isFalse);
+    await box.delete('proxy');
+    expect(webDavBypassesProxy(), isFalse);
+    await box.delete(webDavViaProxyKey);
+  });
+
+  test('局域网 http 地址无需开关即可同步，公网和伪装成局域网的主机名仍要求 HTTPS', () async {
+    for (final host in ['192.168.1.5', '10.0.0.2', '172.16.0.1', '172.31.255.255', '169.254.3.4', 'nas.local', 'fd12:3456::1', 'fe80::1']) {
+      expect(isLanHost(host), isTrue, reason: host);
+    }
+    for (final host in ['172.32.0.1', '172.15.0.1', '192.169.1.1', '11.0.0.1', '8.8.8.8', '192.168.1.256', '.local', 'local', 'nas.local.example.com', '192.168.1.5.example', '2001:db8::1', 'dav.example']) {
+      expect(isLanHost(host), isFalse, reason: host);
+    }
+    final adapter = _MockAdapter((_) async => _resp(204));
+    await clientFor(adapter, url: 'http://192.168.1.5:5005/dav').putJson('a', '{}');
+    await clientFor(adapter, url: 'http://[fd00::2]/dav').putJson('a', '{}');
+    await expectLater(clientFor(adapter, url: 'http://203.0.113.9/dav').putJson('a', '{}'), throwsA(isA<SyncException>()));
+    expect(adapter.requests.map((r) => r.uri.host), ['192.168.1.5', 'fd00::2']);
   });
 
   test('HTTPS 返回降级 Location 时停止，即使显式允许 HTTP', () async {

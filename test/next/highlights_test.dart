@@ -159,4 +159,30 @@ void main() {
     expect(l3.map((e) => e.start).toList(), [2, 5, 10]);
     expect(HighlightStore.byId(added.id)?.quote, '中间句');
   });
+
+  test('正文变了（替换规则、繁简切换）时划线按原文重新定位，找不到就不画', () {
+    HighlightEntry h(int start, int end, String quote) =>
+        HighlightEntry(id: '$start', aid: 'a', cid: 'c', chapter: '', start: start, end: end, quote: quote, at: 0);
+    const text = '他说：猫在屋顶上。她说：猫在屋顶上。';
+    final ok = [h(3, 9, '猫在屋顶上。')];
+    expect(identical(placeHighlights(text, ok), ok), isTrue);
+
+    // 替换规则在前面多插了三个字：原位置附近的同一句被找回
+    const shifted = '主角他说：猫在屋顶上。她说：猫在屋顶上。';
+    final moved = placeHighlights(shifted, ok).single;
+    expect((moved.start, moved.end), (5, 11));
+    expect(shifted.substring(moved.start, moved.end), '猫在屋顶上。');
+
+    // 两处相同时取离原位置近的那处
+    final second = placeHighlights(shifted, [h(12, 18, '猫在屋顶上。')]).single;
+    expect(second.start, 14);
+
+    // 原文不在了、位置越界：不画
+    expect(placeHighlights('全换掉了', ok), isEmpty);
+    expect(placeHighlights('短', [h(0, 5, '')]), isEmpty);
+
+    // 保存时去掉了首尾空白：位置上的文字去掉空白后一致就不动
+    final spaced = [h(2, 9, '猫在屋顶上。')];
+    expect(identical(placeHighlights('说：　猫在屋顶上。', spaced), spaced), isTrue);
+  });
 }

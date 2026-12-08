@@ -433,7 +433,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
                   key: ObjectKey(tc),
                   controller: tc,
                   children: [
-                    for (final c in tabs)
+                    for (final (i, c) in tabs.indexed)
                       _Shelf(
                         key: ValueKey(c.id),
                         catId: c.id,
@@ -441,6 +441,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
                         searching: _searching,
                         topInset: _resumeHeight,
                         resumeEnabled: resumeForDisplay,
+                        adjacentTabs: [if (i > 0) tabs[i - 1].id, if (i + 1 < tabs.length) tabs[i + 1].id],
                       ),
                   ],
                 ),

@@ -5,7 +5,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show Uint8List, compute, kIsWeb;
+import 'package:flutter/foundation.dart' show Uint8List, compute, kIsWeb, visibleForTesting;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -177,6 +177,24 @@ Future<Uri?> _pickExportTarget(BuildContext context, String suggested) async {
   return target.uri;
 }
 
+/// 导出到临时目录时每次用一个单独的子目录：文件名保持书名（分享出去别人看到的就是书名），
+/// 同一本书同时导出两次也不会互相覆盖。顺手删掉一小时前留下的导出：分享出去的文件接收方可能
+/// 在分享框关掉后才去读，不能分享完立刻删。
+@visibleForTesting
+Future<String> exportTempPath(String tempRoot, String fileName, {DateTime? now}) async {
+  final root = Directory(p.join(tempRoot, 'exports'));
+  final at = now ?? DateTime.now();
+  if (await root.exists()) {
+    await for (final e in root.list()) {
+      try {
+        if (e is Directory && at.difference((await e.stat()).modified) > const Duration(hours: 1)) await e.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+  final dir = await Directory(p.join(root.path, '${at.microsecondsSinceEpoch}${math.Random().nextInt(1 << 20)}')).create(recursive: true);
+  return p.join(dir.path, fileName);
+}
+
 Future<void> _deleteQuietly(String path) async {
   try {
     final file = File(path);
@@ -333,7 +351,7 @@ class ExportBook {
     final mime = format == ExportFormat.epub ? 'application/epub+zip' : 'text/plain';
     final fileName = '${sanitizeFileName(shownTitle)}.$ext';
     try {
-      final targetPath = outputPath ?? p.join((await getTemporaryDirectory()).path, fileName);
+      final targetPath = outputPath ?? await exportTempPath((await getTemporaryDirectory()).path, fileName);
       await compute(
         _encodeToFileInIsolate,
         (

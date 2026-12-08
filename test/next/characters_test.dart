@@ -176,6 +176,18 @@ void main() {
       expect(SyncMerge.tombs().containsKey('ch:$aid:${disabled.id}'), isTrue);
     });
 
+    test('没写备注的人物保存时不留删除记录，清空已有备注才记删除', () async {
+      const aid = 'empty-note';
+      final box = Hive.box('session');
+      final c = await BookCharacters.upsert(const BookCharacter(id: 'x', aid: aid, name: '路人'), enableHighlight: false, note: '');
+      await BookCharacters.upsert(c, enableHighlight: false, note: '  ');
+      expect(box.get('noteMeta:$aid'), isNull);
+      await BookCharacters.upsert(c, enableHighlight: false, note: '有备注');
+      await BookCharacters.upsert(c, enableHighlight: false, note: '');
+      expect((box.get('noteMeta:$aid')[c.effectiveNoteKey] as Map)['deleted'], isTrue);
+      expect(RuleNotes.of(aid), isEmpty);
+    });
+
     test('单个换绑、导入覆盖、批量关闭高亮都迁移备注并为旧键记录删除', () async {
       const aid = 'rebind';
       final box = Hive.box('session');

@@ -63,7 +63,7 @@ class ImageStore {
   final _recentNetworkHits = <String>{}; // 记录最近由网络新下载完成的规范 URL，仅网络图做短淡入，磁盘秒命中直接显示
   final _hostChallenges = <String, _ImageChallenge>{}; // 同一个图床域名并发被拦时只拉起一次无头网页过盾
   final _hostClearedAt = <String, DateTime>{};
-  final _hostFailedAt = <String, DateTime>{};
+  final _hostFailedAt = <String, (DateTime, Object)>{}; // 图床过盾失败的时间和原因：冷却期内原样报这个原因，不笼统说「被验证拦截」
   static const _challengeCooldown = Duration(seconds: 60);
 
   // 15 分钟 TTL 内存负缓存：确定性 404/410/无效图短期不再反复回源，显式重试可绕过
@@ -162,6 +162,25 @@ class ImageStore {
 
   /// 同步查询书架缩略图内存缓存（独立 16 MB LRU）。
   Uint8List? peekThumb(String rawUrl) => rawUrl.isEmpty ? null : _hitThumb(thumbKey(rawUrl));
+
+  /// 仅从内存与本地 `imgthumb/` 磁盘缓存读取缩略图，不联网也不触发原图压缩烘焙。
+  Future<Uint8List?> loadCachedThumb(String rawUrl) async {
+    if (rawUrl.isEmpty) return null;
+    final normUrl = _norm(rawUrl);
+    final key = thumbKey(rawUrl);
+    final hit = _hitThumb(key);
+    if (hit != null) return hit;
+    final dir = await _thumbDir();
+    final file = File(p.join(dir.path, _thumbFileName(normUrl, key)));
+    if (!await file.exists()) return null;
+    final bytes = await file.readAsBytes();
+    if (!isValidImageBytes(bytes)) return null;
+    _recentNetworkHits.remove(normUrl);
+    _unbakedThumbs.remove(key);
+    _putThumb(key, bytes);
+    _touch(file).ignore();
+    return bytes;
+  }
 
   /// 异步加载书架缩略图（内存 → `imgthumb/` 磁盘 → 原图烘焙裁剪并压缩落盘；headless 或不支持压缩插件时优雅回退）。
   /// [forceRetry] 可绕过负缓存；[skipSr] 为 true 时跳过超分链路（如提取封面主色）。
@@ -264,15 +283,17 @@ class ImageStore {
         await file.delete();
       } catch (_) {}
     }
+    // 下载原图走网络队列（最多 [maxNet] 张、可见图优先），只把超分和解码裁切压缩放进 2 个名额的缩略图队列；
+    // 下载也占这 2 个名额的话，首屏封面同时只能下 2 张，某张图要过盾时还会把队列堵住几十秒。
+    checkCurrent();
+    _thumbCalledLoad.add(key);
+    final Uint8List orig;
+    try {
+      orig = await _load(normUrl, lowPriority: lowPriority, forceRetry: forceRetry);
+    } finally {
+      if (identical(_thumbRequests[key], request)) _thumbCalledLoad.remove(key);
+    }
     return _thumbSlots.run(() async {
-      checkCurrent();
-      _thumbCalledLoad.add(key);
-      final Uint8List orig;
-      try {
-        orig = await _load(normUrl, lowPriority: lowPriority, forceRetry: forceRetry);
-      } finally {
-        if (identical(_thumbRequests[key], request)) _thumbCalledLoad.remove(key);
-      }
       checkCurrent();
       final source = (!skipSr && srSupported) ? await _srOr(rawUrl, orig) : orig;
       checkCurrent();
@@ -619,9 +640,9 @@ class ImageStore {
       }
     }
     if (cancelToken.isCancelled) throw const ImageCancelled();
-    final failedAt = _hostFailedAt[host];
-    if (failedAt != null && DateTime.now().difference(failedAt) < _challengeCooldown) {
-      throw CloudflareChallengeException(requestOptions: RequestOptions(path: targetUrl));
+    // 过盾要拉起无头网页，失败后 60 秒内不再重试；这段时间报上次失败的真实原因（超时、返回的不是图片等）
+    if (_hostFailedAt[host] case (final at, final error) when DateTime.now().difference(at) < _challengeCooldown) {
+      throw _isChallengeError(error) ? CloudflareChallengeException(requestOptions: RequestOptions(path: targetUrl)) : error;
     }
     final existing = _hostChallenges[host];
     final leader = existing == null || existing.token.isCancelled;
@@ -635,7 +656,7 @@ class ImageStore {
         _hostClearedAt[host] = DateTime.now();
         return bytes;
       }).catchError((Object error) {
-        if (!entry.token.isCancelled) _hostFailedAt[host] = DateTime.now();
+        if (!entry.token.isCancelled) _hostFailedAt[host] = (DateTime.now(), error);
         throw error;
       }).whenComplete(() {
         if (identical(_hostChallenges[host], entry)) _hostChallenges.remove(host);
@@ -651,7 +672,7 @@ class ImageStore {
     try {
       return await retry();
     } catch (error) {
-      if (leader && !cancelToken.isCancelled && _isChallengeError(error)) _hostFailedAt[host] = DateTime.now();
+      if (leader && !cancelToken.isCancelled && _isChallengeError(error)) _hostFailedAt[host] = (DateTime.now(), error);
       rethrow;
     }
   }

@@ -110,6 +110,25 @@ class _StoragePageState extends ConsumerState<StoragePage> {
         ListView(
           padding: const EdgeInsets.only(bottom: 32),
           children: [
+            ValueListenableBuilder<Set<String>>(
+              valueListenable: ChapterCache.openErrors,
+              builder: (context, broken, _) => broken.isEmpty
+                  ? const SizedBox.shrink()
+                  : XTile(
+                      leading: XLeading(icon: Icons.build_outlined, color: scheme.error),
+                      title: broken.contains('chapters') ? '离线章节库打不开' : '网页备份库打不开',
+                      subtitle: '文件可能损坏或磁盘已满，诊断信息里有详细原因。点此删掉重建${broken.contains('chapters') ? '（离线章节要重新下载）' : ''}',
+                      onTap: () async {
+                        if (!await _ask('重建缓存库？', '会删掉打不开的缓存库并重新建立。${broken.contains('chapters') ? '离线章节需要重新下载，' : ''}书架、进度、书签不受影响。')) return;
+                        try {
+                          await ChapterCache.rebuildBroken();
+                        } catch (e) {
+                          if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('重建失败：$e')));
+                        }
+                        if (mounted) _refresh();
+                      },
+                    ),
+            ),
             const XGroupTitle('占用'),
             FutureBuilder<List<(String, int)>>(
               future: _sizes,
