@@ -75,10 +75,21 @@ void main() {
     }
   });
 
-  test('导出前也检查本机版本与正文，阻止上传损坏的备注', () async {
-    await box.put('noteMeta:book', {'edit': stamp(1, 'A')});
-    await expectLater(SyncMerge.snapshotAsync('here'), throwsFormatException);
-    expect(box.get('noteMeta:book'), {'edit': stamp(1, 'A')});
+  test('本机版本与正文对不上时丢掉对不上的版本、保留正文，导出和合并都不再中止', () async {
+    await box.putAll({
+      'notes:book': {'kept': '删除标记残留，正文还在', 'ok': '正常'},
+      'noteMeta:book': {'lost': stamp(1, 'A'), 'kept': stamp(2, 'A', deleted: true), 'ok': stamp(3, 'A'), 'bad': {'counter': 0}},
+    });
+    final exported = await SyncMerge.snapshotAsync('here');
+    expect(exported['notes'], {'book': {'kept': '删除标记残留，正文还在', 'ok': '正常'}});
+    expect(exported['noteMeta'], {'book': {'ok': stamp(3, 'A')}});
+    expect(box.get('noteMeta:book'), {'ok': stamp(3, 'A')});
+
+    // 合并时同样先修好本机：其他设备的版本把丢失的正文补回来
+    await box.put('noteMeta:book', {'lost': stamp(1, 'A'), 'ok': stamp(3, 'A')});
+    await merge(snapshot('B', text: {'lost': '从别的设备补回'}, meta: {'lost': stamp(1, 'A')}));
+    expect(box.get('notes:book'), {'kept': '删除标记残留，正文还在', 'ok': '正常', 'lost': '从别的设备补回'});
+    expect(box.get('noteMeta:book'), {'lost': stamp(1, 'A'), 'ok': stamp(3, 'A')});
   });
 
   test('快照中的无效版本或正文关系先报告错误，本机一项也不修改', () async {

@@ -26,6 +26,22 @@ void validateBookNoteMetadata(Object? notes, Object? metadata) {
   }
 }
 
+/// 本机一本书的备注版本和正文对不上时（例如写入途中 App 被杀）给出修好的版本表，对得上返回 null。
+/// 只丢掉对不上的版本记录、保留正文：这条备注随后按没有版本的旧备注处理，其他设备的版本会补回来，
+/// 不会把本机并没删除的备注同步成删除，也不会让一次坏数据挡住之后所有同步。
+Map<String, dynamic>? repairBookNoteMetadata(Object? notes, Object? metadata) {
+  if (metadata == null) return null;
+  if (metadata is! Map) return <String, dynamic>{};
+  final texts = notes is Map ? notes : const {};
+  Map<String, dynamic>? fixed;
+  for (final entry in metadata.entries) {
+    final version = NoteVersion.fromMap(entry.value);
+    final ok = entry.key is String && version != null && (version.deleted ? !texts.containsKey(entry.key) : texts[entry.key] is String);
+    if (!ok) (fixed ??= {for (final e in metadata.entries) '${e.key}': e.value}).remove('${entry.key}');
+  }
+  return fixed;
+}
+
 void validateSnapshotNotes(Object? notes, Object? metadata) {
   if (notes != null && (notes is! Map || notes.entries.any((e) => e.key is! String || e.value is! Map))) {
     throw const FormatException('同步文件的备注格式无效');

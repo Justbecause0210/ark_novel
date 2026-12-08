@@ -136,6 +136,12 @@ class SyncMerge {
     Map<String, dynamic> byAid(String prefix) => {for (final k in _keys(prefix)) k.substring(prefix.length): _box.get(k)};
     final notes = byAid('notes:');
     final noteMeta = byAid('noteMeta:');
+    for (final aid in noteMeta.keys.toList()) {
+      final fixed = repairBookNoteMetadata(notes[aid], noteMeta[aid]);
+      if (fixed == null) continue;
+      noteMeta[aid] = fixed;
+      _box.put('noteMeta:$aid', fixed).ignore();
+    }
     validateSnapshotNotes(notes, noteMeta);
     return {
       'v': 3,
@@ -898,9 +904,10 @@ class SyncMerge {
       final versions = metadata[aid] as Map? ?? const {};
       final localTexts = _box.get('notes:$aid');
       final localVersions = _box.get('noteMeta:$aid');
-      validateBookNoteMetadata(localTexts, localVersions ?? const {});
+      final repaired = repairBookNoteMetadata(localTexts, localVersions);
+      validateBookNoteMetadata(localTexts, repaired ?? localVersions ?? const {});
       final mergedTexts = {for (final e in (localTexts as Map? ?? const {}).entries) '${e.key}': '${e.value}'};
-      final mergedVersions = Map<String, dynamic>.from(localVersions ?? const {});
+      final mergedVersions = Map<String, dynamic>.from(repaired ?? localVersions ?? const {});
       for (final key in {...texts.keys, ...versions.keys}) {
         final id = '$key';
         final incoming = NoteVersion.fromMap(versions[key]);
