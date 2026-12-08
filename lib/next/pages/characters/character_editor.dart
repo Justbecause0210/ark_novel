@@ -227,6 +227,9 @@ class _CharacterEditorSheetState extends ConsumerState<_CharacterEditorSheet> {
                             }),
                             child: const Text('清除自定头像'),
                           ),
+                        if (!kIsWeb)
+                          // 裁剪的头像图片只存在这台设备（完整备份里有），WebDAV 同步只带网络头像
+                          Text('裁剪的头像只保存在本机，不随同步到其他设备', style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
                       ],
                     ),
                   ),

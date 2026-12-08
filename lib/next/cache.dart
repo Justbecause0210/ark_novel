@@ -5,7 +5,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show GZipDecoder, GZipEncoder;
 import 'package:dio/dio.dart' show CancelToken;
-import 'package:flutter/foundation.dart' show compute, kIsWeb, visibleForTesting;
+import 'package:flutter/foundation.dart' show ValueNotifier, compute, kIsWeb, visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
@@ -14,6 +14,7 @@ import '../data/wenku8/wenku8_parser.dart';
 import '../models/cat_chapter.dart';
 import '../models/content.dart';
 import 'data.dart';
+import 'diag_log.dart';
 import 'image_cache.dart';
 import 'library.dart';
 import 'read_state.dart';
@@ -40,6 +41,16 @@ class ChapterCache {
   static LazyBox? _text;
   static Box? _index;
   static int _openGen = 0;
+
+  /// 后台打开失败的库（`chapters` 离线章节 / `pages` 网页备份）。文件损坏、磁盘满时启动页已经走完，
+  /// 之后每次读写都会失败；存储页据此提示并提供 [rebuildBroken]。打开成功后移除。
+  static final openErrors = ValueNotifier<Set<String>>(const {});
+
+  static void _setOpenError(String name, bool failed) {
+    final cur = openErrors.value;
+    if (cur.contains(name) == failed) return;
+    openErrors.value = failed ? {...cur, name} : ({...cur}..remove(name));
+  }
   static Completer<LazyBox>? _textReady;
   static Completer<LazyBox>? _pagesReady;
 
@@ -187,11 +198,16 @@ class ChapterCache {
       }
       _text = box;
       unawaited(_refreshFileBytes(box, gen));
+      _setOpenError('chapters', false);
       completer.complete(box);
     } catch (e, st) {
       try {
         if (opened?.isOpen == true) await opened!.close();
       } catch (_) {}
+      if (e is! StateError) {
+        DiagLog.record('cache.open:chapters', e, st);
+        _setOpenError('chapters', true);
+      }
       completer.completeError(e, st);
     } finally {
       if (identical(_textReady, completer)) _textReady = null;
@@ -208,17 +224,55 @@ class ChapterCache {
           try {
             if (box.isOpen) await box.close();
           } catch (_) {}
-          if (!completer.isCompleted) completer.complete(box);
+          // 已经过期：不能把刚关掉的库交出去，等待方拿到后读写会报 HiveError
+          if (identical(_pagesReady, completer)) _pagesReady = null;
+          if (!completer.isCompleted) completer.completeError(StateError('网页缓存已重新打开'));
           return;
         }
         PageStore._box = box;
+        _setOpenError('pages', false);
         if (!completer.isCompleted) completer.complete(box);
       } catch (e, st) {
         if (identical(_pagesReady, completer)) _pagesReady = null;
+        DiagLog.record('cache.open:pages', e, st);
+        _setOpenError('pages', true);
         if (!completer.isCompleted) completer.completeError(e, st);
       }
     }();
     return completer.future;
+  }
+
+  /// 删掉打不开的库重新建：离线章节库坏了会连同章节索引和全文导入记录一起清掉（章节要重新下载），
+  /// 网页备份库坏了只清网页备份。书架、进度等都在 session 库里，不受影响。
+  static Future<void> rebuildBroken() async {
+    final broken = openErrors.value;
+    final idx = _idx;
+    if (broken.contains('chapters')) {
+      await _mutate(() async {
+        try {
+          await Hive.deleteBoxFromDisk('chapters');
+        } catch (_) {}
+        _text = null;
+        _hotChapters.clear();
+        await idx.deleteAll([for (final k in idx.keys) if (k is String && !k.startsWith('pt|') && k != 'migrated') k]);
+        await idx.put('migrated', true);
+        _rebuildCountsFromIndex();
+        if (Hive.isBoxOpen('session')) {
+          final session = Hive.box('session');
+          await session.deleteAll([for (final k in session.keys) if (k is String && k.startsWith('unlock:txt:')) k]);
+        }
+      });
+      await ensureTextReady();
+    }
+    if (broken.contains('pages')) {
+      try {
+        await Hive.deleteBoxFromDisk('pages');
+      } catch (_) {}
+      PageStore._box = null;
+      await idx.deleteAll([for (final k in idx.keys) if (k is String && k.startsWith('pt|')) k]);
+      _rebuildCountsFromIndex();
+      await ensurePagesReady();
+    }
   }
 
   /// 确保 `chapters` LazyBox 已完成打开与一次性迁移。

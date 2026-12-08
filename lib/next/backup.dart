@@ -58,11 +58,13 @@ class Backup {
     'imgHq',
     'coverSkipDropped',
     'coverRetrimmed',
+    'localImportsPurged',
     'unlock:addon',
   };
 
   /// 不随备份迁移的键；恢复书架时单独重置账号绑定与操作队列。
-  static bool _isLocal(String k) => _localKeys.contains(k) || k.startsWith('cf:') || k.startsWith('unlock:txt:');
+  /// `shelf3d:` 是立体/书脊书架停在哪本，只是这台设备的界面状态，恢复到别的设备不该改那边的位置。
+  static bool _isLocal(String k) => _localKeys.contains(k) || k.startsWith('cf:') || k.startsWith('unlock:txt:') || k.startsWith('shelf3d:');
 
   /// 可再生缓存键：新导出排除出备份（缩小体积），旧备份里若带有则仍兼容恢复（下次启动自动迁入 `meta_cache`）。
   static bool _isCache(String k) => MetaCache.isCacheKey(k);

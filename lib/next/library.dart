@@ -530,7 +530,23 @@ class LibraryController extends Notifier<LibraryState> {
 
   /// 和网站书架同步：首次导入或手动刷新扫全部 6 个书架并记录非空书架编号；后台定时同步仅扫曾经有书的书架（默认仅默认书架 0，减少至 1 次请求）。
   /// 距上次不到 30 分钟时跳过（[force] 除外）。返回出错信息，成功或跳过返回 null；[force]（用户下拉）时跳过也说明原因。
-  Future<String?> sync({bool force = false, bool details = true, Duration shelfDelay = const Duration(seconds: 1)}) async {
+  Future<String?> sync({bool force = false, bool details = true, Duration shelfDelay = const Duration(seconds: 1)}) {
+    // 用户下拉时正好有一次同步在跑（比如刚重新连上网站后自动触发的）：等它的结果，不报「正在同步」
+    final running = _inflight;
+    if (force && running != null) return running;
+    final task = _sync(force: force, details: details, shelfDelay: shelfDelay);
+    if (_syncing && _inflight == null) {
+      _inflight = task;
+      task.whenComplete(() {
+        if (identical(_inflight, task)) _inflight = null;
+      }).ignore();
+    }
+    return task;
+  }
+
+  static Future<String?>? _inflight;
+
+  Future<String?> _sync({required bool force, required bool details, required Duration shelfDelay}) async {
     final s = ref.read(sessionProvider);
     if (s is! SessionLoggedIn) return null;
     if (s.offline) return force ? '现在是离线模式（没连上网站），点顶部的提示重新连接后再下拉' : null;
