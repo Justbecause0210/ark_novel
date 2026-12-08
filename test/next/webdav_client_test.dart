@@ -110,6 +110,20 @@ void main() {
     expect(adapter.requests.map((r) => r.headers['Authorization']), everyElement('Basic dTpw'));
   });
 
+  test('局域网 http 地址无需开关即可同步，公网和伪装成局域网的主机名仍要求 HTTPS', () async {
+    for (final host in ['192.168.1.5', '10.0.0.2', '172.16.0.1', '172.31.255.255', '169.254.3.4', 'nas.local', 'fd12:3456::1', 'fe80::1']) {
+      expect(isLanHost(host), isTrue, reason: host);
+    }
+    for (final host in ['172.32.0.1', '172.15.0.1', '192.169.1.1', '11.0.0.1', '8.8.8.8', '192.168.1.256', '.local', 'local', 'nas.local.example.com', '192.168.1.5.example', '2001:db8::1', 'dav.example']) {
+      expect(isLanHost(host), isFalse, reason: host);
+    }
+    final adapter = _MockAdapter((_) async => _resp(204));
+    await clientFor(adapter, url: 'http://192.168.1.5:5005/dav').putJson('a', '{}');
+    await clientFor(adapter, url: 'http://[fd00::2]/dav').putJson('a', '{}');
+    await expectLater(clientFor(adapter, url: 'http://203.0.113.9/dav').putJson('a', '{}'), throwsA(isA<SyncException>()));
+    expect(adapter.requests.map((r) => r.uri.host), ['192.168.1.5', 'fd00::2']);
+  });
+
   test('HTTPS 返回降级 Location 时停止，即使显式允许 HTTP', () async {
     final adapter = _MockAdapter((_) async => ResponseBody.fromString('', 302, headers: {'location': ['http://localhost/target']}));
     final client = clientFor(adapter, insecure: true);

@@ -297,6 +297,25 @@ HttpClientAdapter? webDavAdapterFromSessionBox() {
   }
 }
 
+/// 局域网地址（私有 IPv4、链路本地、IPv6 唯一本地地址、`.local` 主机名）：家里的 NAS 多半只有 http，允许不加密连接。
+/// 公网地址仍然要求 HTTPS，免得账号密码明文经过外网。
+bool isLanHost(String host) {
+  final h = host.toLowerCase();
+  if (h.endsWith('.local') && h.length > '.local'.length) return true;
+  final v4 = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(h);
+  if (v4 != null) {
+    final o = [for (var i = 1; i <= 4; i++) int.parse(v4.group(i)!)];
+    if (o.any((x) => x > 255)) return false;
+    return o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254);
+  }
+  if (h.contains(':')) {
+    final first = int.tryParse(h.split(':').first, radix: 16);
+    if (first == null) return false;
+    return (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
+  }
+  return false;
+}
+
 /// 可注入 [Dio] 的轻量 WebDAV 客户端（GET / PUT / PROPFIND / MKCOL）。
 /// 单次同步复用同一个 [Dio] 实例完成目录校验、列表、下载与上传，测试时可直接注入 mock [Dio]。
 class WebDavClient {
@@ -348,8 +367,8 @@ class WebDavClient {
     final uri = Uri.tryParse(url);
     if (uri == null || uri.host.isEmpty) throw const SyncException('WebDAV 地址无效');
     final loopback = const {'localhost', '127.0.0.1', '::1'}.contains(uri.host);
-    if (uri.scheme != 'https' && !(uri.scheme == 'http' && (loopback || allowInsecureHttp))) {
-      throw const SyncException('WebDAV 传输凭据需要 HTTPS');
+    if (uri.scheme != 'https' && !(uri.scheme == 'http' && (loopback || allowInsecureHttp || isLanHost(uri.host)))) {
+      throw const SyncException('WebDAV 传输凭据需要 HTTPS（局域网地址除外）');
     }
     return _dio.request<T>(url, data: data, options: Options(
       method: method, contentType: contentType, responseType: responseType, followRedirects: false, validateStatus: (_) => true,

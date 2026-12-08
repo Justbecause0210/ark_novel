@@ -19,7 +19,7 @@ import 'sync_validation.dart';
 import 'webdav_client.dart';
 
 export 'sync_merge.dart' show LocalSyncExpiredException, StaleSnapshotException;
-export 'webdav_client.dart' show SyncException, WebDavClient, WebDavFileEntry;
+export 'webdav_client.dart' show SyncException, WebDavClient, WebDavFileEntry, isLanHost;
 
 const _jsonComputeThreshold = 64 * 1024;
 const _etagMetaKey = 'sync_meta:etags';
