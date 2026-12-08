@@ -351,7 +351,8 @@ class NetImage extends ConsumerStatefulWidget {
 
   /// 提前下载，并按 [size]（逻辑像素，图片要放进的格子）解码进图片缓存：之后同样大小的 NetImage 直接出图。
   /// 翻页时下一页才建出来，大插图解码要一两百毫秒，不提前做就会先空一下。
-  /// [decode] 为 false 时只下载。异步取图完成后可用 [shouldDecode] 跳过已经移出预热范围的图片。
+  /// [decode] 为 false 时只下载；[cachedOnly] 为 true 时只读内存和本地缓存，不联网也不压缩，本地没有就跳过。
+  /// 异步取图完成后可用 [shouldDecode] 跳过已经移出预热范围的图片。
   static Future<void> precache(
     BuildContext context,
     String url,
@@ -362,11 +363,35 @@ class NetImage extends ConsumerStatefulWidget {
     bool thumbnail = false,
     bool lowPriority = false,
     int? maxDecodeWidth,
+    bool cachedOnly = false,
   }) async {
     if (url.isEmpty || isWebPreview) return;
     final store = ProviderScope.containerOf(context, listen: false).read(imageStoreProvider);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    _Fitted provider() {
+      final baked = thumbnail && _isThumbBakedSafe(store, url);
+      final crop = baked ? null : splitCrop(url).crop;
+      final box = Size(_bucket(size.width * dpr / (crop?.width ?? 1)), _bucket(size.height * dpr / (crop?.height ?? 1)));
+      return _Fitted(
+        store,
+        url,
+        thumbnail ? '$url#thumb' : url,
+        _srVersionNow(store, url),
+        0,
+        box,
+        fit == BoxFit.cover,
+        maxDecodeWidth: maxDecodeWidth,
+        thumbnail: thumbnail,
+        lowPriority: lowPriority,
+      );
+    }
+
+    // 已经解码过就不用再读一遍缓存
+    if (decode && PaintingBinding.instance.imageCache.containsKey(provider().imageKey)) return;
     try {
-      if (thumbnail) {
+      if (cachedOnly) {
+        if (await (thumbnail ? store.loadCachedThumb(url) : store.cached(url)) == null) return;
+      } else if (thumbnail) {
         await _loadThumbSafe(store, url, lowPriority: lowPriority);
       } else if (lowPriority) {
         await _loadLowSafe(store, url);
@@ -377,27 +402,7 @@ class NetImage extends ConsumerStatefulWidget {
       return; // 下不下来就等真正显示时再说
     }
     if (!decode || !context.mounted || shouldDecode?.call() == false) return;
-    final baked = thumbnail && _isThumbBakedSafe(store, url);
-    final crop = baked ? null : splitCrop(url).crop;
-    final dpr = MediaQuery.devicePixelRatioOf(context);
-    final box = Size(_bucket(size.width * dpr / (crop?.width ?? 1)), _bucket(size.height * dpr / (crop?.height ?? 1)));
-    final srVer = _srVersionNow(store, url);
-    await precacheImage(
-      _Fitted(
-        store,
-        url,
-        thumbnail ? '$url#thumb' : url,
-        srVer,
-        0,
-        box,
-        fit == BoxFit.cover,
-        maxDecodeWidth: maxDecodeWidth,
-        thumbnail: thumbnail,
-        lowPriority: lowPriority,
-      ),
-      context,
-      onError: (_, _) {},
-    );
+    await precacheImage(provider(), context, onError: (_, _) {});
   }
 
   /// 往上取到几个固定档位（每档大 25%）：格子大小一直在变时（比如封面飞过去的动画）不用每帧都重新解码

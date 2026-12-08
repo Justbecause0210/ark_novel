@@ -1,8 +1,5 @@
 part of '../volumes_page.dart';
 
-/// 书架上一叠书露出后面几卷的边：卷数越多露得越多（0~3 条）
-int stackEdges(int count) => count <= 1 ? 0 : (count <= 4 ? 1 : (count <= 9 ? 2 : 3));
-
 /// 叠在第一卷后面的第 k 卷（k ≥ 1，0 是第一卷自己）：以封面中心缩小一点、往右错开露出一条边、越往后越暗。
 /// 书架上的一叠和轮播打开时往右抽出的起点都用它，飞到位时两边对得上。
 ({double dx, double scale, double dim}) stackPose(int k, double width) {
