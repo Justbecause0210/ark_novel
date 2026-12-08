@@ -13,6 +13,32 @@ const kHighlightColors = <int>[
 ];
 
 /// 单条正文划线 / 摘录。
+/// 划线按字符位置保存，而位置是在套用替换规则、繁简转换之后的正文上算的；规则一改，位置就会落到别的字上。
+/// 显示前先核对位置上的文字是不是保存的原文：对不上就在正文里找离原位置最近的同一段原文，找不到就不画
+/// （摘录列表里仍然保留）。返回按起点排好序的结果。
+List<HighlightEntry> placeHighlights(String text, List<HighlightEntry> highlights) {
+  if (highlights.isEmpty) return highlights;
+  var changed = false;
+  final placed = <HighlightEntry>[];
+  for (final h in highlights) {
+    final quote = h.quote;
+    if (h.start >= 0 && h.end <= text.length && h.start < h.end && (quote.isEmpty || text.substring(h.start, h.end).trim() == quote)) {
+      placed.add(h);
+      continue;
+    }
+    changed = true;
+    if (quote.isEmpty) continue;
+    final before = text.lastIndexOf(quote, h.start.clamp(0, text.length));
+    final after = text.indexOf(quote, h.start.clamp(0, text.length));
+    final at = before < 0
+        ? after
+        : (after < 0 || (h.start - before) <= (after - h.start) ? before : after);
+    if (at >= 0) placed.add(h.copyWith(start: at, end: at + quote.length));
+  }
+  if (!changed) return highlights;
+  return placed..sort((a, b) => a.start.compareTo(b.start));
+}
+
 class HighlightEntry {
   const HighlightEntry({
     required this.id,
