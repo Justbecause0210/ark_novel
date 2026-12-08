@@ -139,6 +139,13 @@ Future<void> _clearRecoverableCachesAndRetry() async {
       await Hive.deleteBoxFromDisk(name);
     } catch (_) {}
   }
+  // 「已导入全文」的记录指向刚删掉的离线章节，留着的话 30 分钟内受限章节会直接报已锁定、不重新导入
+  try {
+    final session = await Hive.openBox('session');
+    final stale = [for (final k in session.keys.whereType<String>()) if (k.startsWith('unlock:txt:')) k];
+    if (stale.isNotEmpty) await session.deleteAll(stale);
+    await session.close();
+  } catch (_) {}
   await _bootstrap();
 }
 
@@ -174,11 +181,31 @@ class _StartupErrorAppState extends State<StartupErrorApp> {
     }
   }
 
+  /// 清理缓存会删掉下载的离线章节：离线时删了就没得看，先确认一次。结束恢复不删章节，不用确认。
+  Future<void> _confirmClear(BuildContext context) async {
+    if (!widget.hasPendingRestore) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('清理缓存并重试？'),
+          content: const Text('会删除下载的离线章节和网页缓存，之后要重新联网下载。书架、进度、书签与登录信息会保留。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('清理')),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    await _runAction(widget.onClearCachesAndRetry!, widget.hasPendingRestore ? '正在结束恢复' : '正在清理缓存');
+  }
+
   @override
   Widget build(BuildContext context) {
     final report = DiagLog.dump(extraError: widget.error);
     return MaterialApp(
-      home: Scaffold(
+      // 确认框要用 MaterialApp 下面的 context
+      home: Builder(builder: (context) => Scaffold(
         body: SafeArea(
           child: Padding(
             padding: const EdgeInsets.all(24),
@@ -207,7 +234,7 @@ class _StartupErrorAppState extends State<StartupErrorApp> {
                       ),
                     if (widget.onClearCachesAndRetry != null)
                       OutlinedButton.icon(
-                        onPressed: _busy ? null : () => _runAction(widget.onClearCachesAndRetry!, widget.hasPendingRestore ? '正在结束恢复' : '正在清理缓存'),
+                        onPressed: _busy ? null : () => _confirmClear(context),
                         icon: const Icon(Icons.cleaning_services_outlined, size: 18),
                         label: Text(widget.hasPendingRestore ? '结束恢复并启动' : '清理缓存并重试'),
                       ),
@@ -237,7 +264,7 @@ class _StartupErrorAppState extends State<StartupErrorApp> {
             ),
           ),
         ),
-      ),
+      )),
     );
   }
 }
