@@ -529,7 +529,8 @@ class Sync {
       checkScope();
       lastSkipped = stale;
       final now = DateTime.now().millisecondsSinceEpoch;
-      if (upload && !expired) await _box.put('sync:last', now);
+      // 「上次同步」表示上次和其他设备合并后再上传的时间，过期保护靠它；只上传、只拉取都不算
+      if (upload && pull && !expired) await _box.put('sync:last', now);
       lastDiag = (at: now, merged: merged, skipped: List.unmodifiable(stale), failed: List.unmodifiable(failed), error: null);
       if (expired) throw const LocalSyncExpiredException();
       if (failed.isNotEmpty) throw SyncException('已合并 $merged 台设备，这些文件读不了，跳过了：${failed.join('、')}');

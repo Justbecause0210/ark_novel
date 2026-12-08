@@ -718,6 +718,26 @@ void main() {
     expect(Sync.lastSync, greaterThan(old));
   });
 
+  test('仅上传不更新「上次同步」：长期只上传的设备仍会触发过期保护', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((req) async {
+      await req.drain<void>();
+      req.response.statusCode = req.method == 'GET' ? 404 : (req.method == 'MKCOL' ? 405 : (req.method == 'PROPFIND' ? 207 : 201));
+      if (req.method == 'PROPFIND') req.response.write('<d:multistatus xmlns:d="DAV:"></d:multistatus>');
+      await req.response.close();
+    });
+    await Sync.save(url: 'http://127.0.0.1:${server.port}/dav/', user: 'test', pass: 'test', folder: 'ArkNovel');
+    final recent = DateTime.now().subtract(const Duration(days: 3)).millisecondsSinceEpoch;
+    await box.put('sync:last', recent);
+    await Sync.pushOnly();
+    expect(Sync.lastSync, recent);
+    await Sync.pullOnly();
+    expect(Sync.lastSync, recent);
+    await Sync.run();
+    expect(Sync.lastSync, greaterThan(recent));
+  });
+
   test('本机同步时间缺失或换回旧目录：检查云端本机文件，过期时不覆盖；新目录仍可同步', () async {
     final old = DateTime.now().subtract(const Duration(days: 100)).millisecondsSinceEpoch;
     final requests = <String>[];
