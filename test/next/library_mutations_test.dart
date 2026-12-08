@@ -371,6 +371,25 @@ void main() {
     expect((box.get('sync:tomb') as Map).containsKey('lib:1'), isTrue);
   });
 
+  test('下拉刷新时正好有一次同步在跑：等它的结果，不报「正在同步」，也不重复拉书架', () async {
+    await box.put('lib:imported', loggedIn.user.uid);
+    api.books = [remote('2', 'bid2')];
+    final gate = Completer<void>();
+    api.onShelf = () => gate.future;
+    login();
+    final background = library().sync(details: false, shelfDelay: Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    final pulled = library().sync(force: true, details: false, shelfDelay: Duration.zero);
+    gate.complete();
+    expect(await pulled, isNull);
+    expect(await background, isNull);
+    expect(library().state.books.keys, ['2']);
+    final scans = api.shelves.length;
+    api.onShelf = null;
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.shelves.length, greaterThan(scans));
+  });
+
   test('拉书架期间退出登录：停止后续请求，不提交旧账号的对账结果', () async {
     await box.putAll({
       'lib:imported': loggedIn.user.uid,
