@@ -280,10 +280,23 @@ class _BorrowedHttpClientAdapter implements HttpClientAdapter {
 }
 
 /// 按本地 [SessionStore] 保存的代理与系统网络栈配置构建适配器，让 WebDAV 同步同样走用户配置的代理/原生网络栈。
+/// WebDAV 是否也走为文库设置的代理（本机设置，默认不走：坚果云等国内网盘直连更快更稳）。
+const webDavViaProxyKey = 'sync:viaProxy';
+
+/// 同步实际要用的代理：没开「同步也走代理」时为空串（直连）。
+String webDavProxyFromSessionBox() {
+  if (!Hive.isBoxOpen('session')) return '';
+  final box = Hive.box('session');
+  return (box.get(webDavViaProxyKey) as bool? ?? false) ? (box.get('proxy') as String?) ?? '' : '';
+}
+
+/// 文库设了代理、同步却不走代理：不能复用文库的网络适配器。
+bool webDavBypassesProxy() => Hive.isBoxOpen('session') && ((Hive.box('session').get('proxy') as String?) ?? '').isNotEmpty && webDavProxyFromSessionBox().isEmpty;
+
 HttpClientAdapter? webDavAdapterFromSessionBox() {
   if (kIsWeb || !Hive.isBoxOpen('session')) return null;
   final box = Hive.box('session');
-  final proxy = (box.get('proxy') as String?) ?? '';
+  final proxy = webDavProxyFromSessionBox();
   final nativeNet = (box.get('nativeNet') as bool?) ?? true;
   HttpClientAdapter io() => IOHttpClientAdapter(
     createHttpClient: () => HttpClient()..findProxy = (_) => proxy.isEmpty ? 'DIRECT' : 'PROXY $proxy',

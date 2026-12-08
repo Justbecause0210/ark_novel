@@ -6,6 +6,7 @@ import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/meta_cache.dart';
 import 'package:ark_novel/next/sync.dart';
+import 'package:ark_novel/next/webdav_client.dart' show webDavBypassesProxy, webDavProxyFromSessionBox;
 import 'package:ark_novel/next/rules.dart';
 import 'package:ark_novel/next/stats.dart';
 import 'package:dio/dio.dart';
@@ -108,6 +109,18 @@ void main() {
     }
     await clientFor(adapter, url: 'http://dav.example', insecure: true).putJson('a', '{}');
     expect(adapter.requests.map((r) => r.headers['Authorization']), everyElement('Basic dTpw'));
+  });
+
+  test('同步默认不走文库代理，打开「同步也走网络代理」后才用', () async {
+    await box.put('proxy', '127.0.0.1:7890');
+    expect(webDavProxyFromSessionBox(), '');
+    expect(webDavBypassesProxy(), isTrue);
+    await box.put(webDavViaProxyKey, true);
+    expect(webDavProxyFromSessionBox(), '127.0.0.1:7890');
+    expect(webDavBypassesProxy(), isFalse);
+    await box.delete('proxy');
+    expect(webDavBypassesProxy(), isFalse);
+    await box.delete(webDavViaProxyKey);
   });
 
   test('局域网 http 地址无需开关即可同步，公网和伪装成局域网的主机名仍要求 HTTPS', () async {

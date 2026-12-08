@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -303,6 +304,15 @@ class _SyncPageState extends ConsumerState<SyncPage> {
           const XNote('配置后会在启动、切到后台及退出阅读时自动同步（间隔至少 10 分钟）。多台设备的数据按最新进度合并、阅读时长按设备累加，不会互相覆盖。'),
           const XDivider(),
           const XGroupTitle('可选同步项'),
+          XSwitch(
+            title: '同步也走网络代理',
+            subtitle: '只在登录页填了 HTTP 代理时有用。坚果云等国内网盘建议关闭，直连更快',
+            value: Hive.box('session').get(webDavViaProxyKey) as bool? ?? false,
+            onChanged: (v) async {
+              await Hive.box('session').put(webDavViaProxyKey, v);
+              if (mounted) setState(() {});
+            },
+          ),
           XSwitch(
             title: '同步自定义头像',
             value: prefs.get(P.syncAvatar, true),

@@ -36,6 +36,7 @@ class Backup {
     'userHtml',
     'proxy',
     'nativeNet',
+    'sync:viaProxy',
     'keepSeconds',
     'orientation',
     'sync:url',

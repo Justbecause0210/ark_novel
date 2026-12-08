@@ -19,7 +19,7 @@ import 'sync_validation.dart';
 import 'webdav_client.dart';
 
 export 'sync_merge.dart' show LocalSyncExpiredException, StaleSnapshotException;
-export 'webdav_client.dart' show SyncException, WebDavClient, WebDavFileEntry, isLanHost;
+export 'webdav_client.dart' show SyncException, WebDavClient, WebDavFileEntry, isLanHost, webDavViaProxyKey;
 
 const _jsonComputeThreshold = 64 * 1024;
 const _etagMetaKey = 'sync_meta:etags';
@@ -302,7 +302,7 @@ class Sync {
   static HttpClientAdapter? _reusableAdapter() {
     if (kIsWeb || !Hive.isBoxOpen('session')) return null;
     final box = Hive.box('session');
-    final proxy = (box.get('proxy') as String?) ?? '';
+    final proxy = webDavProxyFromSessionBox();
     final nativeNet = (box.get('nativeNet') as bool?) ?? true;
     final cur = _cachedAdapter;
     if (cur != null && cur.proxy == proxy && cur.nativeNet == nativeNet) return cur.adapter;
@@ -326,7 +326,8 @@ class Sync {
     user: user,
     password: dio == null ? await password() : '',
     dio: dio,
-    adapter: dio != null ? null : (adapter ?? _reusableAdapter()),
+    // 传进来的是文库共用的适配器（带文库代理）；同步不走代理时改用直连的
+    adapter: dio != null ? null : ((adapter == null || webDavBypassesProxy()) ? _reusableAdapter() : adapter),
   );
 
   static Future<void> _pushAvatar(WebDavClient client, Map<String, dynamic> avatar, void Function() checkScope) async {
