@@ -50,15 +50,15 @@ class _FakeAdapter implements HttpClientAdapter {
 }
 
 void main() {
-  test('缩略图排队期间不请求原图，取消后同地址重新排队只读取一次', () async {
+  test('缩略图的原图下载走网络队列：首屏几张封面同时下载，取消在途的会中止请求', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('thumb_slots');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
-    final bothStarted = Completer<void>(), release = Completer<void>();
+    final allStarted = Completer<void>(), release = Completer<void>();
     var started = 0;
     final net = _FakeAdapter((o) async {
-      if (++started == 2) bothStarted.complete();
+      if (++started == 4) allStarted.complete();
       await release.future;
       return ResponseBody.fromBytes(_jpeg(1), 200);
     });
@@ -66,20 +66,16 @@ void main() {
     addTearDown(c.dispose);
     final store = c.read(imageStoreProvider);
     const base = 'https://img.example/';
-    final first = store.loadThumb('${base}1'), second = store.loadThumb('${base}2');
-    await bothStarted.future;
-    final stale = expectLater(store.loadThumb('${base}3'), throwsA(isA<ImageCancelled>()));
-    store.cancelThumb('${base}3');
-    final retry = store.loadThumb('${base}3');
-    final dropped = expectLater(store.loadThumb('${base}4'), throwsA(isA<ImageCancelled>()));
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final loads = [for (var i = 1; i <= 4; i++) store.loadThumb('$base$i')];
+    // 以前下载也占 2 个缩略图名额，这里只会有 2 个请求
+    await allStarted.future.timeout(const Duration(seconds: 2));
+    expect(net.urls.length, 4);
+    final dropped = expectLater(loads.last, throwsA(isA<ImageCancelled>()));
     store.cancelThumb('${base}4');
-    expect(net.urls.length, 2);
     release.complete();
-    await Future.wait([first, second, retry]);
-    await stale;
+    await Future.wait(loads.take(3));
     await dropped;
-    expect(net.urls.skip(2), ['${base}3']);
+    expect(net.urls.length, 4);
   });
 
   test('原图压缩最多同时解码两张，失败后归还槽位', () async {

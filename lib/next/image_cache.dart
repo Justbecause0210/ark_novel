@@ -264,15 +264,17 @@ class ImageStore {
         await file.delete();
       } catch (_) {}
     }
+    // 下载原图走网络队列（最多 [maxNet] 张、可见图优先），只把超分和解码裁切压缩放进 2 个名额的缩略图队列；
+    // 下载也占这 2 个名额的话，首屏封面同时只能下 2 张，某张图要过盾时还会把队列堵住几十秒。
+    checkCurrent();
+    _thumbCalledLoad.add(key);
+    final Uint8List orig;
+    try {
+      orig = await _load(normUrl, lowPriority: lowPriority, forceRetry: forceRetry);
+    } finally {
+      if (identical(_thumbRequests[key], request)) _thumbCalledLoad.remove(key);
+    }
     return _thumbSlots.run(() async {
-      checkCurrent();
-      _thumbCalledLoad.add(key);
-      final Uint8List orig;
-      try {
-        orig = await _load(normUrl, lowPriority: lowPriority, forceRetry: forceRetry);
-      } finally {
-        if (identical(_thumbRequests[key], request)) _thumbCalledLoad.remove(key);
-      }
       checkCurrent();
       final source = (!skipSr && srSupported) ? await _srOr(rawUrl, orig) : orig;
       checkCurrent();
