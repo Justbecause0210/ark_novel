@@ -109,9 +109,8 @@ class ReadingProgress {
     final remaining = maxWaitDuration - elapsed;
     final delay = remaining < debounceDuration ? remaining : debounceDuration;
     _flushTimer?.cancel();
-    _flushTimer = Timer(delay, () {
-      flush();
-    });
+    // 写盘失败时 flush 会把进度放回待写队列，等下次保存或退出阅读时重试，这里不用再抛
+    _flushTimer = Timer(delay, () => flush().ignore());
     return Future.value();
   }
 

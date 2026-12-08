@@ -19,7 +19,7 @@ import 'sync_validation.dart';
 import 'webdav_client.dart';
 
 export 'sync_merge.dart' show LocalSyncExpiredException, StaleSnapshotException;
-export 'webdav_client.dart' show SyncException, WebDavClient, WebDavFileEntry;
+export 'webdav_client.dart' show SyncException, WebDavClient, WebDavFileEntry, isLanHost, webDavViaProxyKey;
 
 const _jsonComputeThreshold = 64 * 1024;
 const _etagMetaKey = 'sync_meta:etags';
@@ -302,7 +302,7 @@ class Sync {
   static HttpClientAdapter? _reusableAdapter() {
     if (kIsWeb || !Hive.isBoxOpen('session')) return null;
     final box = Hive.box('session');
-    final proxy = (box.get('proxy') as String?) ?? '';
+    final proxy = webDavProxyFromSessionBox();
     final nativeNet = (box.get('nativeNet') as bool?) ?? true;
     final cur = _cachedAdapter;
     if (cur != null && cur.proxy == proxy && cur.nativeNet == nativeNet) return cur.adapter;
@@ -326,7 +326,8 @@ class Sync {
     user: user,
     password: dio == null ? await password() : '',
     dio: dio,
-    adapter: dio != null ? null : (adapter ?? _reusableAdapter()),
+    // 传进来的是文库共用的适配器（带文库代理）；同步不走代理时改用直连的
+    adapter: dio != null ? null : ((adapter == null || webDavBypassesProxy()) ? _reusableAdapter() : adapter),
   );
 
   static Future<void> _pushAvatar(WebDavClient client, Map<String, dynamic> avatar, void Function() checkScope) async {
@@ -396,8 +397,10 @@ class Sync {
   }
 
   /// 完整同步一次：单次复用同一个 [WebDavClient]/[Dio] 拉取合并其他设备快照（按 ETag/mtime 跳过未变文件），再按需上传本机最新快照。
-  static Future<int> run({Dio? dio, HttpClientAdapter? adapter, bool skipUnchangedUpload = false}) =>
-      _execute(upload: true, pull: true, dio: dio, adapter: adapter, skipUnchangedUpload: skipUnchangedUpload);
+  /// 本机超过 90 天没和其他设备合并时，照常拉取合并，但不上传，最后抛 [LocalSyncExpiredException]；
+  /// 用户确认接受风险后用 [allowExpired] 为 true 再同步一次才上传。
+  static Future<int> run({Dio? dio, HttpClientAdapter? adapter, bool skipUnchangedUpload = false, bool allowExpired = false}) =>
+      _execute(upload: true, pull: true, dio: dio, adapter: adapter, skipUnchangedUpload: skipUnchangedUpload, allowExpired: allowExpired);
 
   static Future<int> _execute({
     required bool upload,
@@ -405,6 +408,7 @@ class Sync {
     Dio? dio,
     HttpClientAdapter? adapter,
     bool skipUnchangedUpload = false,
+    bool allowExpired = false,
   }) async {
     if (_running) throw const SyncException('正在同步，请稍候');
     _running = true;
@@ -413,7 +417,9 @@ class Sync {
     final failed = <String>[];
     final stale = <String>[];
     try {
-      if (upload && lastSync > 0 && lastSync < SyncMerge.tombCutoff) throw const LocalSyncExpiredException();
+      // 本机太久没和其他设备合并：拉取仍然安全，上传会让别处删过的数据复活，所以只拦上传。
+      var expired = upload && !allowExpired && lastSync > 0 && lastSync < SyncMerge.tombCutoff;
+      if (expired && !pull) throw const LocalSyncExpiredException();
       _watchSession();
       final scope = _currentScope();
       void checkScope() {
@@ -428,7 +434,7 @@ class Sync {
         await client.ensureDirectory();
       }
       // 首次同步或换回旧目录时，本机没有 lastSync；仍要检查云端属于本机的旧快照，不能直接覆盖成「新」数据。
-      if (upload && lastSync == 0) {
+      if (upload && !allowExpired && lastSync == 0) {
         final ownText = await client.getText('$deviceId.json', what: '检查本机快照', allowNotFound: true);
         if (ownText != null) {
           final previous = await _decodeJsonAsync(ownText) as Map<String, dynamic>;
@@ -436,7 +442,10 @@ class Sync {
           if (previous['device'] != deviceId) throw const FormatException('同步目录中的本机快照设备编号不匹配');
           final at = previous['at'];
           if (at is! int) throw const FormatException('云端本机快照缺少时间，无法确认是否过期，请先备份并使用新的同步文件夹');
-          if (at < SyncMerge.tombCutoff) throw const LocalSyncExpiredException();
+          if (at < SyncMerge.tombCutoff) {
+            if (!pull) throw const LocalSyncExpiredException();
+            expired = true;
+          }
         }
       }
       var ownExistsRemotely = false;
@@ -484,7 +493,7 @@ class Sync {
         if (_remoteFingerprints.length != beforeLen) metaDirty = true;
       }
       checkScope();
-      if (upload) {
+      if (upload && !expired) {
         final avatarSnap = await SyncMerge.avatarSnapshotAsync(deviceId);
         final avatarPending = avatarSnap != null && avatarSnap['file'] != null && _box.get('sync:avatarUp') != avatarSnap['ts'];
         if (avatarPending) {
@@ -521,8 +530,10 @@ class Sync {
       checkScope();
       lastSkipped = stale;
       final now = DateTime.now().millisecondsSinceEpoch;
-      if (upload) await _box.put('sync:last', now);
+      // 「上次同步」表示上次和其他设备合并后再上传的时间，过期保护靠它；只上传、只拉取都不算
+      if (upload && pull && !expired) await _box.put('sync:last', now);
       lastDiag = (at: now, merged: merged, skipped: List.unmodifiable(stale), failed: List.unmodifiable(failed), error: null);
+      if (expired) throw const LocalSyncExpiredException();
       if (failed.isNotEmpty) throw SyncException('已合并 $merged 台设备，这些文件读不了，跳过了：${failed.join('、')}');
       return merged;
     } catch (e, st) {
@@ -553,17 +564,21 @@ class Sync {
 
 /// 同步页用：手动同步的状态，同步完成后让用到统计的界面重新读取。
 class SyncStatus {
-  const SyncStatus({this.busy = false, this.message});
+  const SyncStatus({this.busy = false, this.message, this.expired = false});
 
   final bool busy;
   final String? message;
+
+  /// 这次因为本机太久没同步而没有上传，界面上给出「仍然上传本机」
+  final bool expired;
 }
 
 class SyncController extends Notifier<SyncStatus> {
   @override
   SyncStatus build() => const SyncStatus();
 
-  Future<void> run() async {
+  /// [allowExpired]：用户确认后，即使本机太久没同步也上传（见 [Sync.run]）。
+  Future<void> run({bool allowExpired = false}) async {
     if (state.busy) return;
     state = const SyncStatus(busy: true);
     try {
@@ -571,9 +586,11 @@ class SyncController extends Notifier<SyncStatus> {
       try {
         shared = ref.read(sharedHttpAdapterProvider);
       } catch (_) {}
-      final n = await Sync.run(adapter: shared);
+      final n = await Sync.run(adapter: shared, allowExpired: allowExpired);
       final done = n == 0 ? '已同步（还没有别的设备的数据）' : '已同步，合并了 $n 台设备的数据';
       state = SyncStatus(message: [done, ?Sync.skippedNote].join('\n'));
+    } on LocalSyncExpiredException catch (e) {
+      state = SyncStatus(message: '$e', expired: true);
     } catch (e) {
       final raw = e is FormatException ? e.message : (e is StateError ? e.message : '$e');
       state = SyncStatus(message: e is DioException ? '网络连接失败，请检查 WebDAV 地址或网络状态' : raw);

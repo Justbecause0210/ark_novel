@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -121,10 +122,31 @@ class _SyncPageState extends ConsumerState<SyncPage> {
       await _save();
       await Sync.pushOnly();
       _note = '已上传本机快照';
+    } on LocalSyncExpiredException catch (e) {
+      _note = '$e';
     } catch (e) {
       _note = '上传失败：$e';
     }
     if (mounted) setState(() => _busy = false);
+  }
+
+  /// 本机太久没同步时，用户确认后仍然上传（其他设备删过的内容可能会重新出现）。
+  Future<void> _uploadExpired() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('仍然上传本机数据？'),
+        content: const Text('其他设备在这段时间里删掉的书、书签、规则等，如果本机还留着，上传后会在所有设备上重新出现。建议先在「设置 → 数据与存储」导出一份完整备份。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('上传')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _note = null);
+    await _save();
+    await ref.read(syncProvider.notifier).run(allowExpired: true);
   }
 
   Future<void> _copyDiagnostics() async {
@@ -189,6 +211,11 @@ class _SyncPageState extends ConsumerState<SyncPage> {
                           child: Text(message, style: TextStyle(fontSize: 13, height: 1.4, color: message == '连接成功' ? scheme.primary : scheme.onSurface)),
                         ),
                 ),
+                if (_note == null ? status.expired : _note == const LocalSyncExpiredException().toString())
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: OutlinedButton(onPressed: busy ? null : _uploadExpired, child: const Text('仍然上传本机')),
+                  ),
               ],
             ),
           ),
@@ -277,6 +304,15 @@ class _SyncPageState extends ConsumerState<SyncPage> {
           const XNote('配置后会在启动、切到后台及退出阅读时自动同步（间隔至少 10 分钟）。多台设备的数据按最新进度合并、阅读时长按设备累加，不会互相覆盖。'),
           const XDivider(),
           const XGroupTitle('可选同步项'),
+          XSwitch(
+            title: '同步也走网络代理',
+            subtitle: '只在登录页填了 HTTP 代理时有用。坚果云等国内网盘建议关闭，直连更快',
+            value: Hive.box('session').get(webDavViaProxyKey) as bool? ?? false,
+            onChanged: (v) async {
+              await Hive.box('session').put(webDavViaProxyKey, v);
+              if (mounted) setState(() {});
+            },
+          ),
           XSwitch(
             title: '同步自定义头像',
             value: prefs.get(P.syncAvatar, true),
