@@ -646,12 +646,17 @@ void main() {
     }
   });
 
-  test('刚同步的目标恢复过期 ZIP 后，自动同步在 PUT 前停止', () async {
+  test('刚同步的目标恢复过期 ZIP 后，同步照常拉取但在 PUT 前停止', () async {
     final server = await HttpServer.bind('127.0.0.1', 0);
     addTearDown(() => server.close(force: true));
     final requests = <String>[];
     server.listen((req) async {
       requests.add(req.method);
+      await req.drain<void>();
+      if (req.method == 'PROPFIND') {
+        req.response.statusCode = 207;
+        req.response.write('<d:multistatus xmlns:d="DAV:"></d:multistatus>');
+      }
       await req.response.close();
     });
     await Sync.save(url: 'http://127.0.0.1:${server.port}/dav/', user: 'me', pass: 'x', folder: 'A');
@@ -668,24 +673,49 @@ void main() {
     box = await Hive.openBox('session');
     expect(Sync.lastSync, at);
     await expectLater(Sync.run(skipUnchangedUpload: true), throwsA(isA<LocalSyncExpiredException>()));
-    expect(requests, isEmpty);
+    expect(requests, contains('PROPFIND'));
+    expect(requests, isNot(contains('PUT')));
+    expect(Sync.lastSync, at);
   });
 
-  test('本机超过 90 天没同步：联网和上传之前停止，旧数据不改成新快照', () async {
+  test('本机超过 90 天没同步：照常拉取合并其他设备，不上传、不改上次同步时间；确认后才上传', () async {
+    final files = <String, String>{'peer.json': jsonEncode(remote(extra: {'device': 'peer', 'progress': {'6': ['b', 1, 5]}}))};
+    final requests = <String>[];
     final server = await HttpServer.bind('127.0.0.1', 0);
     addTearDown(() => server.close(force: true));
-    final requests = <String>[];
     server.listen((req) async {
       requests.add(req.method);
-      await req.response.close();
+      final name = Uri.decodeFull(req.uri.path).split('/').last;
+      final body = await utf8.decoder.bind(req).join();
+      final res = req.response;
+      if (req.method == 'PROPFIND') {
+        res.statusCode = 207;
+        res.write('<d:multistatus xmlns:d="DAV:">${[for (final k in files.keys) '<d:response><d:href>/dav/ArkNovel/$k</d:href></d:response>'].join()}</d:multistatus>');
+      } else if (req.method == 'PUT') {
+        files[name] = body;
+        res.statusCode = 201;
+      } else if (req.method == 'GET' && files.containsKey(name)) {
+        res.write(files[name]);
+      } else {
+        res.statusCode = 404;
+      }
+      await res.close();
     });
     await Sync.save(url: 'http://127.0.0.1:${server.port}/dav/', user: 'test', pass: 'test', folder: 'ArkNovel');
     final old = DateTime.now().subtract(const Duration(days: 100)).millisecondsSinceEpoch;
     await box.putAll({'sync:last': old, 'lib:books': {'1': const LibBook(aid: '1', title: 'old', img: '', added: 1).toMap()}});
     await expectLater(Sync.run(), throwsA(isA<LocalSyncExpiredException>()));
-    expect(requests, isEmpty);
+    expect(requests, isNot(contains('PUT')));
+    expect(box.get('progress:6'), ['b', 1, 5]);
     expect(Sync.lastSync, old);
     expect((box.get('lib:books') as Map).keys, ['1']);
+    await expectLater(Sync.pushOnly(), throwsA(isA<LocalSyncExpiredException>()));
+    expect(requests, isNot(contains('PUT')));
+
+    expect(await Sync.run(allowExpired: true), 1);
+    expect(requests, contains('PUT'));
+    expect(files.keys, contains('${Sync.deviceId}.json'));
+    expect(Sync.lastSync, greaterThan(old));
   });
 
   test('本机同步时间缺失或换回旧目录：检查云端本机文件，过期时不覆盖；新目录仍可同步', () async {

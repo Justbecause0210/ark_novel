@@ -28,7 +28,7 @@ class LocalSyncExpiredException implements Exception {
   const LocalSyncExpiredException();
 
   @override
-  String toString() => '本机超过 90 天没同步，已停止上传，避免让其他设备删过的数据复活。请先导出完整备份；如需保留并合并本机旧数据，请使用新的同步文件夹，并让其他设备也切换到该文件夹。';
+  String toString() => '本机超过 90 天没和其他设备同步（或恢复了较旧的备份）。已拉取并合并其他设备的数据，但没有上传本机，避免让其他设备删过的书、书签重新出现。确认本机内容没问题后，可以点「仍然上传本机」。';
 }
 
 /// 快照超过 90 天没更新：那之前的墓碑已经清掉，合并会让删掉的东西复活，所以不合并。

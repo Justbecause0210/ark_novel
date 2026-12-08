@@ -121,10 +121,31 @@ class _SyncPageState extends ConsumerState<SyncPage> {
       await _save();
       await Sync.pushOnly();
       _note = '已上传本机快照';
+    } on LocalSyncExpiredException catch (e) {
+      _note = '$e';
     } catch (e) {
       _note = '上传失败：$e';
     }
     if (mounted) setState(() => _busy = false);
+  }
+
+  /// 本机太久没同步时，用户确认后仍然上传（其他设备删过的内容可能会重新出现）。
+  Future<void> _uploadExpired() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('仍然上传本机数据？'),
+        content: const Text('其他设备在这段时间里删掉的书、书签、规则等，如果本机还留着，上传后会在所有设备上重新出现。建议先在「设置 → 数据与存储」导出一份完整备份。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('上传')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _note = null);
+    await _save();
+    await ref.read(syncProvider.notifier).run(allowExpired: true);
   }
 
   Future<void> _copyDiagnostics() async {
@@ -189,6 +210,11 @@ class _SyncPageState extends ConsumerState<SyncPage> {
                           child: Text(message, style: TextStyle(fontSize: 13, height: 1.4, color: message == '连接成功' ? scheme.primary : scheme.onSurface)),
                         ),
                 ),
+                if (_note == null ? status.expired : _note == const LocalSyncExpiredException().toString())
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: OutlinedButton(onPressed: busy ? null : _uploadExpired, child: const Text('仍然上传本机')),
+                  ),
               ],
             ),
           ),
