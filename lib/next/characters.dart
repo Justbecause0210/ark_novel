@@ -629,8 +629,8 @@ class BookCharacters {
     rulesChanged |= _rebind(previous, char, list, rules, notes, deletedNoteKeys);
     if (note != null && (previous.effectiveNoteKey == char.effectiveNoteKey || note != previousText)) {
       if (note.trim().isEmpty) {
-        notes.remove(char.effectiveNoteKey);
-        deletedNoteKeys.add(char.effectiveNoteKey);
+        // 只有原来确实有备注才记删除；没写过备注时保存不留删除记录（否则每个人物都多一条永久的版本记录）
+        if (notes.remove(char.effectiveNoteKey) != null || previousText.isNotEmpty) deletedNoteKeys.add(char.effectiveNoteKey);
       } else {
         notes[char.effectiveNoteKey] = note;
       }
