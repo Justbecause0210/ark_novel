@@ -719,6 +719,20 @@ void main() {
     expect(Sync.lastSync, greaterThan(old));
   });
 
+  test('其他设备的评分时间戳格式不对时不让整份合并失败，只当作没有时间', () async {
+    await Sync.merge(remote(extra: {
+      'rating': {'1': 4},
+      'ratingTs': {'1': 'bad'},
+      'vrate': {'2': {'v1': 3}},
+      'vrateTs': {'2': 'bad'},
+      'progress': {'3': ['c', 1, 5]},
+    }));
+    expect(box.get('rating:1'), 4);
+    expect(box.containsKey('ratingTs:1'), isFalse);
+    expect(box.get('vrate:2'), {'v1': 3});
+    expect(box.get('progress:3'), ['c', 1, 5]);
+  });
+
   test('生成同步快照前先写入还在内存里的阅读进度', () async {
     await ReadingProgress.save('77', 'c9', 42);
     expect(box.get('progress:77'), isNull);

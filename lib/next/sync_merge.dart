@@ -433,10 +433,13 @@ class SyncMerge {
       final remoteVal = e.value as int;
       if (remoteVal > localVal) puts['readchars:${e.key}'] = remoteVal;
     }
-    final remoteRatingTs = (remote['ratingTs'] as Map?) ?? const {};
-    for (final e in ((remote['rating'] as Map?) ?? const {}).entries) {
+    // 评分的时间戳来自其他设备，格式不对的当作没有时间（只填补本机空着的评分），不让整份合并失败
+    int ts0(Object? v) => v is int && v > 0 ? v : 0;
+    Map mapOf(Object? v) => v is Map ? v : const {};
+    final remoteRatingTs = mapOf(remote['ratingTs']);
+    for (final e in mapOf(remote['rating']).entries) {
       if (e.value is! int) continue;
-      final rTs = (remoteRatingTs[e.key] as int?) ?? 0;
+      final rTs = ts0(remoteRatingTs[e.key]);
       final lTs = (_box.get('ratingTs:${e.key}') as int?) ?? 0;
       final lVal = (_box.get('rating:${e.key}') as int?) ?? 0;
       if (rTs > 0 && rTs > lTs) {
@@ -446,19 +449,19 @@ class SyncMerge {
         puts['rating:${e.key}'] = e.value;
       }
     }
-    final remoteVrateTs = (remote['vrateTs'] as Map?) ?? const {};
-    for (final e in ((remote['vrate'] as Map?) ?? const {}).entries) {
+    final remoteVrateTs = mapOf(remote['vrateTs']);
+    for (final e in mapOf(remote['vrate']).entries) {
       if (e.value is! Map) continue;
       final local = Map<String, int>.from(((_box.get('vrate:${e.key}') as Map?) ?? const {}).map((k, v) => MapEntry('$k', v as int)));
       final localTs = Map<String, int>.from(((_box.get('vrateTs:${e.key}') as Map?) ?? const {}).map((k, v) => MapEntry('$k', v as int)));
-      final rVolTs = (remoteVrateTs[e.key] as Map?) ?? const {};
+      final rVolTs = mapOf(remoteVrateTs[e.key]);
       var vrateChanged = false;
       var tsChanged = false;
       for (final vr in (e.value as Map).entries) {
         if (vr.value is! int) continue;
         final vol = '${vr.key}';
         final stars = vr.value as int;
-        final rTs = (rVolTs[vol] as int?) ?? 0;
+        final rTs = ts0(rVolTs[vol]);
         final lTs = localTs[vol] ?? 0;
         if (rTs > 0 && rTs > lTs) {
           if (local[vol] != stars) {
