@@ -344,4 +344,18 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
   });
+
+  test('导出临时文件每次放在单独的子目录，保持书名、互不覆盖，一小时前的旧导出顺手清掉', () async {
+    final tmp = Directory.systemTemp.createTempSync('ark_export_tmp');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final old = Directory(p.join(tmp.path, 'exports', 'old'))..createSync(recursive: true);
+    File(p.join(old.path, '书.epub')).writeAsStringSync('x');
+    final a = await exportTempPath(tmp.path, '书.epub', now: DateTime.now().add(const Duration(hours: 2)));
+    final b = await exportTempPath(tmp.path, '书.epub');
+    expect(p.basename(a), '书.epub');
+    expect(p.basename(b), '书.epub');
+    expect(a, isNot(b));
+    expect(old.existsSync(), isFalse);
+    expect(Directory(p.dirname(a)).existsSync(), isTrue);
+  });
 }
