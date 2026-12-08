@@ -13,6 +13,7 @@ import 'backup.dart';
 import 'cache.dart';
 import 'diag_log.dart';
 import 'fonts.dart';
+import 'legacy_cleanup.dart';
 import 'meta_cache.dart';
 import 'session.dart';
 import 'settings.dart';
@@ -112,6 +113,14 @@ Future<void> _bootstrap() async {
     return;
   }
   FontStore.scheduleLoadSaved();
+  if (!kIsWeb) {
+    // 1.6.0 导入的本地书在 1.7.0 后打不开：清理一次（失败不影响启动，下次再试）
+    try {
+      await purgeRemovedLocalImports(supportDir: await getApplicationSupportDirectory());
+    } catch (e, st) {
+      DiagLog.record('purgeLocalImports', e, st);
+    }
+  }
   WidgetsBinding.instance.addPostFrameCallback((_) {
     SchedulerBinding.instance.scheduleTask(store.pruneHistoricalCfCookies, Priority.idle).ignore();
   });

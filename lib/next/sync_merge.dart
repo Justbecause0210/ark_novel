@@ -605,6 +605,8 @@ class SyncMerge {
       for (final e in ((remote['books'] as Map?) ?? const {}).entries) {
         final aid = '${e.key}';
         if (e.value is! Map) continue;
+        // 1.6.0 导入的本地书（书号 local:）在别的设备上也打不开，旧版本设备同步过来的不再加进书架
+        if (aid.startsWith('local:')) continue;
         final r = Map<String, dynamic>.from(e.value as Map);
         final rAdded = (r['added'] as int?) ?? 0;
         final rTs = (r['ts'] as int?) ?? 0;

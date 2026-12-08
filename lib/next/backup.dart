@@ -57,6 +57,7 @@ class Backup {
     'imgHq',
     'coverSkipDropped',
     'coverRetrimmed',
+    'localImportsPurged',
     'unlock:addon',
   };
 
