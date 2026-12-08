@@ -63,7 +63,7 @@ class ImageStore {
   final _recentNetworkHits = <String>{}; // 记录最近由网络新下载完成的规范 URL，仅网络图做短淡入，磁盘秒命中直接显示
   final _hostChallenges = <String, _ImageChallenge>{}; // 同一个图床域名并发被拦时只拉起一次无头网页过盾
   final _hostClearedAt = <String, DateTime>{};
-  final _hostFailedAt = <String, DateTime>{};
+  final _hostFailedAt = <String, (DateTime, Object)>{}; // 图床过盾失败的时间和原因：冷却期内原样报这个原因，不笼统说「被验证拦截」
   static const _challengeCooldown = Duration(seconds: 60);
 
   // 15 分钟 TTL 内存负缓存：确定性 404/410/无效图短期不再反复回源，显式重试可绕过
@@ -621,9 +621,9 @@ class ImageStore {
       }
     }
     if (cancelToken.isCancelled) throw const ImageCancelled();
-    final failedAt = _hostFailedAt[host];
-    if (failedAt != null && DateTime.now().difference(failedAt) < _challengeCooldown) {
-      throw CloudflareChallengeException(requestOptions: RequestOptions(path: targetUrl));
+    // 过盾要拉起无头网页，失败后 60 秒内不再重试；这段时间报上次失败的真实原因（超时、返回的不是图片等）
+    if (_hostFailedAt[host] case (final at, final error) when DateTime.now().difference(at) < _challengeCooldown) {
+      throw _isChallengeError(error) ? CloudflareChallengeException(requestOptions: RequestOptions(path: targetUrl)) : error;
     }
     final existing = _hostChallenges[host];
     final leader = existing == null || existing.token.isCancelled;
@@ -637,7 +637,7 @@ class ImageStore {
         _hostClearedAt[host] = DateTime.now();
         return bytes;
       }).catchError((Object error) {
-        if (!entry.token.isCancelled) _hostFailedAt[host] = DateTime.now();
+        if (!entry.token.isCancelled) _hostFailedAt[host] = (DateTime.now(), error);
         throw error;
       }).whenComplete(() {
         if (identical(_hostChallenges[host], entry)) _hostChallenges.remove(host);
@@ -653,7 +653,7 @@ class ImageStore {
     try {
       return await retry();
     } catch (error) {
-      if (leader && !cancelToken.isCancelled && _isChallengeError(error)) _hostFailedAt[host] = DateTime.now();
+      if (leader && !cancelToken.isCancelled && _isChallengeError(error)) _hostFailedAt[host] = (DateTime.now(), error);
       rethrow;
     }
   }

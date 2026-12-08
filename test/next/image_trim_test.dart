@@ -418,6 +418,29 @@ void main() {
     expect(challengeCalls, 2);
   });
 
+  test('过盾因为超时等原因失败时，冷却期内报真实原因，不笼统说被验证拦截', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final dir = await Directory.systemTemp.createTemp('imgstore_cooldown_reason');
+    addTearDown(() => dir.delete(recursive: true));
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
+    var challengeCalls = 0;
+    final net = _FakeAdapter((o) async => ResponseBody.fromBytes(const [], 403));
+    final c = ProviderContainer(
+      overrides: [
+        imageDioProvider.overrideWithValue(Dio(BaseOptions(responseType: ResponseType.bytes))..httpClientAdapter = net),
+        imageChallengeProvider.overrideWithValue((url) async {
+          challengeCalls++;
+          throw TimeoutException('验证页加载超时');
+        }),
+      ],
+    );
+    addTearDown(c.dispose);
+    final store = c.read(imageStoreProvider);
+    await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/a.jpg'), throwsA(isA<TimeoutException>()));
+    await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/b.jpg'), throwsA(isA<TimeoutException>()));
+    expect(challengeCalls, 1);
+  });
+
   test('后台 prefetch 撞 403 不拉起无头 WebView 过盾，前景 load 仍正常触发过盾', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_prefetch_no_cf');
