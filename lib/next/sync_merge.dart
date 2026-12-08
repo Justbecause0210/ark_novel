@@ -231,8 +231,23 @@ class SyncMerge {
   static Future<void> restoreOwnStatsFromSynced(String own) async {
     final raw = _box.get('sync:stats:$own');
     if (raw is! String || raw.isEmpty) return;
-    final m = jsonDecode(raw);
-    if (m is! Map) return;
+    final Map<String, Object?>? puts;
+    try {
+      puts = _ownStatsPuts(jsonDecode(raw));
+    } catch (e, st) {
+      // 统计格式不对只跳过这一步，不能让整份备份恢复失败；原记录留着，仍按「其他设备」计入
+      debugPrint('还原本机统计失败：$e\n$st');
+      return;
+    }
+    if (puts == null) return;
+    await _box.putAll(puts);
+    await _box.deleteAll(['sync:stats:$own', 'sync:statsAt:$own']);
+    _statsCache.remove('sync:stats:$own');
+    ReadingStats.changes.value++;
+  }
+
+  static Map<String, Object?>? _ownStatsPuts(Object? m) {
+    if (m is! Map) return null;
     final puts = <String, Object?>{
       if (m['day'] is Map) 'stats:day': Map<String, int>.from((m['day'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
       if (m['book'] is Map) 'stats:book': Map<String, int>.from((m['book'] as Map).map((k, v) => MapEntry('$k', (v as num).toInt()))),
@@ -250,10 +265,7 @@ class SyncMerge {
         if (e.value is Map) puts['stats:ch:${e.key}'] = Map<String, dynamic>.from(e.value as Map);
       }
     }
-    await _box.putAll(puts);
-    await _box.deleteAll(['sync:stats:$own', 'sync:statsAt:$own']);
-    _statsCache.remove('sync:stats:$own');
-    ReadingStats.changes.value++;
+    return puts;
   }
 
   static bool _deepEquals(Object? a, Object? b) {
