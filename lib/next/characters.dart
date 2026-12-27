@@ -919,6 +919,9 @@ class BookCharacters {
     if (unused.isEmpty) return;
     await ensureAvatarDirLoaded();
     if (!Hive.isBoxOpen('session')) return;
+    // 文件名已规范化，索引全部未命中时无需遍历人物。保留原先等待空操作的微任务，避免提前清理下一个头像。
+    final files = _avatarFiles;
+    if (_avatarDirPath != null && files != null && !unused.any(files.contains)) return Future<void>.value();
     for (final key in _box.keys.whereType<String>()) {
       if (!key.startsWith('chars:')) continue;
       for (final row in validRows(_box.get(key), (_) => true)) {
