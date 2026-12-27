@@ -711,8 +711,9 @@ class BookCharacters {
 
   /// 批量按条件切换整本书人物的正文高亮（单次落盘，关闭高亮时自动保留个人笔记）。
   static Future<void> setHighlightForAll(String aid, {required bool Function(BookCharacter c) predicate}) async {
-    final list = List<BookCharacter>.of(of(aid));
-    if (list.isEmpty) return;
+    final original = of(aid);
+    if (original.isEmpty) return;
+    final list = List<BookCharacter>.of(original);
     final now = DateTime.now().millisecondsSinceEpoch;
     final rules = ReplaceRules.all();
     var rulesChanged = false;
@@ -720,11 +721,24 @@ class BookCharacters {
     final deletedNoteKeys = <String>{};
     var charsChanged = false;
 
+    // 默认绑定且人物 ID 唯一时，每个规则键只会处理一次，解绑也不改变备注键。
+    // 可延后统一删除，期间规则下标仍有效。共享或自定义绑定仍逐条处理。
+    final ruleIds = <String>{};
+    late final canBatch = original.length > 1 && original.every((c) {
+      final id = 'chr_${c.id}';
+      return (c.ruleId.isEmpty || c.ruleId == id) && ruleIds.add(id);
+    });
+    final removedIds = <String>{};
+
+    // 同 ID 任一高亮或变色规则启用就算激活，重写时只覆盖第一条。
+    late final activeIds = {for (final r in rules) if (r.enabled && r.kind != RuleKind.replace && ruleIds.contains(r.id)) r.id};
+    late final firstIndex = {for (var i = rules.length - 1; i >= 0; i--) if (ruleIds.contains(rules[i].id)) rules[i].id: i};
+    bool isActive(String id) => canBatch ? activeIds.contains(id) : rules.any((r) => r.id == id && r.enabled && r.kind != RuleKind.replace);
+
     for (var i = 0; i < list.length; i++) {
       final c = list[i];
-      final want = predicate(c);
-      final active = c.ruleId.isNotEmpty && rules.any((r) => r.id == c.ruleId && r.enabled && r.kind != RuleKind.replace);
-      if (want && !active) {
+      if (predicate(c)) {
+        if (c.ruleId.isNotEmpty && isActive(c.ruleId)) continue;
         final pattern = BookCharacter.buildHighlightPattern(c.name, c.aliases);
         if (pattern.isEmpty) continue;
         final targetRuleId = c.ruleId.isNotEmpty ? c.ruleId : 'chr_${c.id}';
@@ -738,7 +752,7 @@ class BookCharacters {
           color: c.color,
           enabled: true,
         );
-        final ri = rules.indexWhere((r) => r.id == targetRuleId);
+        final ri = canBatch ? firstIndex[targetRuleId] ?? -1 : rules.indexWhere((r) => r.id == targetRuleId);
         if (ri >= 0) {
           rules[ri] = nextRule;
         } else {
@@ -747,13 +761,22 @@ class BookCharacters {
         rulesChanged = true;
         list[i] = c.copyWith(ruleId: targetRuleId, ts: now);
         charsChanged = true;
-      } else if (!want && (c.ruleId.isNotEmpty || active)) {
+      } else if (c.ruleId.isNotEmpty) {
         list[i] = c.copyWith(ruleId: '', ts: now);
-        rulesChanged |= _rebind(c, list[i], list, rules, notes, deletedNoteKeys);
+        if (canBatch) {
+          removedIds.add(c.ruleId);
+        } else {
+          rulesChanged |= _rebind(c, list[i], list, rules, notes, deletedNoteKeys);
+        }
         charsChanged = true;
       }
     }
 
+    if (removedIds.isNotEmpty) {
+      final oldLength = rules.length;
+      rules.removeWhere((r) => removedIds.contains(r.id));
+      rulesChanged |= rules.length != oldLength;
+    }
     if (charsChanged) {
       await _commit(aid, list, rules: rulesChanged ? rules : null, notes: notes, deletedNoteKeys: deletedNoteKeys);
       changes.value++;
