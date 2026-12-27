@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.14.7](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.6...ark_novel-v1.14.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* 减少批量切换人物高亮时的卡顿 ([2639acb](https://github.com/chenshi221/ark_novel/commit/2639acb23dafb687b48a83f5bb522b598e097a73))
+* 减少批量查找书名时对阅读历史的重复扫描 ([5175f5b](https://github.com/chenshi221/ark_novel/commit/5175f5b9c7e1f01de4544e8346c6bcac267bfa8a))
+
 ## [1.14.6](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.5...ark_novel-v1.14.6) (2026-12-27)
 
 
