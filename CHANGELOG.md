@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.11](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.10...ark_novel-v1.14.11) (2026-12-27)
+
+
+### Bug Fixes
+
+* 修正滚动阅读跳转后进度误存到屏外旧段落的问题 ([0c9b665](https://github.com/chenshi221/ark_novel/commit/0c9b66576c30127e011aa8b5efa68883e74ca905))
+
 ## [1.14.10](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.9...ark_novel-v1.14.10) (2026-12-27)
 
 
