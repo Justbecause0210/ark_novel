@@ -62,6 +62,35 @@ void main() {
     expect(content.text, isNot(contains('轻小说文库')));
   });
 
+  test('正文：文字中没有链接时保留分段和插图顺序', () {
+    const url = 'https://example.invalid/a.png';
+    final content = Wenku8Parser.chapterContent(
+      '<div id="content">第一段<img src="$url">\n\n第二段<img src="/b.png"><img src="//example.invalid/a.png"></div>',
+    );
+    expect(content.text, '第一段\n\n   第二段');
+    expect(content.images, [url, 'https://pic.wenku8.com/b.png', url]);
+  });
+
+  test('正文：移除所有匹配规范化插图地址的文字，保留其他链接', () {
+    const url = 'https://example.invalid/a.png';
+    final content = Wenku8Parser.chapterContent(
+      '<div id="content">甲$url乙$url丙https://example.invalid/c.png'
+      '<img src="http://example.invalid/a.png"><img src="/b.png"></div>',
+    );
+    expect(content.text, '甲乙丙https://example.invalid/c.png');
+    expect(content.images, [url, 'https://pic.wenku8.com/b.png']);
+  });
+
+  test('正文：按插图顺序移除地址，包括删除相对路径后拼成的链接', () {
+    const url = 'https://example.invalid/a.png';
+    const start = '<div id="content">甲https:gap.png//example.invalid/a.png乙<img src="$url"><img src="gap.png">';
+    expect(Wenku8Parser.chapterContent('$start</div>').text, '甲$url乙');
+
+    final content = Wenku8Parser.chapterContent('$start<img src="$url"><img><img src=""><img src=" "></div>');
+    expect(content.text, '甲乙');
+    expect(content.images, [url, 'gap.png', url, '']);
+  });
+
   test('正文：页面结构不对时抛出明确异常', () {
     expect(() => Wenku8Parser.chapterContent('<html></html>'), throwsA(isA<Wenku8UnexpectedPageException>()));
   });

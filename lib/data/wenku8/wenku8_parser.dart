@@ -538,8 +538,12 @@ class Wenku8Parser {
     });
 
     String text = paragraphs.join('\n\n').trim();
-    for (final src in images) {
-      text = text.replaceAll(src, '');
+    // 正文缺少所有插图共有的前缀时，只需扫描一次。否则按原顺序移除，前一次移除可能拼出后一个地址。
+    final canSkipRemoval = images.length > 1 && images.every((src) => src.startsWith('https://')) && !text.contains('https://');
+    if (!canSkipRemoval) {
+      for (final src in images) {
+        text = text.replaceAll(src, '');
+      }
     }
     if (text.isEmpty && images.isEmpty) throw const Wenku8UnexpectedPageException('chapter: empty content');
     return Content(text: text, images: images);
