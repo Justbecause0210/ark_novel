@@ -1258,6 +1258,80 @@ void main() {
     await _close(t);
   });
 
+  testWidgets('菜单开合复用同距取前的划线位置，内存清理、编辑、替换快照和删除后重新定位', (t) async {
+    const entry = HighlightEntry(id: 'h', aid: 'a', cid: '1', chapter: '', start: 2, end: 3, quote: '猫', at: 1);
+    await t.runAsync(() => HighlightStore.upsert(entry));
+    await _reader(t, size: const Size(400, 750), load: (_) => const Chapter(text: '猫甲乙丙猫。', images: [], marks: []));
+    final first = _body(t).userHighlights;
+    expect(first.single.start, 0);
+    await _menu(t);
+    expect(_body(t).userHighlights, same(first));
+    expect(first.clear, throwsUnsupportedError);
+
+    clearReaderBookmarkCaches();
+    await _menu(t);
+    expect(_body(t).userHighlights, isNot(same(first)));
+    expect(_body(t).userHighlights.single.start, 0);
+    await t.runAsync(() => HighlightStore.upsert(entry.copyWith(note: '新笔记', color: 3)));
+    await t.pumpAndSettle();
+    final edited = _body(t).userHighlights.single;
+    expect((edited.start, edited.color, edited.note), (0, 3, '新笔记'));
+    expect(HighlightStore.byId('h')!.start, 2);
+    final paragraph = t.renderObject<RenderParagraph>(find.byWidgetPredicate((w) => w is RichText && w.text.toPlainText() == '猫甲乙丙猫。').first);
+    expect(paragraph.text.getSpanForPosition(const TextPosition(offset: 0))?.style?.decoration, TextDecoration.underline);
+    final glyph = paragraph.getBoxesForSelection(const TextSelection(baseOffset: 0, extentOffset: 1)).first;
+    await t.tapAt(paragraph.localToGlobal(glyph.toRect().center));
+    await t.pumpAndSettle();
+    expect(find.text('新笔记'), findsOneWidget);
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+
+    // 整体换入快照，即使没有收到 changes 通知，也要按新列表定位。
+    await t.runAsync(() => box.put('highlights', [entry.copyWith(start: 3, end: 4).toMap()]));
+    await _menu(t);
+    expect(_body(t).userHighlights.single.start, 4);
+    await t.runAsync(() => HighlightStore.remove('h'));
+    await t.pumpAndSettle();
+    expect(_body(t).userHighlights, isEmpty);
+    await _close(t);
+  });
+
+  testWidgets('同一正文的相邻章按书章和当前词典定位，词典替换或卸载时不沿用旧划线', (t) async {
+    addTearDown(Hant.unload);
+    await t.runAsync(() async {
+      await HighlightStore.add(aid: 'b', cid: '1', chapter: '', start: 1, end: 2, quote: '猫');
+      await HighlightStore.add(aid: 'a', cid: '2', chapter: '', start: 0, end: 1, quote: '貓');
+    });
+    const chapter = Chapter(text: '小猫和小狗。', images: [], marks: []);
+    await _reader(t, load: (_) => chapter);
+    final container = ProviderScope.containerOf(t.element(find.byType(ReaderPage)));
+    final held = container.listen(chapterProvider(('a', '2')), (_, _) {});
+    await t.pumpAndSettle();
+    bool marked(int offset) {
+      final span = _body(t).nextChapter!.spanOf(offset, offset + 1);
+      return span.getSpanForPosition(const TextPosition(offset: 0))?.style?.decoration == TextDecoration.underline;
+    }
+
+    await _menu(t);
+    expect(_body(t).userHighlights, isEmpty);
+    expect(marked(1), isFalse);
+    Hant.loaded = hant;
+    await _menu(t);
+    expect((marked(1), marked(4)), (true, false));
+    Hant.loaded = Hant.parse('狗\t貓', '');
+    await _menu(t);
+    expect((marked(1), marked(4)), (false, true));
+    Hant.unload();
+    await _menu(t);
+    expect(marked(4), isFalse);
+    await t.runAsync(() => HighlightStore.add(aid: 'a', cid: '1', chapter: '', start: 0, end: 1, quote: '狗'));
+    await t.pumpAndSettle();
+    expect(_body(t).userHighlights.single.start, 4);
+    expect(marked(4), isFalse);
+    held.close();
+    await _close(t);
+  });
+
   testWidgets('切回简体并卸载全局词表后，原有繁体摘录仍与简体正文对齐', (t) async {
     Hant.loaded = hant;
     addTearDown(Hant.unload);
@@ -1269,7 +1343,10 @@ void main() {
     Hant.unload();
     await t.runAsync(() => ReplaceRules.save([ink]));
     await _drainIo(t);
-    expect(_body(t).userHighlights.single.start, 3);
+    final placed = _body(t).userHighlights;
+    expect(placed.single.start, 3);
+    await _menu(t);
+    expect(_body(t).userHighlights, same(placed));
     expect(HighlightStore.all().single.quote, '貓書');
     await _close(t);
   });

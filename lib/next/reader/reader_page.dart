@@ -1530,15 +1530,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                             if (prefs.font == 2 && !FontStore.ready.value) return _loadingState(palette, title);
                             if (content.isLoading && _shown != (_cid, _epoch)) return _loadingState(palette, title);
                             final entries = HighlightStore.forChapter(widget.aid, _cid);
-                            bool missing(HighlightEntry h) => h.quote.isNotEmpty &&
-                                !(h.start >= 0 && h.start <= c.text.length && c.text.startsWith(h.quote, h.start)) && !c.text.contains(h.quote);
                             final needDictionary = !c.locked && entries.isNotEmpty &&
-                                (Hant.loaded != null || ref.exists(_highlightDictionary) || entries.any(missing));
+                                (Hant.loaded != null || ref.exists(_highlightDictionary) || _HighlightPlacement.hasMissing(c, entries));
                             final dictionary = needDictionary ? ref.watch(_highlightDictionary) : null;
                             final hant = dictionary?.value ?? Hant.loaded;
                             if (_pendingHighlight != null && hant == null && dictionary?.isLoading == true) return _loadingState(palette, title);
                             _chapterReady(c, title, dictionary: hant);
-                            final chapterHighlights = placeHighlights(c.text, entries, hant: hant);
+                            final chapterHighlights = _HighlightPlacement.place(c, entries, hant);
                             InlineSpan spanOfHighlight(int from, int to, (int, int)? hl) {
                               final activeHl = _tts.text == c.text
                                   ? hl
@@ -1563,7 +1561,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                               if (!ChapterCache.has(widget.aid, ch.cid) && !ref.exists(p)) return null;
                               final v = ch == next ? preparedNext : ref.watch(p).value;
                               if (v == null) return null;
-                              final peekHighlights = placeHighlights(v.text, HighlightStore.forChapter(widget.aid, ch.cid), hant: hant);
+                              final peekHighlights = _HighlightPlacement.place(v, HighlightStore.forChapter(widget.aid, ch.cid), hant);
                               return ChapterPeek(
                                 chapter: v,
                                 title: _bodyTitle(ch.title),
