@@ -362,22 +362,75 @@ void main() {
     }, createDirectory: (path) => path == thumb.path ? listed : parent.run(() => Directory(path)));
   });
 
+  test('占用统计只算启用目录的顶层图片，跳过临时文件、子目录和链接', () async {
+    final store = images();
+    final original = Directory('${root.path}/imgcache');
+    final thumb = Directory('${root.path}/imgthumb');
+    final sr = Directory('${root.path}/imgsr');
+    ImageStore.debugSrSupported = false;
+    expect(await store.diskBytes(), 0);
+    expect(await original.exists(), isTrue);
+    expect(await thumb.exists(), isTrue);
+    expect(await sr.exists(), isFalse);
+
+    final cover = await File('${original.path}/cover').writeAsBytes(_png);
+    await File('${thumb.path}/thumb').writeAsBytes([1, 2]);
+    await File('${thumb.path}/partial.tmp').writeAsBytes(_png);
+    final nested = await Directory('${original.path}/sub').create();
+    await File('${nested.path}/hidden').writeAsBytes(_png);
+    if (!Platform.isWindows) await Link('${thumb.path}/link').create(cover.path);
+    await sr.create();
+    await File('${sr.path}/upscaled').writeAsBytes([1, 2, 3]);
+    expect(await store.diskBytes(), _png.length + 2);
+    ImageStore.debugSrSupported = true;
+    expect(await store.diskBytes(), _png.length + 5);
+
+    await original.delete(recursive: true);
+    expect(await store.diskBytes(), 5);
+    expect(await original.exists(), isFalse);
+  });
+
+  test('已缓存的目录变成普通文件时上报错误，不提前创建后续目录，恢复后能重试', () async {
+    ImageStore.debugSrSupported = false;
+    expect(await images().diskBytes(), 0);
+    final original = Directory('${root.path}/imgcache');
+    final sr = Directory('${root.path}/imgsr');
+    await original.delete();
+    final conflict = await File(original.path).create();
+    ImageStore.debugSrSupported = true;
+    await expectLater(images().diskBytes(), throwsA(isA<FileSystemException>()));
+    expect(await sr.exists(), isFalse);
+
+    await conflict.delete();
+    await original.create();
+    await File('${original.path}/cover').writeAsBytes(_png);
+    expect(await images().diskBytes(), _png.length);
+    expect(await sr.exists(), isTrue);
+  }, skip: Platform.isWindows);
+
   test('占用统计容忍文件和目录在扫描中被删，其他 I/O 错误继续上报', () async {
     final original = await Directory('${root.path}/imgcache').create();
     final thumb = await Directory('${root.path}/imgthumb').create();
     final kept = await File('${original.path}/kept').writeAsBytes(_png);
+    final thumbnail = await File('${thumb.path}/thumb').writeAsBytes([1, 2]);
     final gone = File('${original.path}/gone');
     var failure = false;
     final dirs = {
       original.path: _ScannedDirectory(original, () => Stream.fromIterable([gone, kept])),
-      thumb.path: _ScannedDirectory(thumb, () => Stream.error(failure ? const FileSystemException('I/O') : PathNotFoundException(thumb.path, const OSError()))),
+      thumb.path: _ScannedDirectory(thumb, () async* {
+        yield thumbnail;
+        if (failure) throw const FileSystemException('I/O');
+        throw PathNotFoundException(thumb.path, const OSError());
+      }),
     };
     final parent = Zone.current;
     await IOOverrides.runZoned(() async {
-      expect(await images().diskBytes(), _png.length);
+      expect(await images().diskBytes(), _png.length + 2);
       failure = true;
       await expectLater(images().diskBytes(), throwsA(isA<FileSystemException>().having((e) => e.message, 'message', 'I/O')));
     }, createDirectory: (path) => dirs[path] ?? parent.run(() => Directory(path)));
+    // 离开 IOOverrides 后仍应使用已经缓存的目录对象。
+    await expectLater(images().diskBytes(), throwsA(isA<FileSystemException>().having((e) => e.message, 'message', 'I/O')));
   });
 
   test('预热窗口只启动两本，淘汰旧任务、保留相交任务、限制候选数', () async {

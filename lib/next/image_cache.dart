@@ -1547,19 +1547,38 @@ class ImageStore {
   Future<int> diskBytes() async {
     var n = 0;
     for (final getDir in [_cacheDir, _thumbDir, if (srSupported) _srDir]) {
+      final Directory dir;
       try {
-        final dir = await getDir();
-        await for (final f in dir.list(followLinks: false)) {
-          if (f is! File || _isTemp(f)) continue;
-          try {
-            n += await f.length();
-          } on PathNotFoundException {
-            // 列出后该文件刚被淘汰，继续统计同目录中的其他图片。
-          }
-        }
+        dir = await getDir();
       } on PathNotFoundException {
-        // 目录被并发清空，其他 I/O 异常仍交给设置页显示。
+        continue;
       }
+      // 目录可能在之前的 IOOverrides 中创建并缓存，只有原生目录才能按路径交给后台。
+      if (!kIsWeb && IOOverrides.current == null && dir.runtimeType == Directory('.').runtimeType) {
+        n += await compute(_nativeDirectoryBytes, dir.path);
+      } else {
+        n += await _directoryBytes(dir, background: false);
+      }
+    }
+    return n;
+  }
+
+  static Future<int> _nativeDirectoryBytes(String path) => _directoryBytes(Directory(path), background: true);
+
+  static Future<int> _directoryBytes(Directory dir, {required bool background}) async {
+    var n = 0;
+    try {
+      // 流式枚举限制内存占用，只在后台 isolate 同步取长度，省去逐个文件的异步往返。
+      await for (final f in dir.list(followLinks: false)) {
+        if (f is! File || _isTemp(f)) continue;
+        try {
+          n += background ? f.lengthSync() : await f.length();
+        } on PathNotFoundException {
+          // 列出后该文件刚被淘汰，继续统计同目录中的其他图片。
+        }
+      }
+    } on PathNotFoundException {
+      // 目录被并发清空，保留已统计的字节，其他 I/O 异常仍交给设置页显示。
     }
     return n;
   }
