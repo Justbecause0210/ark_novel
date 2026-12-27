@@ -161,26 +161,37 @@ class UpdateController extends Notifier<UpdateProgress> {
     return true;
   }
 
-  /// 设置里"只更新哪些书"的条件：跳过已完结 / 没开始读 / 还有未读的，以及只更新 / 不更新某些分类（[only] 指定书时不看分类）。
-  bool _wanted(LibBook b, Map<String, int> known) {
-    if (AppPrefs.read(P.updSkipDone, false) && b.done) return false;
-    final read = ReadState.read(b.aid);
-    final started = ReadingProgress.of(b.aid) != null || read.isNotEmpty;
-    if (AppPrefs.read(P.updSkipNotStarted, false) && !started) return false;
-    final total = known[b.aid] ?? 0;
-    if (AppPrefs.read(P.updSkipUnread, false) && total > 0) {
-      final vols = Volumes.of(b.aid);
-      final hasUnread = vols.isNotEmpty ? vols.expand((v) => v.textCids).any((c) => !read.contains(c)) : total - read.length > 0;
-      if (hasUnread) return false;
-    }
-    return true;
-  }
+  /// 同步筛选时复用本轮设置和章数基准。逐本请求前仍会重读最新基准。
+  Map<String, LibBook> _booksToCheck(Set<String>? only) {
+    final all = ref.read(libraryProvider).books.values;
+    final skipDone = AppPrefs.read(P.updSkipDone, false);
+    final skipNotStarted = AppPrefs.read(P.updSkipNotStarted, false);
+    final skipUnread = AppPrefs.read(P.updSkipUnread, false);
+    final firstRun = only == null && UpdateStore.lastCheck == 0;
+    late final known = UpdateStore._known.cast<String, int>();
+    late final include = AppPrefs.readList(P.updInclude).toSet();
+    late final exclude = AppPrefs.readList(P.updExclude).toSet();
 
-  bool _catOk(LibBook b) {
-    final include = AppPrefs.readList(P.updInclude);
-    final exclude = AppPrefs.readList(P.updExclude);
-    if (include.isNotEmpty && !b.cats.any(include.contains)) return false;
-    return !b.cats.any(exclude.contains);
+    bool wanted(LibBook b) {
+      if (skipDone && b.done) return false;
+      if (only != null) {
+        if (!only.contains(b.aid)) return false;
+      } else {
+        if (firstRun && known.containsKey(b.aid)) return false;
+        if (include.isNotEmpty && !b.cats.any(include.contains)) return false;
+        if (exclude.isNotEmpty && b.cats.any(exclude.contains)) return false;
+      }
+
+      late final read = ReadState.readView(b.aid);
+      if (skipNotStarted && ReadingProgress.of(b.aid) == null && read.isEmpty) return false;
+      if (!skipUnread) return true;
+      final total = known[b.aid] ?? 0;
+      if (total <= 0) return true;
+      final vols = Volumes.of(b.aid);
+      return vols.isEmpty ? read.length >= total : vols.every((v) => v.textCids.every(read.contains));
+    }
+
+    return {for (final b in all) if (wanted(b)) b.aid: b};
   }
 
   static bool _shouldAbortImmediately(Object err) => isCloudflare(err) || accessDenied(err) || (err is Wenku8HttpException && err.status == 429);
@@ -203,13 +214,7 @@ class UpdateController extends Notifier<UpdateProgress> {
         return;
       }
       if (!ref.mounted || cancelToken.isCancelled) return;
-      final all = ref.read(libraryProvider).books.values.toList();
-      final known = UpdateStore.knownCounts();
-      final firstRun = UpdateStore.lastCheck == 0; // 第一次要查全部的书，中途关掉下次接着查
-      final books = {
-        for (final b in all)
-          if ((only == null ? _catOk(b) && !(firstRun && known.containsKey(b.aid)) : only.contains(b.aid)) && _wanted(b, known)) b.aid: (title: b.title, img: b.img),
-      };
+      final books = _booksToCheck(only);
       var succeeded = 0;
       var consecutiveErrors = 0;
       var circuitBroken = false;
@@ -217,8 +222,7 @@ class UpdateController extends Notifier<UpdateProgress> {
       total = books.length;
       state = UpdateProgress(running: true, total: total);
       // 逐本检查并提交。遇 CF/429 立即中止，连续 3 次网络错误自动熔断。
-      final entries = books.entries.toList();
-      for (final e in entries) {
+      for (final e in books.entries) {
         if (!ref.mounted) return;
         if (_cancelled || cancelToken.isCancelled) break;
         try {
