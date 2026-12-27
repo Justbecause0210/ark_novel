@@ -507,6 +507,7 @@ class _ScrollBodyState extends State<ScrollBody> {
       final ro = _paragraphForKey(entry.key);
       if (ro == null) continue;
       final pTop = ro.localToGlobal(Offset.zero).dy;
+      if (!pTop.isFinite) continue; // SelectionArea 保活的屏外段落仍挂载，但没有绘制坐标。
       // 顶上只露出不到 1 像素的那一行看不见，从下一行算起；不然切排版后会往回多出一行
       if (pTop + ro.size.height <= top + 1) continue;
       final y = top - pTop + 1;
