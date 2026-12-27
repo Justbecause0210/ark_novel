@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import 'incognito.dart';
+import 'sync_validation.dart';
 
 /// 阅读进度：记在哪一章、章内第几个字符。按字符偏移保存，改字号、换设备尺寸后仍能回到同一处。
 ///
@@ -100,7 +101,9 @@ class ReadingProgress {
     final box = _activeBox();
     if (box == null) return Future.value();
     final now = DateTime.now();
-    _dirty[aid] = (cid: cid, offset: offset, ts: now.millisecondsSinceEpoch);
+    // 版本要晚于已见的进度。防抖和最长等待仍按实际经过的时间计算。
+    final ts = nextSyncTime(now.millisecondsSinceEpoch, lastRead(aid));
+    _dirty[aid] = (cid: cid, offset: offset, ts: ts);
     final first = _firstDirtyAt ??= now;
     final elapsed = now.difference(first);
     if (elapsed >= maxWaitDuration) {
