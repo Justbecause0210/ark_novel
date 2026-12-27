@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.10](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.9...ark_novel-v1.14.10) (2026-12-27)
+
+
+### Bug Fixes
+
+* 加快含连续空行或空格的章节正文解析 ([f9ddc62](https://github.com/chenshi221/ark_novel/commit/f9ddc625bc61e7d943dcb3c5951e529b04421d1d))
+
 ## [1.14.9](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.8...ark_novel-v1.14.9) (2026-12-27)
 
 
