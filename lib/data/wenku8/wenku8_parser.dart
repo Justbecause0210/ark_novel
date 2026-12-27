@@ -64,7 +64,6 @@ class Wenku8Parser {
   static final _ridRe = RegExp(r'rid=(\d+)');
   static final _uidRe = RegExp(r'uid=(\d+)');
   static final _digitsRe = RegExp(r'^\d+$');
-  static final _trimEdgesRe = RegExp(r'^[\n\s]*|[\n\s]*$');
   static final _paraSplitRe = RegExp(r'\n\s*\n');
 
   static String? _listAid(String href) {
@@ -518,6 +517,26 @@ class Wenku8Parser {
     }
   }
 
+  // 与 ECMAScript 的 \s 一致，包含 BOM，保留 String.trim() 会移除的 U+0085。
+  static bool _isChapterWhitespace(int unit) => switch (unit) {
+    >= 0x09 && <= 0x0D || 0x20 || 0xA0 || 0x1680 => true,
+    >= 0x2000 && <= 0x200A || 0x2028 || 0x2029 || 0x202F || 0x205F || 0x3000 || 0xFEFF => true,
+    _ => false,
+  };
+
+  // 从两端扫描，避免在段内长空白的每个位置重试 \s+$。
+  static String _trimChapterEdges(String text) {
+    var start = 0;
+    var end = text.length;
+    while (start < end && _isChapterWhitespace(text.codeUnitAt(start))) {
+      start++;
+    }
+    while (end > start && _isChapterWhitespace(text.codeUnitAt(end - 1))) {
+      end--;
+    }
+    return text.substring(start, end);
+  }
+
   /// 章节正文：文本（段落首行缩进）+ 插图地址列表。
   static Content chapterContent(String html) {
     final doc = parse(html);
@@ -535,7 +554,7 @@ class Wenku8Parser {
 
     contentElement.querySelectorAll('ul#contentdp').forEach((e) => e.remove());
 
-    final String trimmed = contentElement.text.replaceAll(_trimEdgesRe, '');
+    final String trimmed = _trimChapterEdges(contentElement.text);
     final paragraphs = trimmed.split(_paraSplitRe).map((paragraph) {
       if (paragraph.trim().isEmpty) return '';
       final lines = paragraph.split('\n');
