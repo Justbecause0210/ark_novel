@@ -195,7 +195,7 @@ class Volumes {
   /// 目录加载后记下卷列表，并顺带核对一遍哪些卷读完了。
   /// 批量检查更新时由 [commit] 将分卷与本书的新动态一起写入同一个 Hive 事务。
   /// 若某卷原本没有插图章（或之前取封面时记成了空串 `''` / Bangumi 兜底），后来更新补上了插图章，
-  /// 自动清掉非手动挑选的旧封面记录与插图章缓存，让封面队列重新去取真正的卷插图。
+  /// 自动清掉非手动挑选的旧封面记录与临时插图缓存，保留用户下载的离线章节。
   static Future<void> saveCatalogue(String aid, List<CatVolume> cat, {Future<void> Function(Map<String, Object> rows)? commit}) async {
     final old = of(aid);
     // 只在本地还没有分卷和完读记录时，允许离线备份初始化分卷。
@@ -204,7 +204,6 @@ class Volumes {
     final confirmed = confirmation != null && confirmation == _baseline(aid);
     // 阅读器也会传入较旧的本地快照。保留更新的分卷，不中断正在打开的书。
     if (!confirmed && _shorter(cat, old)) return;
-    final oldIllus = {for (final v in old) v.title: v.illus};
     final next = [
       for (final v in cat)
         {'t': v.title, 'c': [for (final c in v.chapters) c.cid], 'i': v.chapters.where((c) => isIllustration(c.title)).firstOrNull?.cid},
@@ -225,7 +224,9 @@ class Volumes {
       if (rows.isNotEmpty) await _box.putAll(rows);
     }
     final coversMap = covers(aid);
-    if (coversMap.isNotEmpty) {
+    if (changed && old.isNotEmpty && coversMap.isNotEmpty) {
+      // 同名卷可以各有插图，不能只记住末卷的章节。
+      final oldIllus = {for (final v in old) (v.title, v.illus)};
       final picked = _picked(aid);
       final updated = {...coversMap};
       final staleCids = <String>[];
@@ -237,17 +238,14 @@ class Volumes {
         final manual = picked.contains(title) || saved.contains('#crop=');
         if (manual) continue;
         // 插图章变了（比如后来才补上）：清掉旧记录重新抓取。记成 '' 而插图章没变的，由 [VolumeCoverQueue.get] 每次运行重试一次
-        if (old.isNotEmpty && oldIllus[title] != illus) {
+        if (!oldIllus.contains((title, illus))) {
           updated.remove(title);
           staleCids.add(illus);
         }
       }
       if (updated.length != coversMap.length) {
         await _box.put('vcover2:$aid', updated);
-        if (staleCids.isNotEmpty && Hive.isBoxOpen('chapter_index')) {
-          await ChapterCache.removeChapters(aid, staleCids, compact: false);
-        }
-        if (!changed) notifyAid(aid);
+        await _dropTemporaryIllustrations(aid, staleCids);
       }
     }
     await _refreshDone(aid, catalogueChanged: changed);
@@ -311,15 +309,18 @@ class Volumes {
     notifyAid(aid);
   }
 
-  /// 去掉自选的封面，下次显示时重新自动挑（同时清掉该卷插图章的本地缓存，以便重新联网抓取最新插图）
+  static Future<void> _dropTemporaryIllustrations(String aid, List<String> cids) async {
+    if (!Hive.isBoxOpen('chapter_index') || ChapterCache.offline(aid)) return;
+    await ChapterCache.removeChapters(aid, cids, compact: false);
+  }
+
+  /// 去掉自选封面。仅卷名唯一时能据此定位要刷新的插图章。
   static Future<void> resetCover(String aid, String title) async {
     await _box.put('vcover2:$aid', {...covers(aid)}..remove(title));
     await _box.put('vpick:$aid', (_picked(aid)..remove(title)).toList());
     await Sync.tombstone(['vcover:$aid:$title']);
-    final illus = of(aid).where((v) => v.title == title).firstOrNull?.illus;
-    if (illus != null && Hive.isBoxOpen('chapter_index')) {
-      await ChapterCache.removeChapters(aid, [illus], compact: false);
-    }
+    final illus = of(aid).where((v) => v.title == title).singleOrNull?.illus;
+    if (illus != null) await _dropTemporaryIllustrations(aid, [illus]);
     notifyAid(aid);
   }
 

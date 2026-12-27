@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
+import 'package:ark_novel/models/content.dart';
+import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/cover_color.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/read_state.dart';
@@ -131,6 +133,60 @@ void main() {
     await Volumes.setCover('6', '第二卷', 'custom#crop=0,0,0.5,1', picked: true);
     await Volumes.saveCatalogue('6', [vol('第一卷', ['i1', 'a']), vol('第二卷', ['b', 'i2_new'])]);
     expect(Volumes.cover('6', '第二卷'), 'custom#crop=0,0,0.5,1');
+  });
+
+  group('卷封面更新与插图缓存', () {
+    setUpAll(ChapterCache.open);
+
+    Future<void> cache(String aid, String cid) async {
+      await ChapterCache.put(aid, cid, Content(text: cid, images: ['$cid.jpg']));
+    }
+
+    test('同名卷重复保存、增补其他章节时保留两章插图和自动封面', () async {
+      const aid = 'sameTitle';
+      final cat = [vol('番外', ['i1']), vol('番外', ['i2'])];
+      await Volumes.saveCatalogue(aid, cat);
+      await Volumes.setCover(aid, '番外', 'auto');
+      await cache(aid, 'i1');
+      await cache(aid, 'i2');
+
+      for (final next in [cat, [...cat, vol('后记', ['c'])]]) {
+        await Volumes.saveCatalogue(aid, next);
+        expect((await ChapterCache.get(aid, 'i1'))?.images, ['i1.jpg']);
+        expect((await ChapterCache.get(aid, 'i2'))?.images, ['i2.jpg']);
+        expect(Volumes.cover(aid, '番外'), 'auto');
+      }
+    });
+
+    test('恢复自动封面时不能凭同名卷标题删除首卷插图', () async {
+      const aid = 'ambiguous';
+      await Volumes.saveCatalogue(aid, [vol('番外', ['i1']), vol('番外', ['i2'])]);
+      await Volumes.setCover(aid, '番外', 'manual', picked: true);
+      await cache(aid, 'i1');
+      await cache(aid, 'i2');
+      await Volumes.resetCover(aid, '番外');
+      expect(Volumes.cover(aid, '番外'), isNull);
+      expect(ChapterCache.has(aid, 'i1'), isTrue);
+      expect(ChapterCache.has(aid, 'i2'), isTrue);
+    });
+
+    test('更新插图和恢复自动封面时保留手动下载内容，普通临时缓存仍会刷新', () async {
+      for (final aid in ['downloaded', 'temporary']) {
+        await Volumes.saveCatalogue(aid, [vol('一', ['a'])]);
+        await Volumes.setCover(aid, '一', 'old');
+        if (aid == 'downloaded') await ChapterCache.setMeta(aid, '书', 2, '', 'a');
+        await cache(aid, 'i');
+        await Volumes.saveCatalogue(aid, [vol('一', ['a', 'i'])]);
+        expect(Volumes.cover(aid, '一'), isNull);
+        expect(ChapterCache.has(aid, 'i'), aid == 'downloaded');
+
+        await cache(aid, 'i');
+        await Volumes.setCover(aid, '一', 'manual', picked: true);
+        await Volumes.resetCover(aid, '一');
+        expect(Volumes.isManualCover(aid, '一'), isFalse);
+        expect(ChapterCache.has(aid, 'i'), aid == 'downloaded');
+      }
+    });
   });
 
   test('Volumes 内存只读缓存按 Hive 引用复用，写入或外部直接写 Box 后自动失效；ReadState.readView 零拷贝只读', () async {
