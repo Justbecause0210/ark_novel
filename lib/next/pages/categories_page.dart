@@ -13,38 +13,82 @@ import '../text.dart';
 /// 选分类（可多选，一个都不选就是"默认"）。取消返回 null。
 Future<List<String>?> pickCategories(BuildContext context, List<LibCategory> cats, List<String> initial) {
   final chosen = {...initial};
+  const defaultName = '默认（不分类）';
+
+  // AlertDialog 要求内容能提供固有宽度。长列表只测一次各行文字，另留出复选框的 40 像素，不必挂载所有行。
+  double pickerWidth(BuildContext context) {
+    final labels = [hz(context, defaultName), for (final c in cats) hz(context, c.name)];
+    final style = ListTileTheme.of(context).titleTextStyle ?? Theme.of(context).textTheme.bodyLarge;
+    final labelWidth = TextPainter.computeMaxIntrinsicWidth(
+      text: TextSpan(text: labels.join('\n'), style: MediaQuery.boldTextOf(context) ? style?.copyWith(fontWeight: FontWeight.bold) : style),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.maybeLocaleOf(context),
+    );
+    return labelWidth + 40;
+  }
+
+  Widget options(StateSetter setState, double? width) {
+    Widget tile(LibCategory? c, {ValueChanged<bool>? onFocusChange}) => CheckboxListTile(
+      contentPadding: EdgeInsets.zero,
+      title: c == null ? const Text(defaultName) : Text(c.name),
+      value: c == null ? chosen.isEmpty : chosen.contains(c.id),
+      onChanged: c == null ? (_) => setState(chosen.clear) : (v) => setState(() => v! ? chosen.add(c.id) : chosen.remove(c.id)),
+      onFocusChange: onFocusChange,
+    );
+
+    if (width == null) {
+      return SingleChildScrollView(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [tile(null), for (final c in cats) tile(c)]),
+      );
+    }
+
+    // 首尾始终参与 Tab 和 Shift+Tab 遍历。反向跳到末项时，等中间换行的分类排版后再校正一次位置。
+    Widget edge(LibCategory? c) => SliverToBoxAdapter(
+      child: Builder(
+        builder: (context) => tile(
+          c,
+          onFocusChange: (focused) async {
+            if (!focused) return;
+            final node = FocusManager.instance.primaryFocus;
+            await Scrollable.ensureVisible(context, alignment: c == null ? 0 : 1);
+            if (c == null) return;
+            await WidgetsBinding.instance.endOfFrame;
+            if (context.mounted && node?.hasPrimaryFocus == true) await Scrollable.ensureVisible(context, alignment: 1);
+          },
+        ),
+      ),
+    );
+
+    return SizedBox(
+      width: width,
+      child: FocusTraversalGroup(
+        child: CustomScrollView(
+          shrinkWrap: true,
+          slivers: [
+            edge(null),
+            SliverList.builder(itemCount: cats.length - 1, itemBuilder: (_, i) => tile(cats[i])),
+            edge(cats.last),
+          ],
+        ),
+      ),
+    );
+  }
+
   return showDialog<List<String>>(
     context: context,
-    builder: (context) => StatefulBuilder(
-      builder: (context, setState) => AlertDialog(
+    builder: (context) {
+      // 短列表通常连同视口缓存就能放下，沿用原来的内容自适应布局。
+      final width = cats.length >= 24 ? pickerWidth(context) : null;
+      return AlertDialog(
         title: const Text('选择分类'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // 一个分类都不选就是放在"默认"；勾它会清掉其他分类
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('默认（不分类）'),
-                value: chosen.isEmpty,
-                onChanged: (v) => setState(chosen.clear),
-              ),
-              for (final c in cats)
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(c.name),
-                  value: chosen.contains(c.id),
-                  onChanged: (v) => setState(() => v! ? chosen.add(c.id) : chosen.remove(c.id)),
-                ),
-            ],
-          ),
-        ),
+        content: StatefulBuilder(builder: (_, setState) => options(setState, width)),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.pop(context, [for (final c in cats) if (chosen.contains(c.id)) c.id]), child: const Text('确定')),
         ],
-      ),
-    ),
+      );
+    },
   );
 }
 
