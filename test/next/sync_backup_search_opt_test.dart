@@ -747,6 +747,34 @@ void main() {
       }
     });
 
+    test('删除曾经共存的相邻正文书签只影响原位，重放和转发后仍保留另一枚', () async {
+      final rows = [_mark(132, 3), _mark(170, 2)];
+      await Sync.merge(_peer({'bookmarks': rows}));
+      await Bookmarks.remove(Bookmarks.all().firstWhere((b) => b.offset == 132));
+      final tomb = Sync.snapshot()['tomb'];
+      await Sync.merge(_peer());
+      expect(Bookmarks.all().single.offset, 170);
+      await Sync.merge(_peer({'bookmarks': rows}));
+      expect(Bookmarks.all().single.offset, 170);
+
+      await box.putAll({'sync:tomb': {}, 'bookmarks': rows});
+      await Sync.merge(_peer({'tomb': tomb}));
+      expect(Bookmarks.all().single.offset, 170);
+      expect(Sync.isDeleted('b:a:c:170', 2), isFalse);
+      expect(await Bookmarks.toggle('a', '书', 'c', '章', 170, '正文'), isFalse);
+      expect(Bookmarks.all(), isEmpty);
+    });
+
+    test('时钟落后时在附近重新添加正文书签，版本超过所有适用的删除记录', () async {
+      final future = _now + 60000;
+      await Sync.merge(_peer({'tomb': {'b:a:c:100': future, 'b:a:c:150': future + 1, 'b:a:c:151': future + 2}}));
+      expect(await Bookmarks.toggle('a', '书', 'c', '章', 110, '正文', textLength: 500), isTrue);
+      await Sync.merge(_peer());
+      final restored = Bookmarks.all().single;
+      expect(restored.offset, 110);
+      expect(restored.time.millisecondsSinceEpoch, future + 2);
+    });
+
     test('书签同步保留相邻插图和章末文字，旧快照只带普通墓碑时也能精确删除', () async {
       final at = _now;
       final rows = [_mark(99, at - 2), {..._mark(101, at - 2), 'excerpt': '插图 1'}, {..._mark(102, at - 2), 'excerpt': '插图 2'}];

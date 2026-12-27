@@ -30,6 +30,27 @@ void main() {
     expect(HighlightStore.byId(entry.id), isNull);
   });
 
+  test('删除来自快时钟的划线后，重放旧快照不会恢复它', () async {
+    final future = DateTime.now().millisecondsSinceEpoch + 60000;
+    final h = HighlightEntry(id: 'h', aid: 'a', cid: 'c', chapter: '章', start: 2, end: 3, quote: '字', at: future);
+    final peer = {'v': 1, 'device': 'other', 'highlights': [h.toMap()]};
+    await SyncMerge.merge(peer, deviceId: 'mine');
+    expect(HighlightStore.byId('h'), isNotNull);
+    await HighlightStore.remove('h');
+    await SyncMerge.merge(peer, deviceId: 'mine');
+    expect(HighlightStore.byId('h'), isNull);
+  });
+
+  test('时钟落后时编辑同步来的划线，编辑版本能被另一端接收', () async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final h = HighlightEntry(id: 'h', aid: 'a', cid: 'c', chapter: '章', start: 2, end: 3, quote: '字', at: now + 60000);
+    await HighlightStore.upsert(h);
+    final edited = await HighlightStore.upsert(h.copyWith(note: '新笔记', at: now));
+    await Hive.box('session').put('highlights', [h.toMap()]);
+    await SyncMerge.merge({'v': 1, 'device': 'other', 'highlights': [edited.toMap()]}, deviceId: 'mine');
+    expect(HighlightStore.byId('h')?.note, '新笔记');
+  });
+
   test('HighlightStore CRUD, ordering, tombstone, and Markdown export', () async {
     final h1 = await HighlightStore.add(
       aid: '100',

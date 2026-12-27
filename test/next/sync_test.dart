@@ -166,6 +166,21 @@ void main() {
     expect(box.get('notes:1'), {'r1': '本机备注', 'r2': '新备注'});
   });
 
+  test('收到时钟超前的进度后继续阅读，内存和落盘都保留本机最近一次翻页', () async {
+    final future = DateTime.now().millisecondsSinceEpoch + 60000;
+    final older = remote(extra: {'progress': {'a': ['old', 0, future]}});
+    await Sync.merge(older);
+    addTearDown(ReadingProgress.flush);
+    await ReadingProgress.save('a', 'new', 42);
+    expect(ReadingProgress.of('a')?.cid, 'new');
+    final first = ReadingProgress.lastRead('a');
+    expect(first, greaterThan(future));
+    await ReadingProgress.save('a', 'new', 72);
+    await ReadingProgress.flush();
+    await Sync.merge(older);
+    expect(box.get('progress:a'), ['new', 72, greaterThan(first)]);
+  });
+
   test('进度防抖到期前收到较新的远端进度，未读取也不会覆盖远端', () async {
     await ReadingProgress.save('1', 'old', 1);
     final t = DateTime.now().millisecondsSinceEpoch + 1000;

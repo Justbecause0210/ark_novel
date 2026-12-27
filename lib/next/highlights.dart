@@ -3,6 +3,7 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import 'hant.dart';
 import 'sync_merge.dart';
+import 'sync_validation.dart';
 
 /// 自由划线配色（暖黄、青绿、晴蓝、樱粉、暮紫）。
 const kHighlightColors = <int>[
@@ -242,6 +243,7 @@ class HighlightStore {
     final list = List<HighlightEntry>.of(_cachedRawOrder);
     final idx = list.indexWhere((e) => e.id == entry.id);
     if (idx >= 0) {
+      entry = entry.copyWith(at: nextSyncTime(entry.at, list[idx].at));
       list[idx] = entry;
     } else {
       list.insert(0, entry);
@@ -284,11 +286,11 @@ class HighlightStore {
   /// 删除划线并写入同步墓碑 `hl:$id`。
   static Future<void> remove(String id) async {
     _ensureCache();
-    final list = List<HighlightEntry>.of(_cachedRawOrder);
-    final before = list.length;
-    list.removeWhere((e) => e.id == id);
-    if (list.length == before) return;
-    await SyncMerge.writeWithTombstones(['hl:$id'], {'highlights': [for (final e in list) e.toMap()]});
+    final removed = _cachedById[id];
+    if (removed == null) return;
+    final key = 'hl:$id';
+    final remaining = [for (final e in _cachedRawOrder) if (e.id != id) e.toMap()];
+    await SyncMerge.writeWithTombstones([key], {'highlights': remaining}, minimumTimes: {key: removed.at});
     _invalidateCache();
     changes.value++;
   }

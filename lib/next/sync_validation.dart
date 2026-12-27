@@ -9,6 +9,12 @@ bool validRule(Object? v) => v is Map && v['p'] is String && v['r'] is String &&
 
 bool validMillis(Object? v) => v is int && v >= -8640000000000000 && v <= 8640000000000000;
 
+/// 本机时钟落后时也让新操作排在已见版本之后，不越过 DateTime 的上限。
+int nextSyncTime(int now, int previous) {
+  if (now > previous) return now;
+  return previous >= 8640000000000000 ? 8640000000000000 : previous + 1;
+}
+
 bool validHistory(Object? v) => v is Map && const ['aid', 'cid', 'title', 'img', 'chapter'].every((k) => v[k] is String) && validMillis(v['time']);
 
 bool validUpdate(Object? v) => validHistory(v);
