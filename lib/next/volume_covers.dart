@@ -12,6 +12,7 @@ import 'cover_trim.dart';
 import 'data.dart';
 import 'image_cache.dart';
 import 'library.dart';
+import 'sync_validation.dart';
 import 'unlock.dart';
 import 'volumes.dart';
 
@@ -99,12 +100,17 @@ class VolumeCoverQueue {
     _tempQueue.clear();
     _bgmFailed.clear();
     _failedUrls.clear();
+    // 沿用 Volumes.of 的校验，只读首个有效卷，避免整架扫描时复制所有章节并挤掉常用卷缓存。
+    late final box = Hive.box('session');
     for (final aid in aids) {
-      final v = Volumes.of(aid).firstOrNull;
-      if (v != null && Volumes.cover(aid, v.title) == null) {
-        _addBounded(_officialTried, (aid, v.title, v.illus));
-        if (!_bg.contains((aid, v.title)) && !_queue.contains((aid, v.title))) _bg.add((aid, v.title));
-      }
+      final first = validRows(box.get('vols:$aid'), validVolume).firstOrNull;
+      if (first == null) continue;
+      final title = first['t'] as String;
+      final covers = box.get('vcover2:$aid') as Map?;
+      if (covers?[title] != null) continue; // 空串也表示已经尝试过。
+      _addBounded(_officialTried, (aid, title, first['i'] as String?));
+      final key = (aid, title);
+      if (!_queue.contains(key)) _bg.add(key);
     }
     if (hadFailed) Volumes.changes.value++;
     return Future.microtask(_pump);
