@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.14.2](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.1...ark_novel-v1.14.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* 同步时保留相邻书签和删除后重新添加的书签 ([38e1d0c](https://github.com/chenshi221/ark_novel/commit/38e1d0c702eb4b8e2ec98b97d05b5328b206bbdf))
+* 本机时钟落后时仍保存最新阅读进度 ([60d32f5](https://github.com/chenshi221/ark_novel/commit/60d32f57b935869030d65339c2a55495e7d6df23))
+* 防止快时钟设备的旧快照恢复已删除或覆盖已编辑的划线 ([693e978](https://github.com/chenshi221/ark_novel/commit/693e97885151360be1953a531f61567ede64dcfc))
+
 ## [1.14.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.0...ark_novel-v1.14.1) (2026-12-27)
 
 
