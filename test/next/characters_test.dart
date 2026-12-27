@@ -318,6 +318,73 @@ void main() {
       expect(out[5], containsAll(['艾莉丝', '格雷拉特']));
     });
 
+    group('批量推导人物称呼', () {
+      ({String name, String originalName, String spacedName, String role, List<String> aliases}) entry(
+        String name, {
+        String role = CharacterRole.support,
+        List<String> aliases = const [],
+      }) => (name: name, originalName: '', spacedName: '', role: role, aliases: aliases);
+
+      test('亲属称谓参与各长度姓氏的冲突判断，与词条顺序无关', () {
+        final batch = [
+          entry('　小佐内（母） '),
+          entry('小佐直树'),
+          entry('小佐内由纪'),
+          entry(' 堂岛母 ', role: CharacterRole.main),
+          entry('堂岛健吾', role: CharacterRole.main),
+          entry('阿尔·赛斯'),
+          entry('阿尔 和真'),
+          entry('格雷拉特夫人'),
+          entry('艾莉丝·格雷拉特'),
+        ];
+        final expected = [
+          <String>[],
+          ['直树'],
+          ['由纪'],
+          <String>[],
+          ['健吾'],
+          ['赛斯', '阿尔'],
+          ['和真'],
+          <String>[],
+          ['艾莉丝'],
+        ];
+        expect(BookCharacter.deriveCallNamesForBatch(batch), expected);
+        expect(BookCharacter.deriveCallNamesForBatch(batch.reversed.toList()), expected.reversed.toList());
+      });
+
+      test('共享名字只归唯一主角，保留原别名顺序且不派生他人全名', () {
+        final batch = [
+          entry('温水和彦', role: CharacterRole.main, aliases: [' 小温 ', '温水 和彦', '温水', '小温']),
+          entry('堂岛和彦'),
+          entry('雪之下雪乃', role: CharacterRole.main, aliases: ['阿雪']),
+          entry('　雪之下 '),
+          entry(' 雪乃 ', role: CharacterRole.setting),
+        ];
+        expect(BookCharacter.deriveCallNamesForBatch(batch), [
+          ['小温', '温水', '和彦'],
+          ['堂岛'],
+          ['阿雪'],
+          <String>[],
+          <String>[],
+        ]);
+      });
+
+      test('同名词条分别计数，同一词条的姓氏只计一次', () {
+        final batch = [
+          entry('堂岛健吾'),
+          entry('堂岛健吾', role: CharacterRole.main),
+          entry('小佐内由纪', role: CharacterRole.main),
+          entry(' 小佐内由纪 ', role: CharacterRole.main),
+        ];
+        expect(BookCharacter.deriveCallNamesForBatch(batch), [
+          <String>[],
+          ['堂岛', '健吾'],
+          <String>[],
+          <String>[],
+        ]);
+      });
+    });
+
     test('批量分层高亮、整理已有别名与批量删除', () async {
       const aid = '2505';
       final imported = await BookCharacters.importMany(

@@ -301,59 +301,47 @@ class BookCharacter {
       for (final item in batch) splitChineseName(item.name, spacedOrig: item.spacedName, originalName: item.originalName),
     ];
 
-    // 统计每个候选称呼在全书中被哪些角色提名
-    final famOwners = <String, List<int>>{};
-    final givOwners = <String, List<int>>{};
+    // 姓和名分开统计。共享称呼能否归属当前词条，只取决于总人数和主角人数。
+    final familyOwners = <String, ({int total, int mains})>{};
+    final givenOwners = <String, ({int total, int mains})>{};
+    void countOwner(Map<String, ({int total, int mains})> owners, String? term, String role) {
+      if (term == null) return;
+      final previous = owners[term] ?? (total: 0, mains: 0);
+      owners[term] = (total: previous.total + 1, mains: previous.mains + (role == CharacterRole.main ? 1 : 0));
+    }
+
     for (var i = 0; i < batch.length; i++) {
-      final sp = splits[i];
-      if (sp.family != null) famOwners.putIfAbsent(sp.family!, () => []).add(i);
-      if (sp.given != null) givOwners.putIfAbsent(sp.given!, () => []).add(i);
-      // 同时识别像「小佐内母」这种以另一角色姓氏开头的称谓，防止它误抢姓氏
-      final trimmedName = batch[i].name.trim();
-      for (final fam in famOwners.keys.toList()) {
-        if (trimmedName.startsWith(fam) && trimmedName != fam && !famOwners[fam]!.contains(i)) {
-          famOwners[fam]!.add(i);
-        }
+      countOwner(familyOwners, splits[i].family, batch[i].role);
+      countOwner(givenOwners, splits[i].given, batch[i].role);
+    }
+
+    // 收齐候选姓氏后，按实际出现的长度查找「堂岛母」等称谓的前缀。已拆出的本姓只计一次。
+    final familyLengths = {for (final family in familyOwners.keys) family.length}.toList()..sort();
+    for (var i = 0; i < batch.length; i++) {
+      final name = batch[i].name.trim();
+      final family = splits[i].family;
+      for (final length in familyLengths) {
+        if (length >= name.length) break;
+        final prefix = name.substring(0, length);
+        if (prefix != family && familyOwners.containsKey(prefix)) countOwner(familyOwners, prefix, batch[i].role);
       }
     }
-    // 再补扫一遍确保顺序无关
+
+    final result = <List<String>>[];
     for (var i = 0; i < batch.length; i++) {
-      final trimmedName = batch[i].name.trim();
-      for (final entry in famOwners.entries) {
-        if (trimmedName.startsWith(entry.key) && trimmedName != entry.key && !entry.value.contains(i)) {
-          entry.value.add(i);
-        }
+      final item = batch[i];
+      final out = cleanAliases(item.aliases, name: item.name, originalName: item.originalName);
+      void tryAdd(String? term, Map<String, ({int total, int mains})> owners) {
+        if (term == null || fullNames.contains(term) || out.contains(term)) return;
+        final counts = owners[term]!;
+        if (counts.total == 1 || (counts.mains == 1 && item.role == CharacterRole.main)) out.add(term);
       }
+
+      tryAdd(splits[i].family, familyOwners);
+      tryAdd(splits[i].given, givenOwners);
+      result.add(out);
     }
-
-    bool canOwn(String term, int idx, Map<String, List<int>> ownersMap) {
-      if (fullNames.contains(term) && batch[idx].name.trim() != term) return false;
-      final owners = ownersMap[term] ?? const [];
-      if (owners.length <= 1) return true;
-      // 多人共享时：仅当恰好有一位主角占有该称呼，才只赋予这位主角
-      final mainOwners = [for (final o in owners) if (batch[o].role == CharacterRole.main) o];
-      return mainOwners.length == 1 && mainOwners.single == idx;
-    }
-
-    return [
-      for (var i = 0; i < batch.length; i++)
-        () {
-          final item = batch[i];
-          // 保留用户/Bangumi 原始非冗余别名；若别名里曾混入带空格日文名则顺便清理
-          final cleaned = cleanAliases(item.aliases, name: item.name, originalName: item.originalName);
-          final out = <String>[...cleaned];
-          final sp = splits[i];
-          void tryAdd(String? term, Map<String, List<int>> map) {
-            if (term == null || term.isEmpty || term == item.name.trim()) return;
-            if (!canOwn(term, i, map)) return;
-            if (!out.contains(term)) out.add(term);
-          }
-
-          tryAdd(sp.family, famOwners);
-          tryAdd(sp.given, givOwners);
-          return out;
-        }(),
-    ];
+    return result;
   }
 
   BookCharacter copyWith({
