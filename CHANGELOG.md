@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.5](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.4...ark_novel-v1.14.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* 加快多插图章节的正文解析 ([db30d03](https://github.com/chenshi221/ark_novel/commit/db30d033ff7e9df8458ac771083a2c2114cef124))
+
 ## [1.14.4](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.3...ark_novel-v1.14.4) (2026-12-27)
 
 
