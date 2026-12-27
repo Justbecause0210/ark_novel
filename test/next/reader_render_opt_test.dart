@@ -89,6 +89,7 @@ Widget _scroll(Chapter chapter, ReaderNav nav, {
   int start = 0,
   List<int>? reports,
   SpanOf? span,
+  bool selectable = false,
   bool Function()? hasSelection,
   VoidCallback? onEnd,
   ValueNotifier<(int, int)?>? highlight,
@@ -99,7 +100,7 @@ Widget _scroll(Chapter chapter, ReaderNav nav, {
     chapter: chapter, nav: nav, style: _style, margin: 22, marginV: 8, paragraphSpacing: 4, title: title, highlight: highlight,
     spanOf: span ?? (a, b) => TextSpan(text: chapter.text.substring(a, b), style: _style),
     startOffset: start, onOffset: reports?.add ?? (_) {}, onEnd: onEnd ?? () {}, onNext: () {}, onTapZone: () {},
-    onMark: (_) {}, hasSelection: hasSelection ?? () => false, wrap: (w) => w,
+    onMark: (_) {}, hasSelection: hasSelection ?? () => false, wrap: (w) => selectable ? SelectionArea(child: w) : w,
   ))),
 );
 
@@ -544,6 +545,51 @@ void main() {
       }
     });
   }
+
+  for (final select in [false, true]) {
+    testWidgets('${select ? '长按选字' : '轻点正文'}后跳到远处，屏外保活段不影响顶部读位', (t) async {
+      _resize(t, const Size(360, 300));
+      final text = List.generate(240, (i) => '第$i段 hello').join('\n');
+      final chapter = Chapter(text: text, images: const [], marks: const []);
+      final nav = ReaderNav();
+      final reports = <int>[];
+      await t.pumpWidget(_scroll(chapter, nav, reports: reports, selectable: true, hasSelection: () => nav.selectionRange != null));
+      await t.pumpAndSettle();
+      final old = find.text('第4段 hello', findRichText: true);
+      final paragraph = t.renderObject<RenderParagraph>(old);
+      if (select) {
+        await t.longPress(old);
+      } else {
+        await t.tap(old);
+      }
+      await t.pumpAndSettle();
+      final selection = nav.selectionRange;
+      expect(selection, select ? isNotNull : isNull);
+      final preview = nav.previewOffset!(.75)!;
+      final start = text.lastIndexOf('\n', preview - 1) + 1;
+      final line = text.substring(start, text.indexOf('\n', start));
+      nav.toFraction!(.75);
+      await t.pumpAndSettle();
+      expect(paragraph.attached, isTrue);
+      expect(paragraph.localToGlobal(Offset.zero).dy.isFinite, isFalse);
+      expect(t.getTopLeft(find.text(line, findRichText: true)).dy, closeTo(t.getTopLeft(find.byType(CustomScrollView)).dy, 0.01));
+      expect(reports, [start]);
+      expect(nav.selectionRange, selection);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  testWidgets('段落坐标全部无效时，沿用最后一个已挂载段落的末尾', (t) async {
+    _resize(t, const Size(360, 300));
+    final chapter = Chapter(text: List.filled(60, '正文。').join('\n'), images: const [], marks: const []);
+    final nav = ReaderNav();
+    final reports = <int>[];
+    await t.pumpWidget(Transform(transform: Matrix4.zero(), child: _scroll(chapter, nav, reports: reports)));
+    await t.pumpAndSettle();
+    nav.toFraction!(1);
+    await t.pumpAndSettle();
+    expect(t.getTopLeft(find.text('正文。', findRichText: true).first).dy.isFinite, isFalse);
+    expect(reports, [chapter.text.length]);
+  });
 
   testWidgets('长章拖回章首只构建开头的正文，首帧落点与继续滚动的进度一致', (t) async {
     _resize(t, const Size(360, 300));
