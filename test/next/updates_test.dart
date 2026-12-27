@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:ark_novel/data/wenku8/wenku8_client.dart';
@@ -333,5 +334,103 @@ void main() {
 
     await c.read(updateProvider.notifier).refresh(force: true);
     expect(api.requested, ['target']);
+  });
+
+  test('筛选按需读取进度和已读章节，有进度时无需再靠已读判断是否开始', () async {
+    await _seedLibrary([(aid: '1', title: '书', done: false, cats: [])]);
+    var readVisits = 0, progressVisits = 0;
+    await Hive.box('session').putAll({
+      'read:1': UnmodifiableListView(['1'].map((cid) {
+        readVisits++;
+        return cid;
+      })),
+      'progress:1': UnmodifiableListView(['1', 0, 1].map((field) {
+        progressVisits++;
+        return field;
+      })),
+    });
+    // 忽略 Hive 序列化时的访问，在首次请求处中止，避免保存目录时核对已读。
+    readVisits = progressVisits = 0;
+    final api = _FakeApi((_, _) async => throw const Wenku8HttpException(429));
+    final c = ProviderContainer(overrides: [apiProvider.overrideWithValue(api)]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(updateProvider.notifier);
+
+    await ctrl.refresh();
+    expect((progressVisits, readVisits), (0, 0));
+    await AppPrefs.write(P.updSkipNotStarted, true);
+    await ctrl.refresh();
+    expect(progressVisits, greaterThan(0));
+    expect(readVisits, 0);
+    await AppPrefs.write(P.updSkipUnread, true);
+    await ctrl.refresh();
+    expect(readVisits, 0, reason: '还没有章数基准');
+    await UpdateStore.saveBaseline({'1': 1});
+    await ctrl.refresh(only: {'1'});
+    expect(readVisits, greaterThan(0));
+    expect(api.requested, ['1', '1', '1', '1']);
+    expect(UpdateStore.lastCheck, 0);
+  });
+
+  test('首次检查中断后按分类续查，指定范围跳过分类和续查限制，仍按书架顺序过滤完结书', () async {
+    await _seedLibrary([
+      (aid: '5', title: '已查', done: false, cats: ['a']),
+      (aid: '4', title: '同时命中排除', done: false, cats: ['a', 'b']),
+      (aid: '3', title: '未命中包含', done: false, cats: []),
+      (aid: '2', title: '完结', done: true, cats: ['a']),
+      (aid: '1', title: '待查', done: false, cats: ['a']),
+    ]);
+    await AppPrefs.write(P.updInclude, ['a']);
+    await AppPrefs.write(P.updExclude, ['b']);
+    await AppPrefs.write(P.updSkipDone, true);
+    final api = _FakeApi((aid, _) async {
+      if (aid == '1') throw const Wenku8HttpException(429);
+      return _cat(1);
+    });
+    final c = ProviderContainer(overrides: [apiProvider.overrideWithValue(api)]);
+    addTearDown(c.dispose);
+    final ctrl = c.read(updateProvider.notifier);
+    await ctrl.refresh();
+    expect(api.requested, ['5', '1']);
+    expect((c.read(updateProvider).done, c.read(updateProvider).total), (1, 2));
+    expect(UpdateStore.lastCheck, 0);
+    api.requested.clear();
+    await ctrl.refresh();
+    expect(api.requested, ['1']);
+    expect((c.read(updateProvider).done, c.read(updateProvider).total), (0, 1));
+    api.requested.clear();
+    await ctrl.refresh(only: {'2', '3', '4', '5'});
+    expect(api.requested, ['5', '4', '3']);
+    expect((c.read(updateProvider).done, c.read(updateProvider).total), (3, 3));
+    expect(c.read(updateProvider).error, isNull);
+  });
+
+  test('跳过未读按正文章号判断，无目录按去重后的已读数判断，无基准仍可按阅读进度筛选', () async {
+    await _seedLibrary([
+      for (final aid in ['text', 'stale', 'full', 'duplicate', 'progress', 'new']) (aid: aid, title: aid, done: false, cats: []),
+    ]);
+    await Hive.box('session').putAll({
+      'updates:check': 1,
+      'updates:known': {'text': 3, 'stale': 3, 'full': 2, 'duplicate': 2, 'progress': 0},
+      for (final aid in ['text', 'stale'])
+        'vols:$aid': [
+          {'t': '第一卷', 'c': ['1', '2'], 'i': '1'},
+          {'t': '第二卷', 'c': ['3']},
+        ],
+      'read:text': ['2', '3'],
+      'read:stale': ['1', '2', 'old'],
+      'read:full': ['1', '2'],
+      'read:duplicate': ['1', '1'],
+      'progress:progress': ['1', 5, 1],
+    });
+    await AppPrefs.write(P.updSkipNotStarted, true);
+    await AppPrefs.write(P.updSkipUnread, true);
+    final api = _FakeApi((_, _) async => _cat(3));
+    final c = ProviderContainer(overrides: [apiProvider.overrideWithValue(api)]);
+    addTearDown(c.dispose);
+    await c.read(updateProvider.notifier).refresh();
+    expect(api.requested, ['text', 'full', 'progress']);
+    final result = c.read(updateProvider);
+    expect((result.done, result.total, result.error), (3, 3, null));
   });
 }
