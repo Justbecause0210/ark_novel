@@ -1,7 +1,7 @@
 import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ark_novel/next/reader/paginator.dart';
-import 'package:ark_novel/next/reader/reader_body.dart' show readerStrut;
+import 'package:ark_novel/next/reader/reader_body.dart' show Chapter, PagedBody, readerStrut;
 import 'package:ark_novel/next/reader/reader_page.dart' show formatChapter, halfWidth;
 
 void main() {
@@ -237,6 +237,58 @@ void main() {
       final expected = referencePaginateParagraphs(c.text, c.style, c.size, strut: strut, firstTop: c.firstTop, paragraphSpacing: c.spacing);
       expect(actual, equals(expected), reason: '样本不一致：${c.name}');
     }
+  });
+
+  test('同宽增减高度时跨页段仍逐行断页，改变版式和章节后与直接排版逐项一致', () {
+    PaginateCache.clear();
+    addTearDown(PaginateCache.clear);
+    final body = '　　短句\n\n　　长段：${'灯火与山谷，' * 11}\n　　مرحبا 😀 abc\n' * 5;
+    final chapter = Chapter(text: body, images: const [], marks: const []);
+    void check(Chapter c, {TextStyle font = style, double width = 220, double gap = 8, int indent = 2, StrutStyle? strut,
+        TextAlign align = TextAlign.justify, TextDirection direction = TextDirection.ltr}) {
+      for (final (height, head) in [(145.0, 35.0), (241.25, 0.0), (41.0, 35.0), (145.0, 10.0)]) {
+        final box = Size(width, height);
+        final actual = PaginateCache.paginateCached(text: c.text, chapter: c, style: font, size: box, title: '同名章', firstTop: head,
+            strut: strut, paragraphSpacing: gap, indent: indent, textAlign: align, textDirection: direction);
+        final expected = paginate(c.text, font, box, firstTop: head, strut: strut ?? readerStrut(font),
+            paragraphSpacing: gap, indent: indent, textAlign: align, textDirection: direction);
+        expect(actual, expected);
+        expect(PaginateCache.peek(text: c.text, style: font, size: box, title: '同名章', firstTop: head,
+            strut: strut, paragraphSpacing: gap, indent: indent, textAlign: align, textDirection: direction), same(actual));
+      }
+    }
+
+    check(chapter);
+    check(chapter, strut: const StrutStyle(fontSize: 24, height: 2, forceStrutHeight: true));
+    check(chapter, width: 133.5);
+    check(chapter, font: style.copyWith(fontSize: 22));
+    check(chapter, font: style.copyWith(fontWeight: FontWeight.bold));
+    check(chapter, font: style.copyWith(letterSpacing: 1.5));
+    check(chapter, indent: 0);
+    check(chapter, gap: 3.1);
+    check(chapter, direction: TextDirection.rtl);
+    check(chapter, align: TextAlign.end);
+    check(Chapter(text: body.replaceAll('灯火与山谷，', '短。'), images: const [], marks: const []));
+  });
+
+  test('段落测量只保留三个版面，每版面有上限，内存告警后释放', () {
+    PaginateCache.clear();
+    addTearDown(PaginateCache.clear);
+    const paragraph = '　　超过单行宽度的段落。\n';
+    final chapter = Chapter(text: paragraph * 1025, images: const [], marks: const []);
+    for (final height in [240.0, 310.0]) {
+      final box = Size(100, height);
+      final pages = PaginateCache.paginateCached(text: chapter.text, chapter: chapter, style: style, size: box, title: '', paragraphSpacing: 8);
+      expect(pages, paginate(chapter.text, style, box, strut: readerStrut(style), paragraphSpacing: 8));
+      expect(PaginateCache.debugMeasuredParagraphs, 1024);
+    }
+    const small = Chapter(text: paragraph, images: [], marks: []);
+    for (final width in [100.0, 110.0, 120.0]) {
+      PaginateCache.paginateCached(text: small.text, chapter: small, style: style, size: Size(width, 240), title: '', paragraphSpacing: 8);
+    }
+    expect(PaginateCache.debugMeasuredParagraphs, 3);
+    PagedBody.clearPageCache();
+    expect(PaginateCache.debugMeasuredParagraphs, 0);
   });
 
   test('PaginateCache 共享 LRU 缓存（上限 12 章）与 headingHeightCached、clear', () {

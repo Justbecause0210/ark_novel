@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/painting.dart';
 
 import '../settings.dart';
@@ -11,6 +12,8 @@ export 'chapter_heading.dart' show headingHeight, headingStyle;
 const _chunkThreshold = 16000;
 const _chunkTarget = 6000;
 
+typedef _ParagraphBounds = ({double bottom, double end});
+
 /// 共享排版与章节标题高度 LRU 缓存：由 `PagedBody`、`ScrollBody` 与 `_bookmarkPage` 共同复用，
 /// 避免切章、打开书签或跨组件重复整章排版；键不强引用整章正文字符串。
 class PaginateCache {
@@ -18,10 +21,17 @@ class PaginateCache {
 
   static const int maxEntries = 12;
   static const int maxHeadingEntries = 32;
+  static const _maxParagraphsPerLayout = 1024;
 
   static final _pages = <Object, List<int>>{};
+  // 只保留当前章和前后章三个版面的数值边界。弱键生成的标识不持有章节或正文。
+  static final _chapterIds = Expando<Object>();
+  static final _paragraphs = <Object, Map<int, _ParagraphBounds>>{};
   // 标题自然高度按标题和版面缓存，正文首行高度仅按字体样式缓存，两者共用容量上限。
   static final _headings = <Object, double>{};
+
+  @visibleForTesting
+  static int get debugMeasuredParagraphs => _paragraphs.values.fold(0, (count, bounds) => count + bounds.length);
 
   static TextStyle normalizeStyle(TextStyle style) => style.copyWith(color: const Color(0xFF000000));
 
@@ -31,9 +41,10 @@ class PaginateCache {
     return Object.hash(text.hashCode, text.codeUnitAt(0), text.codeUnitAt(len >> 1), text.codeUnitAt(len - 1));
   }
 
-  static Object _pageKey({
+  static ({Object body, Object page}) _pageKey({
     required String text,
     required TextStyle layoutStyle,
+    required StrutStyle strut,
     required Size size,
     required String title,
     required double firstTop,
@@ -42,7 +53,10 @@ class PaginateCache {
     required TextDirection textDirection,
     required TextAlign textAlign,
     required int indent,
-  }) => (size, layoutStyle, paragraphSpacing, firstTop, text.length, _textFingerprint(text), title, textDirection, textAlign, indent, options);
+  }) => (
+    body: (size.width, layoutStyle, strut, paragraphSpacing, text.length, _textFingerprint(text), textDirection, textAlign, indent),
+    page: (size.height, firstTop, title, options),
+  );
 
   /// 缓存章节标题高度（LRU 上限 [maxHeadingEntries]）。
   static double headingHeightCached(String title, TextStyle body, double width, {TitleOptions options = defaultTitleOptions}) {
@@ -86,6 +100,7 @@ class PaginateCache {
     double? firstTop,
     TitleOptions options = defaultTitleOptions,
     double paragraphSpacing = 0,
+    StrutStyle? strut,
     TextDirection textDirection = TextDirection.ltr,
     TextAlign textAlign = TextAlign.start,
     int indent = 2,
@@ -97,6 +112,7 @@ class PaginateCache {
     final key = _pageKey(
       text: text,
       layoutStyle: layoutStyle,
+      strut: strut ?? StrutStyle.fromTextStyle(layoutStyle, forceStrutHeight: true),
       size: size,
       title: title,
       firstTop: head,
@@ -112,8 +128,10 @@ class PaginateCache {
   }
 
   /// 查询或计算并缓存整章分页结果（LRU 上限 [maxEntries] 章）。
+  /// 分页阅读传入不可变的 [chapter] 对象作为弱键（不能是字符串等基础类型），以便高度变化时复用段落测量。
   static List<int> paginateCached({
     required String text,
+    Object? chapter,
     required TextStyle style,
     required Size size,
     required String title,
@@ -127,10 +145,12 @@ class PaginateCache {
   }) {
     if (text.isEmpty || !size.isFinite || size.isEmpty) return const [0];
     final layoutStyle = normalizeStyle(style);
+    final effectiveStrut = strut ?? StrutStyle.fromTextStyle(layoutStyle, forceStrutHeight: true);
     final head = firstTop ?? pageHeadingHeight(title, layoutStyle, size, options);
     final key = _pageKey(
       text: text,
       layoutStyle: layoutStyle,
+      strut: effectiveStrut,
       size: size,
       title: title,
       firstTop: head,
@@ -142,18 +162,28 @@ class PaginateCache {
     );
     final hit = _pages.remove(key);
     if (hit != null) return _pages[key] = hit;
-    final effectiveStrut = strut ?? StrutStyle.fromTextStyle(layoutStyle, forceStrutHeight: true);
-    final starts = List<int>.unmodifiable(
-      paginate(text, layoutStyle, size,
-          textAlign: textAlign, indent: indent, textDirection: textDirection, strut: effectiveStrut, firstTop: head, paragraphSpacing: paragraphSpacing),
-    );
+    final List<int> starts;
+    if (chapter != null && paragraphSpacing > 0) {
+      final id = _chapterIds[chapter] ??= Object();
+      final layout = (id, key.body);
+      final bounds = _paragraphs.remove(layout) ?? <int, _ParagraphBounds>{};
+      if (_paragraphs.length >= 3) _paragraphs.remove(_paragraphs.keys.first);
+      _paragraphs[layout] = bounds;
+      starts = _paginateParagraphs(text, layoutStyle, size, textAlign: textAlign, indent: indent, textDirection: textDirection,
+          strut: effectiveStrut, firstTop: head, paragraphSpacing: paragraphSpacing, bounds: bounds);
+    } else {
+      starts = paginate(text, layoutStyle, size,
+          textAlign: textAlign, indent: indent, textDirection: textDirection, strut: effectiveStrut, firstTop: head, paragraphSpacing: paragraphSpacing);
+    }
     if (_pages.length >= maxEntries) _pages.remove(_pages.keys.first);
-    return _pages[key] = starts;
+    return _pages[key] = List<int>.unmodifiable(starts);
   }
 
   static void clear() {
     _pages.clear();
+    _paragraphs.clear();
     _headings.clear();
+    _standInSpacing.clear();
   }
 }
 
@@ -334,6 +364,7 @@ List<int> _paginateParagraphs(
   StrutStyle? strut,
   required double firstTop,
   required double paragraphSpacing,
+  Map<int, _ParagraphBounds>? bounds,
 }) {
   final starts = <int>[0];
   var pageTop = -firstTop;
@@ -371,7 +402,11 @@ List<int> _paginateParagraphs(
     final nl = text.indexOf('\n', pStart);
     final pEnd = nl < 0 ? len : nl;
 
-    if (singleTop != null && singleBottom != null && _canSkipSingleLineLayout(text, pStart, pEnd, maxCharAdvance, size.width)) {
+    // 只有所有行都放得下才跳过测量。跨页段仍用 TextPainter 逐行定位，保留真实字符偏移。
+    final previous = bounds?[pStart];
+    if (previous != null && previous.bottom - pageTop <= size.height) {
+      yOffset = previous.end;
+    } else if (singleTop != null && singleBottom != null && _canSkipSingleLineLayout(text, pStart, pEnd, maxCharAdvance, size.width)) {
       final top = yOffset + singleTop;
       final bottom = yOffset + singleBottom;
       if (bottom - pageTop > size.height && top > pageTop && pStart > starts.last) {
@@ -388,10 +423,12 @@ List<int> _paginateParagraphs(
         strutStyle: strut,
       )..layout(maxWidth: size.width);
       final lines = painter.computeLineMetrics();
+      var maxBottom = double.negativeInfinity;
       for (var i = 0; i < lines.length; i++) {
         final line = lines[i];
         final top = yOffset + line.baseline - line.ascent;
         final bottom = yOffset + line.baseline + line.descent;
+        if (bottom > maxBottom) maxBottom = bottom;
         if (bottom - pageTop > size.height && top > pageTop) {
           final localOffset = para.isEmpty ? 0 : painter.getPositionForOffset(Offset(0, (line.baseline - line.ascent) + line.height / 2)).offset;
           final offset = pStart + localOffset;
@@ -407,6 +444,10 @@ List<int> _paginateParagraphs(
         yOffset += painter.height;
       }
       painter.dispose();
+      // 断页比较与段尾累加的浮点运算顺序不同，分别保留原值。超出上限的段落照常排版。
+      if (bounds != null && previous == null && bounds.length < PaginateCache._maxParagraphsPerLayout) {
+        bounds[pStart] = (bottom: maxBottom, end: yOffset);
+      }
     }
 
     if (nl < 0) break;
