@@ -757,9 +757,9 @@ class SyncMerge {
         catById['${c['id']}'] = idx;
         catByName.putIfAbsent('${c['name']}', () => idx);
       }
-      for (final r in _maps(remote['cats'])) {
-        final rId = '${r['id']}';
-        final rName = '${r['name']}';
+      for (final r in validRows(remote['cats'], validShelfCategory)) {
+        final rId = r['id'] as String;
+        final rName = r['name'] as String;
         final rTs = ts(r);
         if (dead('cat:$rId', rTs)) continue;
         final byId = catById[rId];
@@ -809,8 +809,8 @@ class SyncMerge {
         (dead('lib:$aid', (b['added'] as int?) ?? 0) ? gone : localBooks)[aid] = b;
       }
       for (final e in ((remote['books'] as Map?) ?? const {}).entries) {
-        final aid = '${e.key}';
-        if (e.value is! Map) continue;
+        final aid = e.key;
+        if (aid is! String || !validShelfBook(aid, e.value)) continue;
         // 1.6.0 导入的本地书（书号 local:）在别的设备上也打不开，旧版本设备同步过来的不再加进书架
         if (_isLocalBook(aid)) continue;
         final r = Map<String, dynamic>.from(e.value as Map);

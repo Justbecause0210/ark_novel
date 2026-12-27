@@ -19,6 +19,19 @@ bool validHistory(Object? v) => v is Map && const ['aid', 'cid', 'title', 'img',
 
 bool validUpdate(Object? v) => validHistory(v);
 
+/// 旧快照可省略书号和可选字段。网站操作编号属于当前账号，导入时单独忽略。
+bool validShelfBook(String aid, Object? v) {
+  if (aid.isEmpty || v is! Map || (v['aid'] != null && v['aid'] != aid)) return false;
+  final cats = v['cats'];
+  return const ['title', 'img', 'name'].every((k) => v[k] == null || v[k] is String) &&
+      const ['added', 'ts'].every((k) => v[k] == null || validMillis(v[k])) &&
+      (v['done'] == null || v['done'] is bool) &&
+      (cats == null || cats is List && cats.every((c) => c is String));
+}
+
+bool validShelfCategory(Object? v) =>
+    v is Map && v['id'] is String && (v['id'] as String).isNotEmpty && v['name'] is String && (v['ts'] == null || validMillis(v['ts']));
+
 /// 旧词条可省略书号和可选字段，名称、别名等不能把错误类型带进人物词典。
 bool validCharacter(Object? v, String aid) {
   if (v is! Map || v['id'] is! String || (v['id'] as String).isEmpty || v['name'] is! String || (v['name'] as String).trim().isEmpty) return false;

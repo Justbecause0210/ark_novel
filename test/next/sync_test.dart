@@ -273,6 +273,43 @@ void main() {
     expect(box.get('rules'), isEmpty);
   });
 
+  test('旧版已落盘的错误书名不阻止读取书架，合并正常快照时可以补回书名', () async {
+    await box.put('lib:books', {
+      '1': {'aid': '1', 'title': 42, 'bid': '222', 'name': '自定', 'ts': 100},
+      '2': {'aid': '2', 'title': '正常书', 'name': 42},
+    });
+    final first = LibBook.fromMap(LibraryStore.get('1')!);
+    expect(first.shown, '自定');
+    expect(LibBook.fromMap(LibraryStore.get('2')!).shown, '正常书');
+    expect(box.get('lib:books')['1']['title'], 42);
+    await Sync.merge(remote(extra: {'books': {'1': {'title': '原名'}}}));
+    final fixed = LibBook.fromMap(LibraryStore.get('1')!);
+    expect(fixed.title, '原名');
+    expect(fixed.name, '自定');
+    expect(fixed.bid, '222');
+  });
+
+  test('同步书架逐行隔离损坏字段，不污染本机书名和其他书的分类', () async {
+    await box.put('lib:books', {'1': const LibBook(aid: '1', title: '本机', img: '', name: '自定').toMap()});
+    await Sync.merge(remote(extra: {
+      'v': 3, 'at': DateTime.now().millisecondsSinceEpoch,
+      'books': {
+        '1': {'name': 123, 'ts': 200},
+        '2': {'title': 42},
+        '3': {'title': '正常书', 'cats': ['c'], 'bid': '333'},
+        '4': {'title': '错误时间', 'ts': 'bad'},
+        '5': {'title': '错误分类', 'cats': [5]},
+      },
+      'cats': [{'id': 'x', 'name': 1}, {'id': 'c', 'name': '正常分类'}],
+    }));
+    expect(LibraryStore.aids(), unorderedEquals(['1', '3']));
+    expect(LibBook.fromMap(LibraryStore.get('1')!).shown, '自定');
+    final book = LibBook.fromMap(LibraryStore.get('3')!);
+    expect(book.cats, ['c']);
+    expect(book.bid, isNull);
+    expect((box.get('lib:cats') as List).single['id'], 'c');
+  });
+
   test('对方删了的书：只看加入时间，删除之后改名、阅读都照样移出；删除之后读过的记下来提示，推到过网站的排队从网站移出', () async {
     final now = DateTime.now().millisecondsSinceEpoch;
     Map<String, Object?> book(String aid, {String? bid, int ts = 0}) => {'aid': aid, 'title': 't$aid', 'img': '', 'added': 100, 'cats': <String>[], 'bid': bid, 'done': false, 'name': null, 'ts': ts};

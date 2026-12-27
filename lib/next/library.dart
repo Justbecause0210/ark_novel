@@ -152,9 +152,15 @@ class LibraryStore {
     final base = _raw[aid] as Map?;
     if (base == null) return null;
     final patch = _box.get('$_patchPrefix$aid') as Map?;
-    if (patch != null && patch['base'] == base[_revisionField]) return patch['book'] as Map;
-    if (!base.containsKey(_revisionField)) return base;
-    return Map.of(base)..remove(_revisionField);
+    final book = patch != null && patch['base'] == base[_revisionField] ? patch['book'] as Map : base;
+    // 旧版导入可能已写入非字符串书名。只修正读出的副本，空标题可由正常快照补回。
+    final badTitle = book['title'] is! String;
+    final badName = book['name'] != null && book['name'] is! String;
+    if (!badTitle && !badName && !book.containsKey(_revisionField)) return book;
+    final row = Map.of(book)..remove(_revisionField);
+    if (badTitle) row['title'] = '';
+    if (badName) row.remove('name');
+    return row;
   }
 
   /// 备份和跨设备快照保持原有完整书架格式。热路径单书查询走 get。

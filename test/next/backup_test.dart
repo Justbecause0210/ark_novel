@@ -595,6 +595,27 @@ void main() {
     expect(reconcile(books, remote, {}, now: 200, firstImport: false, complete: true).keys, contains('9'));
   });
 
+  test('旧版 JSON 恢复逐条过滤损坏的书和分类，正常行仍可读', () async {
+    final box = await Hive.openBox('session');
+    final restored = await Backup.restore(jsonEncode({
+      'v': 2, 'device': 'legacy',
+      'extra': {
+        'lib:books': {
+          '1': {'aid': '1', 'title': 42},
+          '2': {'aid': '2', 'title': '正常书', 'cats': ['c']},
+          '3': {'aid': '3', 'title': '损坏分类', 'cats': [0]},
+          '4': {'aid': '5', 'title': '串号'},
+          '6': {'aid': '6', 'title': '时间错误', 'added': 'bad'},
+        },
+        'lib:cats': [{'id': 'b', 'name': 1}, {'id': 'c', 'name': '正常分类'}],
+      },
+    }));
+    expect(restored, 1);
+    expect(LibraryStore.aids(), ['2']);
+    expect(LibBook.fromMap(LibraryStore.get('2')!).cats, ['c']);
+    expect(box.get('lib:cats'), [{'id': 'c', 'name': '正常分类'}]);
+  });
+
   test('lib:shelves 属于本机私有键不进入备份，且 Backup.restore 正常合并旧版 JSON 备份', () async {
     final box = await Hive.openBox('session');
     await box.putAll({

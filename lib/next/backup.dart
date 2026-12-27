@@ -15,6 +15,7 @@ import 'bookmarks.dart';
 import 'chapter_list.dart';
 import 'files.dart';
 import 'highlights.dart';
+import 'legacy_cleanup.dart' show localImportPrefix;
 import 'library.dart';
 import 'meta_cache.dart';
 import 'stats.dart';
@@ -521,27 +522,32 @@ class Backup {
     } on StaleSnapshotException {
       // 太旧的快照不按同步规则合并，下面只补书架上还没有、也没删过的书
     }
-    final extra = (m['extra'] as Map?) ?? const {};
+    final extra = m['extra'];
+    if (extra is! Map) return 0;
     var books = 0;
     for (final e in extra.entries) {
       final k = e.key as String;
       if (!_wanted(k) || _isLocal(k) || !_validStoredValue(k, e.value)) continue;
       if (k == 'lib:books') {
+        if (e.value is! Map) continue;
         final mine = LibraryStore.snapshot();
         for (final b in (e.value as Map).entries) {
-          if (!mine.containsKey(b.key) && !Sync.isDeleted('lib:${b.key}', ((b.value as Map)['added'] as int?) ?? 0)) {
-            mine[b.key as String] = Map.of(b.value as Map)..remove('bid');
-            books++;
-          }
+          final aid = b.key as String;
+          if (mine.containsKey(aid) || aid.startsWith(localImportPrefix) || !validShelfBook(aid, b.value)) continue;
+          final row = b.value as Map;
+          if (Sync.isDeleted('lib:$aid', (row['added'] as int?) ?? 0)) continue;
+          // 与 ZIP 恢复一致，网站编号等当前账号下次对账时重新绑定。
+          mine[aid] = LibBook.fromMap({...row, 'aid': aid, 'title': row['title'] ?? '', 'bid': null}).toMap();
+          books++;
         }
-        await LibraryStore.putMerged({k: mine});
+        if (books > 0) await LibraryStore.putMerged({k: mine});
       } else if (k == 'lib:cats') {
         final mine = ((_box.get(k) as List?) ?? const []).cast<Map>().toList();
         final ids = mine.map((c) => c['id']).toSet();
         await _box.put(k, [
           ...mine,
-          for (final c in (e.value as List).cast<Map>())
-            if (!ids.contains(c['id']) && !Sync.isDeleted('cat:${c['id']}', (c['ts'] as int?) ?? 0)) c,
+          for (final c in validRows(e.value, validShelfCategory))
+            if (!Sync.isDeleted('cat:${c['id']}', (c['ts'] as int?) ?? 0) && ids.add(c['id'])) c,
         ]);
       } else if (!_box.containsKey(k)) {
         await _box.put(k, e.value);
