@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:ark_novel/models/cat_chapter.dart';
@@ -690,20 +691,90 @@ void main() {
       expect(third.length, 2);
     });
 
-    test('本地头像目录索引：ensureAvatarDirLoaded 扫描建索引，增删同步维护且不回退 existsSync', () async {
+    void mockAvatarDir(Future<String> Function(MethodCall) handler) {
       TestWidgetsFlutterBinding.ensureInitialized();
       BookCharacters.resetAvatarCacheForTest();
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-        const MethodChannel('plugins.flutter.io/path_provider'),
-        (_) async => tmp.path,
-      );
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, handler);
       addTearDown(() {
         BookCharacters.resetAvatarCacheForTest();
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-          const MethodChannel('plugins.flutter.io/path_provider'),
-          null,
-        );
+        messenger.setMockMethodCallHandler(channel, null);
       });
+    }
+
+    test('同步清理缺失的头像不重复遍历其他书的人物，存在的头像仍在删除前复查', () async {
+      mockAvatarDir((_) async => tmp.path);
+      final file = File('${tmp.path}/char_avatar/hero.png')..createSync(recursive: true);
+      final box = Hive.box('session');
+      const avatars = {'a': 'old/missing.png', 'b': r'C:\old\hero.png', 'c': 'missing2.png'};
+      var reads = 0;
+      final retained = UnmodifiableListView(Iterable.generate(1, (_) {
+        reads++;
+        return const BookCharacter(id: 'kept', aid: '2', name: '保留').toMap();
+      }));
+      await box.putAll({
+        'chars:1': [for (final e in avatars.entries) BookCharacter(id: e.key, aid: '1', name: '待清理', localAvatar: e.value).toMap()],
+        'chars:2': retained,
+      });
+      reads = 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await SyncMerge.merge({
+        'v': 3,
+        'device': 'peer',
+        'at': now,
+        'tomb': {for (final id in avatars.keys) 'ch:1:$id': now},
+      }, deviceId: 'local');
+      expect(reads, 2, reason: '合并时统一检查一次，只有 hero.png 需要在删除前再检查一次');
+      expect(BookCharacters.of('1'), isEmpty);
+      expect(file.existsSync(), isFalse);
+      expect(BookCharacters.localAvatarFileSync('hero.png'), isNull);
+    });
+
+    test('等待头像目录加载期间其他书新增了引用，清理时保留文件', () async {
+      final file = File('${tmp.path}/char_avatar/hero.png')..createSync(recursive: true);
+      mockAvatarDir((_) async {
+        await Hive.box('session').put('chars:2', [const BookCharacter(id: 'kept', aid: '2', name: '保留', localAvatar: r'C:\old\hero.png').toMap()]);
+        return tmp.path;
+      });
+      await BookCharacters.deleteLocalAvatar('old/hero.png');
+      expect(BookCharacters.localAvatarFileSync('hero.png'), isNotNull);
+      expect(file.existsSync(), isTrue);
+    });
+
+    test('连续清理时跳过缺失头像，下一张仍能看到等待期间写入的引用', () async {
+      mockAvatarDir((_) async => tmp.path);
+      final file = File('${tmp.path}/char_avatar/hero.png')..createSync(recursive: true);
+      await BookCharacters.ensureAvatarDirLoaded();
+      Future<void> cleanup() async {
+        await BookCharacters.deleteLocalAvatar('missing.png');
+        await BookCharacters.deleteLocalAvatar('hero.png');
+      }
+
+      final pending = cleanup();
+      // 目录已缓存，原先的目录查询和空删除各让出一次微任务。
+      await Future<void>.value();
+      await Future<void>.value();
+      await Hive.box('session').put('chars:2', [const BookCharacter(id: 'kept', aid: '2', name: '保留', localAvatar: 'hero.png').toMap()]);
+      await pending;
+      expect(file.existsSync(), isTrue);
+    });
+
+    test('首次获取头像目录失败时保留文件，再次清理时重试加载', () async {
+      final file = File('${tmp.path}/char_avatar/hero.png')..createSync(recursive: true);
+      var attempts = 0;
+      mockAvatarDir((_) async {
+        if (++attempts == 1) throw PlatformException(code: 'unavailable');
+        return tmp.path;
+      });
+      await BookCharacters.deleteLocalAvatar('hero.png');
+      expect(file.existsSync(), isTrue);
+      await BookCharacters.deleteLocalAvatar('hero.png');
+      expect(file.existsSync(), isFalse);
+    });
+
+    test('本地头像目录索引：ensureAvatarDirLoaded 扫描建索引，增删同步维护且不回退 existsSync', () async {
+      mockAvatarDir((_) async => tmp.path);
 
       final fileName = await BookCharacters.saveLocalAvatar('hero1', Uint8List.fromList([1, 2, 3, 4]));
       final resolved = BookCharacters.localAvatarFileSync(fileName);
