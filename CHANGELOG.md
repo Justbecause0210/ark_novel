@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.15](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.14...ark_novel-v1.14.15) (2026-12-27)
+
+
+### Bug Fixes
+
+* 修复书架分类滚动后键盘错选或清空的问题 ([bed80de](https://github.com/chenshi221/ark_novel/commit/bed80de3c45c62081e7231ff8f0c571d53bd7eca))
+
 ## [1.14.14](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.13...ark_novel-v1.14.14) (2026-12-27)
 
 
