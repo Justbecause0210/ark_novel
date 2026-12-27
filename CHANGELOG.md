@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.9](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.8...ark_novel-v1.14.9) (2026-12-27)
+
+
+### Bug Fixes
+
+* 让有效的 Bangumi 系列缓存免于等待其他书的网络请求 ([7b01619](https://github.com/chenshi221/ark_novel/commit/7b01619a8652021a7a09691b6840f5aa2f1abe32))
+
 ## [1.14.8](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.7...ark_novel-v1.14.8) (2026-12-27)
 
 
