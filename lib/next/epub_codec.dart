@@ -787,10 +787,19 @@ class TxtBuilder {
     try {
       final sink = tmpFile.openWrite(encoding: utf8);
       try {
-        sink.writeln(safeTitle);
-        if (safeAuthor.isNotEmpty) sink.writeln('作者：$safeAuthor');
+        // 合并短段，写满一批就等文件接收，避免大章在 IOSink 中排队堆积。
+        const batchSize = 16 * 1024;
+        final buf = StringBuffer()..writeln(safeTitle);
+        Future<void> flush() async {
+          if (buf.isEmpty) return;
+          sink.write(buf);
+          buf.clear();
+          await sink.flush();
+        }
+
+        if (safeAuthor.isNotEmpty) buf.writeln('作者：$safeAuthor');
         if (safeDesc.isNotEmpty) {
-          sink
+          buf
             ..writeln()
             ..writeln('简介：')
             ..writeln(safeDesc);
@@ -808,27 +817,38 @@ class TxtBuilder {
           var first = true;
           await for (final ch in _checkedChapters(vol)) {
             if (first && volTitle.isNotEmpty && (nonEmptyVols.length > 1 || volTitle != '正文')) {
-              sink
+              buf
                 ..writeln()
                 ..writeln(volTitle);
             }
             first = false;
             done++;
             final chTitle = ch.title.trim();
-            sink
+            buf
               ..writeln()
               ..writeln(chTitle.isEmpty ? '第 $done 章' : chTitle)
               ..writeln();
-            for (final rawLine in ch.text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n')) {
+            for (final rawLine in LineSplitter.split(ch.text)) {
               final line = rawLine.replaceFirst(_leadingSpaceRe, '').trimRight();
               if (line.isEmpty) continue;
-              sink.writeln('　　$line');
+              if (buf.length + line.length + 3 > batchSize) await flush();
+              buf.write('　　');
+              var start = 0;
+              while (line.length - start > batchSize) {
+                var end = start + batchSize;
+                // 超长段分批编码时不要拆开 UTF-16 代理对。
+                if ((line.codeUnitAt(end - 1) & 0xfc00) == 0xd800) end--;
+                buf.write(line.substring(start, end));
+                await flush();
+                start = end;
+              }
+              buf.writeln(line.substring(start));
             }
-            await sink.flush();
+            await flush();
             onProgress?.call(done, totalChapters);
           }
         }
-        await sink.flush();
+        await flush();
       } finally {
         await sink.close();
       }
