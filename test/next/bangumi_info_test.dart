@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:archive/archive_io.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/bangumi.dart';
+import 'package:ark_novel/next/meta_cache.dart';
 import 'package:ark_novel/next/widgets_bgm.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -264,6 +265,71 @@ void main() {
       // 搜索只发 1 次、关系接口也只发 1 次（被 _recentRelations 复用）
       expect(adapter.requests.where((r) => r.contains('/search/subjects')).length, 1);
       expect(adapter.requests.where((r) => r.contains('/subjects/99998/subjects')).length, 1);
+    });
+
+    test('两本书后台刷新时，完整的系列热缓存不排队，缺外传字段的旧记录仍会刷新', () async {
+      final cache = await MetaCache.open();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      for (final id in [1, 2, 3, 4]) {
+        await MetaCache.putMap('bgm:$id', {
+          'id': id,
+          'name': '系列$id',
+          'vols': [{'n': '第一卷', 'i': 'cover$id'}],
+          if (id != 4) 'x': [{'n': '外传', 'c': '', 'i': 'extra$id', 'v': <Map>[]}],
+          't': id <= 2 ? 1 : now,
+        });
+      }
+      final busy = Completer<void>();
+      final release = Completer<void>();
+      final requests = <String>[];
+      final adapter = _AsyncMockBgmAdapter((opt) async {
+        requests.add(opt.uri.path);
+        if (requests.length == 2) busy.complete();
+        await release.future;
+        return (200, <Map>[]);
+      });
+      final bgm = BangumiCovers(Dio()..httpClientAdapter = adapter);
+      final refreshed = Future.wait([for (final id in [1, 2, 4]) cache.watch(key: 'bgm:$id').first]);
+      await Future.wait([bgm.series('1'), bgm.series('2')]);
+      await busy.future.timeout(const Duration(seconds: 2));
+      var legacyDone = false;
+      final legacy = bgm.series('4').whenComplete(() => legacyDone = true);
+      try {
+        final hit = await bgm.series('3').timeout(const Duration(seconds: 2));
+        expect(hit?.vols.single.img, 'cover3');
+        expect(hit?.extras.single.img, 'extra3');
+        expect(legacyDone, isFalse);
+        expect(requests, unorderedEquals(['/v0/subjects/1/subjects', '/v0/subjects/2/subjects']));
+      } finally {
+        release.complete();
+        await refreshed.timeout(const Duration(seconds: 2));
+      }
+      expect((await legacy)?.vols.single.img, 'cover4');
+      expect(requests, hasLength(3));
+      expect(requests.last, '/v0/subjects/4/subjects');
+      expect(MetaCache.peekMap('bgm:4')?['x'], isEmpty);
+    });
+
+    test('同书搜索尚未结束时，新写入的有效缓存不会覆盖在途任务的结果', () async {
+      await Hive.box('session').put('lib:books', {'5': {'title': '系列五'}});
+      final searching = Completer<void>();
+      final release = Completer<void>();
+      final adapter = _AsyncMockBgmAdapter((opt) async {
+        if (opt.path.endsWith('/search/subjects')) {
+          searching.complete();
+          await release.future;
+          return (200, {'data': [{'id': 55, 'name': '系列五', 'platform': '小说', 'series': true}]});
+        }
+        return (200, <Map>[]);
+      });
+      final bgm = BangumiCovers(Dio()..httpClientAdapter = adapter);
+      final first = bgm.series('5');
+      await searching.future.timeout(const Duration(seconds: 2));
+      await MetaCache.putMap('bgm:5', {'id': 50, 'name': '旧条目', 'vols': [], 'x': [], 't': DateTime.now().millisecondsSinceEpoch});
+      final second = bgm.series('5');
+      release.complete();
+      expect((await first)?.id, 55);
+      expect((await second)?.id, 55);
     });
 
     test('满并发排队时交替调用 subjectInfo 与 series 不会发生信号量死锁', () async {

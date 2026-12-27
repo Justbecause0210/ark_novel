@@ -665,7 +665,14 @@ class BangumiCovers {
     return _runSingleFlight<_SeriesResult>(
       _running,
       aid,
-      (internalCancel) => _bookSem.run(() => _series(aid, fallbackTitle: fallbackTitle, cancelToken: internalCancel), internalCancel),
+      (internalCancel) async {
+        // 只有完整有效的系列热缓存能跳过排队。其余情况由 _series 在拿到名额后重新读取缓存。
+        final hot = _boxOpen ? MetaCache.peekMap('bgm:$aid') : null;
+        if (hot != null && ((hot['id'] as num?)?.toInt() ?? 0) > 0 && !_seriesNeedsRefresh(hot)) {
+          return (series: _parseSeries(hot), searched: false);
+        }
+        return _bookSem.run(() => _series(aid, fallbackTitle: fallbackTitle, cancelToken: internalCancel), internalCancel);
+      },
       hasTitle: hasTitle,
       cancelToken: cancelToken,
       cancelPath: 'bgm:$aid',
@@ -910,14 +917,18 @@ class BangumiCovers {
     }
   }
 
+  static bool _seriesNeedsRefresh(Map m) {
+    final t = (m['t'] as num?)?.toInt() ?? 0;
+    final elapsed = DateTime.now().millisecondsSinceEpoch - t;
+    return m['x'] == null || t <= 0 || elapsed < 0 || elapsed >= seriesCacheTtl.inMilliseconds;
+  }
+
   Future<_SeriesResult> _series(String aid, {String? fallbackTitle, CancelToken? cancelToken}) async {
     final m = _boxOpen ? await MetaCache.getMap('bgm:$aid') : null;
     if (cancelToken?.cancelError case final error?) throw error;
     if (m != null && (m['id'] as num?)?.toInt() != 0) {
       final id = (m['id'] as num).toInt();
-      final t = (m['t'] as num?)?.toInt() ?? 0;
-      final elapsed = DateTime.now().millisecondsSinceEpoch - t;
-      if (m['x'] == null || t <= 0 || elapsed < 0 || elapsed >= seriesCacheTtl.inMilliseconds) {
+      if (_seriesNeedsRefresh(m)) {
         unawaited(_revalidateSeries(aid, id, m));
       }
       return (series: _parseSeries(m), searched: false);
