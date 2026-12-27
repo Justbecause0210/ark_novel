@@ -48,6 +48,16 @@ touch .github/workflows/check.yml
 expect_platforms check-workflow "$all"
 touch .github/scripts/pr-platforms.sh
 expect_platforms platform-selector "$all"
+# 即使合并后不再触发缓存预热，检查脚本的 PR 仍须验证三端。
+touch .github/scripts/test-build.sh
+expect_platforms check-script "$all"
+mkdir -p android/app macos windows
+touch android/app/build.gradle.kts
+expect_platforms android-build android
+touch macos/Podfile.lock
+expect_platforms macos-pods macos
+touch windows/CMakeLists.txt
+expect_platforms windows-cmake windows
 touch README.md
 expect_platforms docs-only '' true
 mkdir -p readme tool/release test
