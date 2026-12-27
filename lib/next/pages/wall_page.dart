@@ -98,9 +98,10 @@ class _WallPageState extends ConsumerState<WallPage> {
     all.sort((a, b) => b.$4.compareTo(a.$4));
     final years = <int, List<(String, int, Vol, int)>>{};
     final infos = <String, ({String title, String author, String img})>{};
+    final stats = ReadingStatsView();
     for (final e in all) {
       years.putIfAbsent(DateTime.fromMillisecondsSinceEpoch(e.$4).year, () => []).add(e);
-      infos.putIfAbsent(e.$1, () => ReadingStats.info(e.$1));
+      infos.putIfAbsent(e.$1, () => stats.info(e.$1));
     }
     _all = all;
     _years = years;
