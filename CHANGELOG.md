@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.14.3](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.2...ark_novel-v1.14.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* 按当前书号应用正文和全文搜索的替换规则 ([06b947d](https://github.com/chenshi221/ark_novel/commit/06b947d50f358f14af821939bbefb5245ca4641d))
+* 跨页绘制和点击嵌套划线时保留外层范围 ([d185ad2](https://github.com/chenshi221/ark_novel/commit/d185ad202bef62c8ba67ebdc5f7582f0ff24dffc))
+
 ## [1.14.2](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.1...ark_novel-v1.14.2) (2026-12-27)
 
 
