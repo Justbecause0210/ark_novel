@@ -577,6 +577,7 @@ class LibraryController extends Notifier<LibraryState> {
       if (!_sameAccount(s.user.uid)) return null;
       final api = ref.read(apiProvider);
       final remote = <String, RemoteBook>{};
+      final bidOwners = <String, String>{};
       final shelvesToScan = [..._shelvesForSync(s.user.uid, fullScan: first || force)];
       final nonEmptyShelves = <int>{0};
       for (var i = 0; i < shelvesToScan.length; i++) {
@@ -587,6 +588,9 @@ class LibraryController extends Notifier<LibraryState> {
         if (!_sameAccount(s.user.uid)) return null;
         if (shelfBooks.isNotEmpty) nonEmptyShelves.add(shelf);
         for (final b in shelfBooks) {
+          if (bidOwners.putIfAbsent(b.bid, () => b.aid) != b.aid) {
+            throw const Wenku8UnexpectedPageException('网站书架编号冲突，已保留本地书架');
+          }
           remote.putIfAbsent(b.aid, () => (bid: b.bid, title: b.title, img: b.img, shelf: shelf));
         }
         if (i + 1 == shelvesToScan.length && shelvesToScan.length < _allShelves.length) {

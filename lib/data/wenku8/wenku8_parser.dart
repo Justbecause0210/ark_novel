@@ -382,17 +382,23 @@ class Wenku8Parser {
     if (!shelfMarker && table.querySelector('input[name="checkid[]"]') == null) _throwUnexpected(doc, error);
     final novels = <BookshelfNovelInfo>[];
     final aids = <String>{};
+    final bids = <String>{};
     for (final row in table.getElementsByTagName('tr')) {
       final tds = row.children.where((e) => e.localName == 'td').toList();
-      if (row.querySelector('th') != null || (tds.isNotEmpty && tds.first.classes.contains('foot'))) continue;
       final checkbox = row.querySelector('input[name="checkid[]"]');
-      if (checkbox == null && row.attributes.containsKey('align') && tds.any((e) => _bookNameHeader.hasMatch(e.text))) continue;
+      if (checkbox == null && row.querySelector('a[href*="aid="]') == null) {
+        if (row.querySelector('th') != null || (tds.isNotEmpty && tds.first.classes.contains('foot'))) continue;
+        if (row.attributes.containsKey('align') && tds.any((e) => _bookNameHeader.hasMatch(e.text))) continue;
+      }
       final bid = checkbox?.attributes['value'] ?? '';
       final link = tds.length >= 2 ? tds[1].querySelector('a') : null;
       final bookUrl = link?.attributes['href'] ?? '';
-      final aid = Uri.tryParse(bookUrl)?.queryParameters['aid'] ?? '';
+      final params = Uri.tryParse(bookUrl)?.queryParametersAll;
+      final aid = params?['aid']?.singleOrNull ?? '';
+      final linkBids = params?['bid'];
       final title = link?.text.trim() ?? '';
-      if (!_digitsRe.hasMatch(bid) || !_digitsRe.hasMatch(aid) || title.isEmpty || !aids.add(aid)) _throwUnexpected(doc, error);
+      if (!_digitsRe.hasMatch(bid) || !bids.add(bid) || (linkBids != null && linkBids.singleOrNull != bid)) _throwUnexpected(doc, error);
+      if (!_digitsRe.hasMatch(aid) || title.isEmpty || !aids.add(aid)) _throwUnexpected(doc, error);
       novels.add(BookshelfNovelInfo(bid: bid, aid: aid, url: bookUrl, title: title, img: coverUrl(aid)));
     }
     return Bookshelf(list: novels, classId: classId.toString());

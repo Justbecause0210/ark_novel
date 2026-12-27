@@ -97,6 +97,18 @@ void main() {
   void login() => (container.read(sessionProvider.notifier) as _Session).set(loggedIn);
   BookshelfNovelInfo remote(String aid, String bid) => BookshelfNovelInfo(aid: aid, bid: bid, url: '', title: aid, img: '');
 
+  test('跨书架的不同书共用操作编号时，停止对账且不发送排队操作', () async {
+    await library().add('3', '保留', '');
+    login();
+    api.books = [remote('1', '9001')];
+    api.otherShelves[2] = [remote('2', '9001')];
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), contains('书架'));
+    expect(api.adds, isEmpty);
+    expect(api.removes, isEmpty);
+    expect(LibraryStore.aids(), ['3']);
+    expect((box.get('lib:ops') as Map).keys, ['3']);
+  });
+
   test('恢复 A 书架到 B：清掉两边旧操作，首次对账前移除只使用 B 返回的 bid', () async {
     await box.putAll({
       'lib:imported': 'A', 'lib:opsFor': 'A',
