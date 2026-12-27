@@ -514,13 +514,13 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
 }
 
 /// 纯过滤计数：替代 `_arrange(...).length`，搜索时无需构造副本或排序。
-int _countMatching(Iterable<LibBook> list, ShelfOptions o, String query) {
+int _countMatching(Iterable<LibBook> list, ShelfOptions o, String query, Map<String, bool> unreadByAid) {
   final q = query.toLowerCase();
   final markedAids = o.bookmarked == 0 ? const <String>{} : Bookmarks.bookmarkedAids();
   var count = 0;
   for (final b in list) {
     if (q.isNotEmpty && !b.shown.toLowerCase().contains(q) && !b.title.toLowerCase().contains(q)) continue;
-    if (!_tri(o.unread, () => _unread(b.aid) > 0)) continue;
+    if (!_tri(o.unread, () => unreadByAid[b.aid] ??= _unread(b.aid) > 0)) continue;
     if (!_tri(o.started, () => _started(b.aid))) continue;
     if (!_tri(o.cached, () => ChapterCache.count(b.aid) > 0)) continue;
     if (!_tri(o.bookmarked, () => markedAids.contains(b.aid))) continue;
@@ -563,16 +563,21 @@ class _ShelfTabStrip extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final query = ref.watch(shelfQueryProvider);
     final opts = ref.watch(shelfOptionsProvider);
-    if (perCat && query.isNotEmpty) {
-      for (final c in tabs) {
-        ref.watch(appPrefProvider('shelf.tab.${c.id}'));
-      }
-    }
-    if (query.isNotEmpty && tabs.any((c) => shelfOptionsFor(opts, c.id).unread != 0)) ref.watch(_readingRevisionProvider);
     final showCounts = counts || query.isNotEmpty;
-    final tabNums = query.isNotEmpty
-        ? {for (final c in tabs) c.id: _countMatching(shelfBooksIn(lib, c.id), shelfOptionsFor(opts, c.id), query)}
-        : counts ? shelfTabCounts(lib, tabs) : const <String, int>{};
+    final Map<String, int> tabNums;
+    if (query.isNotEmpty) {
+      if (perCat) {
+        for (final c in tabs) {
+          ref.watch(appPrefProvider('shelf.tab.${c.id}'));
+        }
+      }
+      if (tabs.any((c) => shelfOptionsFor(opts, c.id).unread != 0)) ref.watch(_readingRevisionProvider);
+      // 同一本书可能出现在多个标签，只在本次计数中复用未读状态，正选和反选仍按各标签设置判断。
+      final unreadByAid = <String, bool>{};
+      tabNums = {for (final c in tabs) c.id: _countMatching(shelfBooksIn(lib, c.id), shelfOptionsFor(opts, c.id), query, unreadByAid)};
+    } else {
+      tabNums = counts ? shelfTabCounts(lib, tabs) : const <String, int>{};
+    }
     final scheme = Theme.of(context).colorScheme;
     final anim = tc.animation!;
 
