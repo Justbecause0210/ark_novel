@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.14.14](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.13...ark_novel-v1.14.14) (2026-12-27)
+
+
+### Bug Fixes
+
+* 减少书架分类较多时打开多选对话框和勾选的卡顿 ([9b40cce](https://github.com/chenshi221/ark_novel/commit/9b40ccecc9d87b6a18da257846be32ea58719c89))
+* 缩短存储页统计图片缓存占用的等待时间 ([d7f299c](https://github.com/chenshi221/ark_novel/commit/d7f299cc9b4c11846e6ec9d9777acb27a80b5bed))
+
 ## [1.14.13](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.12...ark_novel-v1.14.13) (2026-12-27)
 
 
