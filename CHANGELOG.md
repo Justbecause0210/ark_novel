@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.4](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.3...ark_novel-v1.14.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* 加快长篇小说的 TXT 导出 ([926db1d](https://github.com/chenshi221/ark_novel/commit/926db1ded6f26cba232626f853583a51e6f761b3))
+
 ## [1.14.3](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.2...ark_novel-v1.14.3) (2026-12-27)
 
 
