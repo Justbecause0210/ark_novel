@@ -331,7 +331,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
   // 繁体：先转正文，规则也转成繁体再套，简体、繁体下做的替换和高亮都能匹配上
   final hant = hantOn ? await Hant.load() : null;
   final rules = hant == null ? null : ReplaceRules.traditionalView(hant);
-  final text = formatChapter(ReplaceRules.apply(hant?.convert(raw.text) ?? raw.text, rules));
+  final text = formatChapter(ReplaceRules.apply(hant?.convert(raw.text) ?? raw.text, rules, key.$1));
   return Chapter.marked(text, raw.images, key.$1, rules: rules);
 });
 

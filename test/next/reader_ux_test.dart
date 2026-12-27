@@ -1476,7 +1476,7 @@ void main() {
       // 顶部的书签按钮加当前页书签，再点取消
       await t.runAsync(() async {
         await t.tap(find.byKey(const ValueKey('reader_phone_bookmark')));
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await Hive.box('session').flush();
       });
       await t.pumpAndSettle();
       expect(Bookmarks.all('1'), hasLength(1));
