@@ -295,6 +295,9 @@ class ReadingStats {
 class ReadingStatsView {
   late final _devices = Sync.otherStats();
   Box get _box => ReadingStats._box;
+  List _historySource = const [];
+  Iterator<Map>? _historyRows;
+  Map<String, Map>? _historyByAid;
 
   /// 本机的统计加上同步来的其他设备的统计。[key] 是 day / book。
   Map<String, int> _total(String key) {
@@ -327,6 +330,26 @@ class ReadingStatsView {
     return m is Map ? (title: m['t'] as String, author: (m['a'] as String?) ?? '', img: (m['i'] as String?) ?? '') : null;
   }
 
+  // 历史写入会替换整个列表。首次回退仍然命中即停，第二次起按需索引途经的首条有效记录。
+  Map? _historyFor(String aid) {
+    final raw = _box.get('history2');
+    final history = raw is List ? raw : const [];
+    if (!identical(history, _historySource)) {
+      _historySource = history;
+      _historyRows = null;
+      _historyByAid = null;
+      return history.whereType<Map>().where((row) => row['aid'] == aid && validHistory(row)).firstOrNull;
+    }
+    if (history.isEmpty) return null;
+    final rows = _historyRows ??= validRows(history, validHistory).iterator;
+    final byAid = _historyByAid ??= <String, Map>{};
+    while (!byAid.containsKey(aid) && rows.moveNext()) {
+      final row = rows.current;
+      byAid[row['aid'] as String] ??= row;
+    }
+    return byAid[aid];
+  }
+
   /// 书名、作者、封面：统计里记的没有时（例如离线时读的），依次从本地书架、阅读历史、离线缓存里找；都没有才显示书号。
   ({String title, String author, String img}) info(String aid) {
     final m = meta(aid);
@@ -335,7 +358,7 @@ class ReadingStatsView {
     String? histTitle;
     String? histImg;
     if (lib == null) {
-      final rawHist = validRows(_box.get('history2'), validHistory).where((e) => e['aid'] == aid).firstOrNull;
+      final rawHist = _historyFor(aid);
       histTitle = rawHist?['title'] as String?;
       histImg = rawHist?['img'] as String?;
     }
