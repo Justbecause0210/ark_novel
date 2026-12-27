@@ -62,6 +62,34 @@ void main() {
     expect(content.text, isNot(contains('轻小说文库')));
   });
 
+  test('正文：连续空行合并为段落间隔，段内不换行空格原样保留', () {
+    final content = Wenku8Parser.chapterContent(
+      '<div id="content">甲<img src="a.png">${'\n' * 4096}乙${'&nbsp;' * 4096}丙<img src="b.png"></div>',
+    );
+    expect(content.text, '甲\n\n   乙${'\u00A0' * 4096}丙');
+    expect(content.images, ['a.png', 'b.png']);
+  });
+
+  test('正文：处理 BOM 和罕见空白，保留零宽空格和段内的 U+0085', () {
+    const edge = '\uFEFF\u1680\u2007\u202F\u205F　\r\n';
+    final content = Wenku8Parser.chapterContent('<div id="content">$edge\u200B甲\r\n\u0085\r\n乙\r\n\uFEFF\n𠀀\u200B$edge</div>');
+    expect(content.text, '\u200B甲\n\u0085\n乙\n\n   𠀀\u200B');
+    expect(Wenku8Parser.chapterContent('<div id="content">$edge字$edge</div>').text, '字');
+  });
+
+  test('正文：空白章无插图时报空内容，有插图时保留空文本', () {
+    const blank = '\uFEFF&nbsp;\n　\t\r\n';
+    for (final body in ['', blank, '$blank\u0085$blank']) {
+      expect(
+        () => Wenku8Parser.chapterContent('<div id="content">$body</div>'),
+        throwsA(isA<Wenku8UnexpectedPageException>().having((e) => e.message, 'message', 'chapter: empty content')),
+      );
+    }
+    final content = Wenku8Parser.chapterContent('<div id="content">$blank<img src="a.png">$blank</div>');
+    expect(content.text, isEmpty);
+    expect(content.images, ['a.png']);
+  });
+
   test('正文：文字中没有链接时保留分段和插图顺序', () {
     const url = 'https://example.invalid/a.png';
     final content = Wenku8Parser.chapterContent(
