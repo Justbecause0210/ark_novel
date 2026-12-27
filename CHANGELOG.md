@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.8](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.7...ark_novel-v1.14.8) (2026-12-27)
+
+
+### Bug Fixes
+
+* 同步清理已缺失的人物头像时跳过重复的全库扫描 ([0cbece9](https://github.com/chenshi221/ark_novel/commit/0cbece9cbab857ab5f27fb845913b509c45ba980))
+
 ## [1.14.7](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.6...ark_novel-v1.14.7) (2026-12-27)
 
 
