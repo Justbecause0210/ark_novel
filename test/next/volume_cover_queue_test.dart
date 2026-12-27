@@ -167,6 +167,82 @@ void main() {
     expect(bgm.calls, 0);
   });
 
+  test('大书架预取已齐的首卷封面时保留正在使用的分卷和封面缓存', () async {
+    final box = await Hive.openBox('session', bytes: Uint8List(0));
+    addTearDown(Hive.close);
+    addTearDown(Volumes.evictMemory);
+    final aids = [for (var i = 0; i < 512; i++) '$i'];
+    await box.putAll({
+      for (final aid in aids) 'vols:$aid': [
+        {'t': '第一卷', 'c': ['1']},
+        {'t': '第二卷', 'c': ['2']},
+      ],
+      for (final aid in aids) 'vcover2:$aid': {'第一卷': 'cover$aid'},
+    });
+    final volumes = Volumes.of(aids.first);
+    final covers = Volumes.covers(aids.first);
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+
+    await container.read(volumeCoverQueueProvider).prefetchAll(aids);
+
+    expect(Volumes.of(aids.first), same(volumes));
+    expect(Volumes.covers(aids.first), same(covers));
+  });
+
+  test('预取跳过坏卷和已尝试的空封面，恢复后只补首个有效卷', () async {
+    final dir = await Directory.systemTemp.createTemp('vqueue_first');
+    addTearDown(() => dir.delete(recursive: true));
+    Hive.init(dir.path);
+    final box = await Hive.openBox('session');
+    addTearDown(Hive.close);
+    await ChapterCache.open();
+    await box.putAll({
+      'lib:books': {for (final aid in ['1', '2', '3']) aid: {'aid': aid, 'title': aid, 'img': 'site'}},
+      'vols:1': [
+        {'t': '坏章节', 'c': ['a', 1]},
+        {'t': '坏插图', 'c': ['b'], 'i': 2},
+        {'t': '首卷', 'c': ['i1'], 'i': 'i1'},
+        {'t': '后卷', 'c': ['c']},
+      ],
+      'vcover2:1': {'坏章节': 'ignored'},
+      'vols:2': [
+        {'t': '首卷', 'c': ['i2'], 'i': 'i2'},
+      ],
+      'vcover2:2': {'首卷': ''},
+      'vols:3': [
+        {'t': '无插图', 'c': ['d']},
+      ],
+    });
+    for (final aid in ['1', '2']) {
+      await ChapterCache.put(aid, 'i$aid', Content(text: '', images: ['https://example.invalid/$aid.png']));
+    }
+    final api = _FailingApi();
+    final bgm = _FakeBangumi({});
+    final container = ProviderContainer(
+      overrides: [
+        apiProvider.overrideWithValue(api),
+        bangumiProvider.overrideWithValue(bgm),
+        imageStoreProvider.overrideWithValue(_FakeImageStore()),
+      ],
+    );
+    addTearDown(container.dispose);
+    final queue = container.read(volumeCoverQueueProvider)..pauseBackground();
+    await queue.prefetchAll(['1', '2', '3', '1', '缺目录']);
+    expect(Volumes.cover('1', '首卷'), isNull);
+    expect(Volumes.cover('3', '无插图'), isNull);
+
+    queue.resumeBackground();
+    await queue.prefetchAll(const []); // 等待已入队的任务完成，不再添加书目。
+    await Future<void>.delayed(Duration.zero); // 无插图的卷会另起微任务尝试 Bangumi。
+    expect(Volumes.cover('1', '首卷'), 'https://example.invalid/1.png');
+    expect(Volumes.cover('1', '后卷'), isNull);
+    expect(Volumes.cover('2', '首卷'), '');
+    expect(Volumes.cover('3', '无插图'), '');
+    expect(api.calls, 0);
+    expect(bgm.calls, 1);
+  });
+
   test('文库失败时临时用 Bangumi 封面兜底且不落库，恢复并重刷后换回原站封面且过程不闪烁', () async {
     final dir = await Directory.systemTemp.createTemp('vqueue_bgm_recover');
     addTearDown(() => dir.delete(recursive: true));
