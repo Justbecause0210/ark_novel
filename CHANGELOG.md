@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.0...ark_novel-v1.14.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* 刷新目录和恢复自动封面时保留同名卷及离线插图 ([a3b5f4c](https://github.com/chenshi221/ark_novel/commit/a3b5f4c21bf17df9d5503b4857dab6ef77a16419))
+
 ## [1.14.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.13.1...ark_novel-v1.14.0) (2026-12-26)
 
 
