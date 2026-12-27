@@ -279,7 +279,9 @@ void main() {
   setUpAll(() async {
     tempDir = Directory.systemTemp.createTempSync('ark_reader_ux_test');
     Hive.init(tempDir.path);
-    await Hive.openBox('session');
+    // UI 写入的规则和偏好在测试时钟内完成，避免磁盘回调留在已结束的 FakeAsync 中。
+    // 正文和页面缓存仍使用临时目录，覆盖离线读写与无痕模式。
+    await Hive.openBox('session', bytes: Uint8List(0));
     await ChapterCache.open();
     // 在真实事件循环初始化共享的缓存队列，避免队列绑定到某一用例的 fakeAsync。
     await ChapterCache.get('startup', '0');
@@ -947,7 +949,8 @@ void main() {
         await selectLastWord(t);
         final revision = ReplaceRules.changes.value;
         await t.tap(find.byKey(ValueKey(action)), kind: PointerDeviceKind.mouse);
-        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pump();
+        expect(ReplaceRules.changes.value, isNot(revision));
         final container = ProviderScope.containerOf(t.element(find.byType(ReaderPage)));
         await pumpIoUntil(t, () => !container.read(chapterProvider((aid, '401'))).isLoading);
         await t.pumpAndSettle();
@@ -1004,7 +1007,8 @@ void main() {
       Future<void> apply(Finder action) async {
         final revision = ReplaceRules.changes.value;
         await t.tap(action, kind: PointerDeviceKind.mouse);
-        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pump();
+        expect(ReplaceRules.changes.value, isNot(revision));
         await t.pumpAndSettle();
       }
 
@@ -1067,7 +1071,8 @@ void main() {
       Future<void> confirm(String action) async {
         final revision = ReplaceRules.changes.value;
         await t.tap(find.widgetWithText(FilledButton, action));
-        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pump();
+        expect(ReplaceRules.changes.value, isNot(revision));
         await t.pumpAndSettle();
         expect(paged(t).chapter.ink, isEmpty);
         expect(paged(t).chapter.marks, hasLength(2));
@@ -1110,7 +1115,8 @@ void main() {
         await selectLastWord(t);
         final revision = ReplaceRules.changes.value;
         await t.tap(find.byKey(ValueKey(enabled ? 'reader_highlight_3' : 'reader_highlight_clear')));
-        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pump();
+        expect(ReplaceRules.changes.value, isNot(revision));
         await t.pumpAndSettle();
         final mark = ReplaceRules.all().single;
         expect((mark.id, mark.enabled), (id, enabled));
