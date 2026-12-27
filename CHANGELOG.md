@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.12](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.11...ark_novel-v1.14.12) (2026-12-27)
+
+
+### Bug Fixes
+
+* 优先显示已缓存的请求卷封面 ([3864d1f](https://github.com/chenshi221/ark_novel/commit/3864d1f5ae9cb53ff013762ef727a17b4361e331))
+
 ## [1.14.11](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.10...ark_novel-v1.14.11) (2026-12-27)
 
 
