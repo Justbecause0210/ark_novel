@@ -44,3 +44,18 @@
 | [c9b064c](https://github.com/chenshi221/ark_novel/commit/c9b064c) | 退出同步页时旧草稿抢先保存，返回键丢失书架状态，更新提醒抢占阅读页或重复弹出 | [`pages_polish`](https://github.com/chenshi221/ark_novel/blob/59003631aa13282bff0c49d51e7bf3ad32b42d3a/test/next/pages_polish_test.dart#L490) 490, 507, 564, 597, 622（2）, 644, 673 | 11 |
 | [ba90bca](https://github.com/chenshi221/ark_novel/commit/ba90bca) | 统计删除中断后重复合并了已删除的阅读时长 | [`sync`](https://github.com/chenshi221/ark_novel/blob/59003631aa13282bff0c49d51e7bf3ad32b42d3a/test/next/sync_test.dart#L966) 966 | 2 |
 | [67f0d80](https://github.com/chenshi221/ark_novel/commit/67f0d80) | 切换夜间再返回时丢失原有背景选项 | [`reader_ux`](https://github.com/chenshi221/ark_novel/blob/59003631aa13282bff0c49d51e7bf3ad32b42d3a/test/next/reader_ux_test.dart#L1614) 1614 | 1 |
+
+## 其余用例的取舍
+
+本轮逐条核对其余 1,177 个用例。下表按基准版本的原行号列出删除和精简范围，其余 1,131 个保留。变体按上表相同口径计数。只隔离测试数据或调整存放位置的用例仍算保留。
+
+| 处理 | 基准文件与行号 | 原因 |
+| --- | --- | --- |
+| 删除 3 | `motion` 712、740、803 | 在并发调试进程里测单帧墙钟时间会混入调度开销。动画打断、归位与进度插值另有行为断言。 |
+| 删除 2 | `meta_cache` 99、`volume_cover_queue` 154 | 字典卸载与连续三次失败停发请求已有覆盖。保留的队列用例还验证备用封面不会写入持久存储。 |
+| 删除 3 | `memory_optimization` 172、`shelf_spine` 816、`novel_page` 487 | 对象身份无法证明字节已释放，任意画布个数无法证明长标题被截断，空失败表也无法验证过期时间。 |
+| 精简 14 | `motion` 314、662、776 | 12 组页面组合缩至 4 组，另有 27 个逐页尺寸用例。保留进度中间值，按日期和柱数检查统计图切换。 |
+| 精简 8 | `image_shelf_opt` 675、`image_trim` 210、278、`network_resilience` 60、78、`volume_cover_queue` 176、226、265 | 真正触发封面失败并验证过期边界，收紧 404 断言，验证请求时序和取消，等封面就绪通知。 |
+| 精简 8 | `pages_polish` 225、320、711、777、995、`reading_widget` 82、`reader_enhancements` 277、`unlock` 338 | 检查实际书目、搜索输入、设置、事件、进度与交互，移除旧文案、旧组件及框架应答断言。 |
+| 精简 2 | `shelf_3d` 60、96 | 在封面中心触发手势，核对完整回调序列，防止沿用上一次打开的记录。 |
+| 精简 6 | `reader_ux` 1427、1787、`hant` 91、`meta_cache` 24 | 保留读者菜单布局、拖动预览、字典卸载和数据迁移，去掉旧菜单文字、赋值结果和静态类型检查。 |

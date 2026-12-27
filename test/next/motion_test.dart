@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:ark_novel/models/novel_cover.dart';
 import 'package:ark_novel/next/cache.dart';
@@ -35,12 +34,6 @@ Widget _app(Widget child, {bool disableAnimations = false, Brightness brightness
   ),
   home: child,
 );
-
-double _percentile(List<double> sorted, double p) {
-  if (sorted.isEmpty) return 0;
-  final idx = ((sorted.length - 1) * p).round().clamp(0, sorted.length - 1);
-  return sorted[idx];
-}
 
 void main() {
   late Directory dir;
@@ -311,7 +304,7 @@ void main() {
   });
 
   group('状态切换原语：AppIconSwap / AppCrossfade / AppProgressBar / AppSkeletonPulse / AnimatedStarRating', () {
-    testWidgets('AppProgressBar 平滑插值，减少动态效果瞬时到位', (tester) async {
+    testWidgets('AppProgressBar 更新时经过中间值再到达目标', (tester) async {
       var value = 0.2;
       late StateSetter setLocal;
       await tester.pumpWidget(
@@ -338,8 +331,6 @@ void main() {
 
       await tester.pumpAndSettle();
       expect(tester.widget<FractionallySizedBox>(find.byType(FractionallySizedBox)).widthFactor, closeTo(0.8, 0.01));
-      // 合并为单个 ImplicitlyAnimatedWidget，不再使用多层 TweenAnimationBuilder
-      expect(find.descendant(of: find.byType(AppProgressBar), matching: find.byType(TweenAnimationBuilder)), findsNothing);
     });
 
     testWidgets('PagedNovelGrid 卸载时取消在途 CancelToken，且重建不重复执行 hide 过滤', (tester) async {
@@ -643,196 +634,47 @@ void main() {
     });
   });
 
-  group('多尺寸与深浅色 / 减少动态效果兼容性冒烟', () {
-    final viewports = <(String, Size)>[
-      ('手机窄屏', const Size(360, 740)),
-      ('窄桌面窗', const Size(760, 700)),
-      ('宽屏桌面', const Size(1440, 900)),
-    ];
-    final pages = <(String, Widget)>[
-      ('统计', const StatsPage()),
-      ('设置', const SettingsPage()),
-      ('规则', const RulesPage()),
-      ('同步', const SyncPage()),
-    ];
+  // 桌面宽度的逐页溢出检查见 wide_layout_test.dart。这里覆盖窄屏和不同的动效偏好。
+  for (final (size, brightness, reduce) in [
+    (const Size(360, 740), Brightness.light, false),
+    (const Size(360, 740), Brightness.dark, true),
+    (const Size(760, 700), Brightness.dark, false),
+    (const Size(1440, 900), Brightness.light, true),
+  ]) {
+    testWidgets('页面布局 ${size.width} / ${brightness.name} / reduce=$reduce', (tester) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
 
-    for (final (vpName, size) in viewports) {
-      for (final brightness in Brightness.values) {
-        for (final reduce in const [false, true]) {
-          testWidgets('$vpName / ${brightness.name} / reduce=$reduce 零溢出无异常', (tester) async {
-            tester.view.physicalSize = size;
-            tester.view.devicePixelRatio = 1.0;
-            addTearDown(tester.view.reset);
-
-            for (final (_, page) in pages) {
-              await tester.pumpWidget(
-                ProviderScope(
-                  overrides: [sessionStoreProvider.overrideWithValue(store)],
-                  child: _app(page, disableAnimations: reduce, brightness: brightness),
-                ),
-              );
-              await tester.pump(const Duration(milliseconds: 400));
-              expect(tester.takeException(), isNull);
-            }
-          });
-        }
-      }
-    }
-  });
-
-  group('动效帧耗时性能基准实测', () {
-    // flutter test 运行于未编译优化的 Debug JIT 模式且在共享 2 核 CI 虚拟机上并发执行，放宽墙钟 p95 守卫避免偶发抖动误报
-    const ciDebugFrameBudgetMs = 40.0;
-
-    Future<({double avgMs, double p95Ms, double maxMs})> measureFrames(
-      WidgetTester tester,
-      int frames,
-      Future<void> Function(int frame) onFrame,
-    ) async {
-      // 预热 6 帧，避免首帧字体/着色器冷启动干扰
-      for (var i = 0; i < 6; i++) {
-        await tester.pump(const Duration(milliseconds: 16));
-      }
-      final samples = <double>[];
-      final sw = Stopwatch();
-      for (var i = 0; i < frames; i++) {
-        sw
-          ..reset()
-          ..start();
-        await onFrame(i);
-        await tester.pump(const Duration(milliseconds: 16));
-        sw.stop();
-        samples.add(sw.elapsedMicroseconds / 1000.0);
-      }
-      samples.sort();
-      final avg = samples.reduce((a, b) => a + b) / samples.length;
-      return (avgMs: avg, p95Ms: _percentile(samples, 0.95), maxMs: samples.last);
-    }
-
-    testWidgets('长网格滚动（200 项 AppPressScale 卡片）帧耗时在预算内', (tester) async {
-      final sc = ScrollController();
-      addTearDown(sc.dispose);
-      await tester.pumpWidget(
-        _app(
-          Scaffold(
-            body: GridView.builder(
-              controller: sc,
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, childAspectRatio: 0.72, mainAxisSpacing: 12, crossAxisSpacing: 12),
-              itemCount: 200,
-              itemBuilder: (_, i) => AppPressScale(
-                scale: 0.96,
-                hoverScale: 1.015,
-                child: Card(child: Center(child: Text('轻小说 #$i'))),
-              ),
-            ),
+      for (final page in [const StatsPage(), const SettingsPage(), const RulesPage(), SyncPage(readPassword: () async => '')]) {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [sessionStoreProvider.overrideWithValue(store)],
+            child: _app(page, disableAnimations: reduce, brightness: brightness),
           ),
-        ),
-      );
-
-      final m = await measureFrames(tester, 60, (i) async {
-        sc.jumpTo(math.min(sc.position.maxScrollExtent, i * 48.0));
-      });
-      // ignore: avoid_print
-      print('[PERF] 200-card AppPressScale GridView scroll (60f): avg=${m.avgMs.toStringAsFixed(2)}ms p95=${m.p95Ms.toStringAsFixed(2)}ms max=${m.maxMs.toStringAsFixed(2)}ms');
-      expect(m.p95Ms, lessThan(ciDebugFrameBudgetMs));
+        );
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(tester.takeException(), isNull, reason: page.runtimeType.toString());
+      }
     });
+  }
 
-    testWidgets('复合原语连续打断（AppCollapse + AppReveal + AppProgressBar）帧耗时在预算内', (tester) async {
-      var step = 0;
-      late StateSetter setLocal;
-      await tester.pumpWidget(
-        _app(
-          Scaffold(
-            body: StatefulBuilder(
-              builder: (_, setState) {
-                setLocal = setState;
-                final on = step.isEven;
-                return Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    children: [
-                      AppCollapse(visible: on, child: const SizedBox(height: 56, child: Card(child: Center(child: Text('状态横幅'))))),
-                      const SizedBox(height: 12),
-                      AppProgressBar(value: (step % 10) / 10.0),
-                      const SizedBox(height: 12),
-                      AppReveal(visible: !on, child: const Chip(label: Text('悬浮操作栏'))),
-                    ],
-                  ),
-                );
-              },
-            ),
-          ),
-        ),
-      );
+  testWidgets('统计图切换月、年、周后分别按天、月、天显示对应数量的柱子', (tester) async {
+    await tester.pumpWidget(ProviderScope(
+      overrides: [sessionStoreProvider.overrideWithValue(store)],
+      child: _app(const StatsPage()),
+    ));
+    await tester.pumpAndSettle();
 
-      final m = await measureFrames(tester, 60, (i) async {
-        if (i % 5 == 0) setLocal(() => step++);
-      });
-      // ignore: avoid_print
-      print('[PERF] Interruptible Collapse+Reveal+Progress (60f): avg=${m.avgMs.toStringAsFixed(2)}ms p95=${m.p95Ms.toStringAsFixed(2)}ms max=${m.maxMs.toStringAsFixed(2)}ms');
-      expect(m.p95Ms, lessThan(ciDebugFrameBudgetMs));
-    });
-
-    testWidgets('StatsPage 切换周/月/年区间图表动画帧耗时在预算内', (tester) async {
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [sessionStoreProvider.overrideWithValue(store)],
-          child: _app(const StatsPage()),
-        ),
-      );
+    await tester.ensureVisible(find.text('月'));
+    await tester.pumpAndSettle();
+    for (final (tab, count) in [('月', 30), ('年', 12), ('周', 7)]) {
+      await tester.tap(find.text(tab));
       await tester.pumpAndSettle();
-
-      const tabs = ['月', '年', '周'];
-      var switched = 0;
-      final m = await measureFrames(tester, 60, (i) async {
-        if (i % 20 == 0) {
-          final label = tabs[(i ~/ 20) % tabs.length];
-          final finder = find.text(label);
-          if (finder.evaluate().isNotEmpty) {
-            switched++;
-            await tester.tap(finder.first);
-          }
-        }
-      });
-      expect(switched, 3);
-      // ignore: avoid_print
-      print('[PERF] StatsPage 30-day/yearly chart transitions (60f): avg=${m.avgMs.toStringAsFixed(2)}ms p95=${m.p95Ms.toStringAsFixed(2)}ms max=${m.maxMs.toStringAsFixed(2)}ms');
-      expect(m.p95Ms, lessThan(ciDebugFrameBudgetMs));
-    });
-
-    testWidgets('ChapterSwipe 弹簧回弹与连续跟手帧耗时在预算内', (tester) async {
-      await tester.pumpWidget(
-        ProviderScope(
-          child: _app(
-            Scaffold(
-              body: ListView.builder(
-                itemCount: 30,
-                itemBuilder: (_, i) => ChapterSwipe(
-                  aid: 'perf',
-                  book: '长书',
-                  cid: 'c$i',
-                  title: '第 ${i + 1} 章',
-                  child: ListTile(title: Text('第 ${i + 1} 章')),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-
-      final g = await tester.startGesture(tester.getCenter(find.text('第 1 章')));
-      await g.moveBy(const Offset(18, 0));
-      final m = await measureFrames(tester, 60, (i) async {
-        if (i < 20) {
-          await g.moveBy(const Offset(6, 0));
-        } else if (i == 20) {
-          await g.up();
-        }
-      });
-      // ignore: avoid_print
-      print('[PERF] ChapterSwipe drag+spring settle (60f): avg=${m.avgMs.toStringAsFixed(2)}ms p95=${m.p95Ms.toStringAsFixed(2)}ms max=${m.maxMs.toStringAsFixed(2)}ms');
-      expect(m.p95Ms, lessThan(ciDebugFrameBudgetMs));
-    });
+      final date = tab == '年' ? RegExp(r'^\d+ 年 \d+ 月，') : RegExp(r'^\d+月\d+日 周.，');
+      final bars = find.byWidgetPredicate((w) => w is Semantics && w.properties.button == true && date.hasMatch(w.properties.label ?? ''));
+      expect(bars, findsNWidgets(count), reason: tab);
+    }
   });
 }
 

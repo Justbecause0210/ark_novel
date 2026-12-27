@@ -15,7 +15,10 @@ class _Cookies extends Fake implements CookieManager {
     final url = (args[#url] as WebUri).origin;
     if (call.memberName == #getCookies) {
       reads.add(url);
-      return Future.value([Cookie(name: 'jieqiUserInfo', domain: Uri.parse(url).host.substring(3), path: '/'), Cookie(name: 'cf_clearance')]);
+      return Future.value([
+        if (!deletes.any((item) => item.$1 == url)) Cookie(name: 'jieqiUserInfo', domain: Uri.parse(url).host.substring(3), path: '/'),
+        Cookie(name: 'cf_clearance'),
+      ]);
     }
     final name = args[#name] as String;
     if (call.memberName == #setCookie) writes.add((url, name));

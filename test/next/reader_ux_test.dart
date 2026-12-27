@@ -235,7 +235,8 @@ void main() {
     expect(requested, isTrue);
     tts.dispose();
     ready.complete(handler);
-    await t.pump();
+    // 若上一轮绑定过系统通知，释放时还会等待原生端收到暂停和停止。
+    await t.pump(const Duration(milliseconds: 350));
     expect(handler.onPlay, isNull);
     expect(handler.mediaItem.value, isNull);
     expect(tts.text, isEmpty);
@@ -1460,12 +1461,10 @@ void main() {
         expect(rect.top, lessThan(titlePill.bottom), reason: key);
         expect(rect.left, greaterThan(200), reason: key);
       }
-      // 底部卡片：留出手势条，里面是进度和四个常用按钮，不再有章数、页数那行小字
+      // 底部卡片：留出手势条，里面是进度和四个常用按钮
       final card = t.getRect(find.byKey(const ValueKey('reader_mac_progress')));
       expect(card.bottom, lessThanOrEqualTo(860 - 24));
       expect(card.width, lessThan(400));
-      expect(find.textContaining('全书 '), findsNothing);
-      expect(find.textContaining('本章 '), findsNothing);
       for (final label in ['目录', '书签', '夜间', '设置']) {
         expect(t.getRect(find.text(label)).top, greaterThan(card.top), reason: label);
       }
@@ -1809,8 +1808,6 @@ void main() {
           final footer = t.widgetList<material.Text>(find.byType(material.Text)).map((w) => w.data ?? '')
               .firstWhere((line) => RegExp(r'^\d+ / \d+$').hasMatch(line));
           expect(footer, startsWith(dual ? '2 / ' : '1 / '), reason: '页脚右边默认只显示页码');
-          // 手机菜单里不再显示「本章 x / y 页」那行小字
-          expect(find.textContaining('本章 1'), findsNothing);
         }
         final slider = t.widget<Slider>(find.byType(Slider));
         final target = mode == 0 ? 51.0 : (slider.max / 2).roundToDouble();

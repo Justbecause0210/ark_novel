@@ -17,17 +17,13 @@ import 'package:flutter_test/flutter_test.dart';
 class _SearchClient extends Wenku8Client {
   _SearchClient() : super(baseUrl: () => 'https://www.wenku8.net', charset: () => CharsetType.gbk, headers: const {});
   final first = Completer<void>();
-  final started = Completer<void>();
-  final times = <DateTime>[];
+  final requests = <String>[];
 
   @override
   Future<String> getPage(String url, {bool charsetParam = true, String? referer, CancelToken? cancelToken, bool retryTransient = true,
       bool deduplicate = true, bool allowChallengeFallback = true}) async {
-    times.add(DateTime.now());
-    if (times.length == 1) {
-      started.complete();
-      await first.future;
-    }
+    requests.add(url);
+    if (requests.length == 1) await first.future;
     return '<html><body><div id="content"><table class="grid"></table></div></body></html>';
   }
 }
@@ -57,22 +53,32 @@ class _WikiAdapter implements HttpClientAdapter {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('取消队中 B，C 仍等待 A 并遵守发包间隔', () async {
+  testWidgets('取消队中 B，C 仍等待 A 并遵守发包间隔', (tester) async {
     final client = _SearchClient();
     const base = 'https://www.wenku8.net';
-    final api = Api(client, Wenku8Urls(base, CharsetType.gbk), base, 'guest');
+    final urls = Wenku8Urls(base, CharsetType.gbk);
+    final api = Api(client, urls, base, 'guest');
     final a = api.search('A', byAuthor: false, page: 1);
-    await client.started.future;
+    await tester.pump();
+    expect(client.requests, [urls.searchByTitle('A', 1)]);
     final token = CancelToken();
     final b = expectLater(api.search('B', byAuthor: false, page: 1, cancelToken: token), throwsA(isA<DioException>()));
     final c = api.search('C', byAuthor: false, page: 1);
     token.cancel();
+    await tester.pump();
     await b;
-    await Future<void>.delayed(const Duration(milliseconds: 5300));
-    expect(client.times, hasLength(1));
+
+    // 即使已经等过整个冷却窗口，A 尚未响应，C 仍须留在队列中。
+    await tester.pump(const Duration(seconds: 6));
+    expect(client.requests, hasLength(1));
     client.first.complete();
+    await tester.pump();
+    // 响应后仍要等满网站规定的 5 秒间隔。
+    await tester.pump(const Duration(seconds: 5));
+    expect(client.requests, hasLength(1));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(client.requests, [urls.searchByTitle('A', 1), urls.searchByTitle('C', 1)]);
     await Future.wait([a, c]);
-    expect(client.times.last.difference(client.times.first), greaterThanOrEqualTo(const Duration(milliseconds: 5200)));
   });
 
   test('排队取消不再准备或创建 WebView，准备和销毁超时后可运行下一项', () async {
@@ -80,7 +86,12 @@ void main() {
     final gate = Completer<void>();
     final active = queue.enqueue(() async {}, () => gate.future, null);
     final token = CancelToken();
-    final cancelled = queue.enqueue(() async => fail('已取消仍准备'), () async => fail('已取消仍启动'), token);
+    var prepared = false, started = false;
+    final cancelled = queue.enqueue(() async {
+      prepared = true;
+    }, () async {
+      started = true;
+    }, token);
     token.cancel();
     await expectLater(cancelled, throwsA(isA<DioException>()));
     gate.complete();
@@ -89,6 +100,8 @@ void main() {
     await expectLater(queue.enqueue(() => stuck.future, () async => fail('准备超时后启动'), null), throwsA(isA<TimeoutException>()));
     await expectLater(queue.enqueue(() async {}, () => queue.disposeView(() => stuck.future), null), throwsA(isA<TimeoutException>()));
     expect(await queue.enqueue(() async {}, () async => 42, null), 42);
+    expect(prepared, isFalse);
+    expect(started, isFalse);
   });
 
   test('仅 Wi-Fi 在缓存过期后重查，移动网络和插件异常均不放行', () async {
