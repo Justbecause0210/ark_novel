@@ -54,6 +54,7 @@ jobs:
           bash .github/scripts/test-pr-platforms.sh
           bash .github/scripts/test-release-metadata.sh
           bash .github/scripts/test-branches.sh
+          bash .github/scripts/test-build.sh
           python3 -B -m unittest discover -s tool/release
           bash -n tool/release/android.sh
           bash -n tool/release/macos.sh
