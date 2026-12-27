@@ -374,6 +374,31 @@ void main() {
       expect(sw.elapsedMilliseconds, lessThan(2000), reason: '应通过 Isolate.kill(immediate) 迅速终止，而不是卡死在灾难性回溯中');
     });
 
+    test('单书替换在简体和繁体的缓存全文搜索中只对目标书生效', () async {
+      final dir = Directory.systemTemp.createTempSync('ark_search_scope_');
+      addTearDown(() async {
+        await Hive.close();
+        dir.deleteSync(recursive: true);
+      });
+      Hive.init(dir.path);
+      final box = await Hive.openBox('session');
+      await box.put('rules', [
+        {'p': '初名', 'r': '旧称', 'e': true, 'a': '', 'id': 'global'},
+        {'p': '旧称', 'r': '新名', 'e': true, 'a': '41', 'id': 'local'},
+      ]);
+      for (final hant in [null, Hant.parse('旧\t舊\n称\t稱', '')]) {
+        for (final aid in ['41', '42']) {
+          final result = await BookSearchEngine.search(
+            aid: aid, catalogue: [CatVolume(title: '卷', chapters: [CatChapter(title: '章', cid: '1')])],
+            query: aid == '41' ? '新名' : '旧称', hant: hant, isCached: (_, _) => true,
+            chapterLoader: (_, _) async => Content(text: '初名登场。', images: const []),
+          );
+          expect(result.error, isNull);
+          expect(result.totalHits, 1, reason: '书号 $aid，繁体 ${hant != null}');
+        }
+      }
+    });
+
     test('后台 Isolate 正确应用正文替换规则与繁简转换，且命中偏移与阅读器管线对齐', () async {
       final dir = Directory.systemTemp.createTempSync('ark_search_rules_test_');
       addTearDown(() async {

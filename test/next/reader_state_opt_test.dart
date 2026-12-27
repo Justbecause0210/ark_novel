@@ -847,6 +847,17 @@ void main() {
     return container.listen(chapterProvider((aid, cid)).future, (_, _) {}).read();
   }
 
+  test('单书替换仅改写指定书的正文，全局规则保持原有顺序', () async {
+    await ReplaceRules.save(const [
+      ReplaceRule(id: 'before', pattern: '初名', replacement: '原名'),
+      ReplaceRule(id: 'local', aid: '41', pattern: '原名', replacement: '别名'),
+      ReplaceRule(id: 'after', pattern: '别名', replacement: '新名'),
+    ]);
+    expect((await loadChapter('41', '1', '初名登场。')).text.trim(), '新名登场。');
+    expect((await loadChapter('42', '1', '初名登场。')).text.trim(), '原名登场。');
+    expect(ReplaceRules.apply('初名'), '原名');
+  });
+
   testWidgets('未装扩展时接管预取返回的版权提示，既不缓存也不更新进度和历史', (t) async {
     await t.runAsync(ChapterCache.ensureTextReady);
     final network = _PendingPage();
