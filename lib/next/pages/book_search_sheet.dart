@@ -113,14 +113,14 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
   final List<BookSearchHit> _pendingHits = [];
   BookSearchCancelToken? _cancel;
   bool _searching = false;
-  String _resultsQuery = '';
+  String _query = '';
   int _scanned = 0;
   int _total = 0;
   int _totalHits = 0;
   bool _truncated = false;
   String? _error;
   final List<BookSearchHit> _hits = [];
-  final List<_SearchRow> _rows = [];
+  List<_SearchRow> _rows = [];
   String? _lastGroupCid;
   int _lastGroupHeaderIndex = -1;
   int _lastGroupCount = 0;
@@ -148,8 +148,17 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
     super.dispose();
   }
 
-  void _scheduleSearch() {
-    _debounce?.cancel();
+  void _scheduleSearch(String text) {
+    final q = text.trim();
+    if (q == _query) return;
+
+    // 改词立即终止旧扫描，只有新搜索需要防抖。原有的停止按钮仍可取消这次等待。
+    _cancelSearch();
+    setState(() {
+      _resetResults(q);
+      if (q.isEmpty) _searching = false;
+    });
+    if (q.isEmpty) return;
     _debounce = Timer(const Duration(milliseconds: 260), () {
       if (mounted) _runSearch();
     });
@@ -164,14 +173,14 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
   }
 
   void _resetResults(String query) {
-    _resultsQuery = query;
+    _query = query;
     _scanned = 0;
     _total = 0;
     _totalHits = 0;
     _truncated = false;
     _error = null;
     _hits.clear();
-    _rows.clear();
+    _rows = [];
     _lastGroupCid = null;
     _lastGroupHeaderIndex = -1;
     _lastGroupCount = 0;
@@ -226,14 +235,9 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
   }
 
   void _stopSearch() {
-    // 输入已变化但防抖还未触发时，列表和待刷新的命中仍属于上一个关键词。
-    final keep = _controller.text.trim() == _resultsQuery;
-    if (keep) _flushPendingProgress();
+    _flushPendingProgress();
     _cancelSearch();
-    setState(() {
-      _searching = false;
-      if (!keep) _resetResults('');
-    });
+    setState(() => _searching = false);
   }
 
   Future<void> _runSearch() async {
@@ -336,9 +340,13 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
     final totalCat = widget.catalogue.fold<int>(0, (a, v) => a + v.chapters.length);
     final cachedCount = ChapterCache.count(widget.aid);
     final q = _controller.text.trim();
+    // 淡出中的列表仍可能构建行或收到点击，始终使用它所属的那批结果。
+    final rows = _rows;
 
     String statusText;
-    if (_searching) {
+    if (_debounce != null) {
+      statusText = '等待输入完成…';
+    } else if (_searching) {
       statusText = _scope == BookSearchScope.currentChapter
           ? '正在搜索当前章，已找到 $_totalHits 处…'
           : '正在搜索 $_scanned/$_total 章已缓存章节，已找到 $_totalHits 处…';
@@ -369,11 +377,10 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
               controller: _controller,
               autofocus: widget.initialQuery.trim().isEmpty,
               textInputAction: TextInputAction.search,
-              onChanged: (_) {
-                setState(() {});
-                _scheduleSearch();
+              onChanged: _scheduleSearch,
+              onSubmitted: (text) {
+                if (_cancel == null || text.trim() != _query) _runSearch();
               },
-              onSubmitted: (_) => _runSearch(),
               decoration: InputDecoration(
                 isDense: true,
                 prefixIcon: const Icon(Icons.search, size: 20),
@@ -463,7 +470,7 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
             child: AppCrossfade(
               fill: true,
               duration: AppMotion.fast,
-              child: _rows.isEmpty
+              child: rows.isEmpty
                   ? ListView(
                       key: const ValueKey('book-search-empty'),
                       controller: widget.scrollController,
@@ -471,7 +478,7 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
                         Padding(
                           padding: const EdgeInsets.fromLTRB(24, 64, 24, 24),
                           child: Text(
-                            q.isEmpty
+                            q.isEmpty || _debounce != null
                                 ? (_scope == BookSearchScope.allCached && cachedCount == 0
                                       ? '还没有已缓存的章节。\n可先在书籍详情页缓存章节或阅读后再搜全书。'
                                       : '支持关键词检索与正则多词检索（例如：角色名|别名）。')
@@ -492,9 +499,9 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
                       key: const ValueKey('book-search-results'),
                       controller: widget.scrollController,
                       padding: const EdgeInsets.only(bottom: 24),
-                      itemCount: _rows.length,
+                      itemCount: rows.length,
                       itemBuilder: (context, i) {
-                        final row = _rows[i];
+                        final row = rows[i];
                         if (row is _GroupHeaderRow) {
                           final heading = row.volTitle.isNotEmpty && row.chapterTitle.isNotEmpty
                               ? '${row.volTitle} · ${row.chapterTitle}'
@@ -516,7 +523,7 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
                         final hit = (row as _HitRow).hit;
                         return InkWell(
                           onTap: () {
-                            if (_controller.text.trim() != _resultsQuery) return;
+                            if (!context.mounted || !identical(rows, _rows) || _controller.text.trim() != _query) return;
                             Navigator.pop(context);
                             widget.onSelectHit(hit);
                           },

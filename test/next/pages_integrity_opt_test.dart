@@ -602,7 +602,13 @@ void main() {
     expect(find.byIcon(Icons.download_for_offline_outlined), findsNothing);
   });
 
-  Future<void> openSearch(WidgetTester tester, List<CatVolume> catalogue, {bool regex = false, String? currentText}) async {
+  Future<void> openSearch(
+    WidgetTester tester,
+    List<CatVolume> catalogue, {
+    bool regex = false,
+    String? currentText,
+    ValueChanged<BookSearchHit>? onSelect,
+  }) async {
     await tester.pumpWidget(app(const Scaffold()));
     unawaited(showBookSearchSheet(
       tester.element(find.byType(Scaffold)),
@@ -613,11 +619,20 @@ void main() {
       currentCid: currentText == null ? null : 'a',
       currentChapterText: currentText,
       initialScope: BookSearchScope.allCached,
-      onSelectHit: (_) {},
+      onSelectHit: onSelect ?? (_) {},
     ));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump(const Duration(milliseconds: 400));
+  }
+
+  Future<void> waitForSearchText(WidgetTester tester, String text) async {
+    final target = find.text(text);
+    for (var i = 0; i < 100 && target.evaluate().isEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(target, findsOneWidget);
   }
 
   for (final changed in [true, false]) {
@@ -627,14 +642,17 @@ void main() {
       try {
         // 当前章足够大可单独返回首批命中，下一章仍在等待缓存队列。
         await openSearch(tester, _novel().catalogue, currentText: '正文${'甲' * (256 << 10)}');
-        final heading = find.text('卷一 · 章节a');
-        for (var i = 0; i < 100 && heading.evaluate().isEmpty; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
-          await tester.pump(const Duration(milliseconds: 20));
+        await waitForSearchText(tester, '卷一 · 章节a');
+        if (changed) {
+          await tester.showKeyboard(find.byType(TextField));
+          tester.testTextInput.updateEditingValue(
+            const TextEditingValue(text: 'xin', selection: TextSelection.collapsed(offset: 3), composing: TextRange(start: 0, end: 3)),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(find.text('卷一 · 章节a'), findsNothing);
+          expect(find.textContaining('已找到 1 处'), findsNothing);
         }
-        expect(heading, findsOneWidget);
-        if (changed) await tester.enterText(find.byType(TextField), '新关键词');
-        await tester.pump();
         await tester.tap(find.text('停止'));
         await tester.pump(const Duration(milliseconds: 300));
       } finally {
@@ -646,6 +664,51 @@ void main() {
       expect(find.byType(LinearProgressIndicator), findsNothing);
     });
   }
+
+  testWidgets('改词后立即改回也要重新防抖，旧命中不能跳转，同词提交只在完成后重搜', (tester) async {
+    await tester.runAsync(() => cache('b'));
+    final release = await holdCache(tester);
+    final field = find.byType(TextField);
+    BookSearchHit? picked;
+    try {
+      await openSearch(tester, _novel().catalogue, currentText: '正文${'甲' * (256 << 10)}', onSelect: (hit) => picked = hit);
+      const progress = '正在搜索 1/2 章已缓存章节，已找到 1 处…';
+      await waitForSearchText(tester, progress);
+      final snippet = find.textContaining('正文甲', findRichText: true);
+      final oldTap = tester.widget<InkWell>(find.ancestor(of: snippet, matching: find.byType(InkWell)).first).onTap!;
+      await tester.enterText(field, '新词');
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.enterText(field, '正文');
+      oldTap();
+      expect(picked, isNull);
+      await tester.pump(const Duration(milliseconds: 259));
+      expect(find.text('等待输入完成…'), findsOneWidget);
+      expect(find.text(progress), findsNothing);
+      expect(snippet, findsNothing);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(find.text('等待输入完成…'), findsNothing);
+      await waitForSearchText(tester, progress);
+
+      await tester.enterText(field, ' 正文 ');
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text(progress), findsOneWidget);
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pump();
+      expect(find.text(progress), findsOneWidget);
+    } finally {
+      await tester.runAsync(release);
+    }
+    await waitForSearchText(tester, '已搜索 2/2 章已缓存章节，共找到 2 处');
+    await tester.runAsync(() => ChapterCache.removeChapters('1', ['b'], compact: false));
+    await tester.showKeyboard(field);
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await waitForSearchText(tester, '已搜索 1/2 章已缓存章节，共找到 1 处');
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('正文甲', findRichText: true));
+    await tester.pumpAndSettle();
+    expect(picked?.cid, 'a');
+    expect(picked?.offset, 0);
+  });
 
   testWidgets('停止搜索同时取消输入防抖和旧任务，等待中的非法正则不会自动执行', (tester) async {
     await tester.runAsync(() => cache('a'));
