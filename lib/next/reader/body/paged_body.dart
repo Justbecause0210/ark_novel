@@ -227,7 +227,14 @@ class _PagedBodyState extends State<PagedBody> {
     _cur = widget.startOffset;
     _anchor = widget.startOffset;
     widget.highlight?.addListener(_onHighlight);
+    PaintingBinding.instance.systemFonts.addListener(_onFontsChanged);
     _bindNav();
+  }
+
+  // 同名字体的字形也可能变化。仅丢弃测量结果，等下一次布局时再排版。
+  void _onFontsChanged() {
+    _layoutSig = null;
+    PaginateCache.clear();
   }
 
   @override
@@ -256,6 +263,7 @@ class _PagedBodyState extends State<PagedBody> {
   void dispose() {
     widget.nav?.unbind(this);
     widget.highlight?.removeListener(_onHighlight);
+    PaintingBinding.instance.systemFonts.removeListener(_onFontsChanged);
     _controller?.dispose();
     super.dispose();
   }
@@ -371,6 +379,7 @@ class _PagedBodyState extends State<PagedBody> {
     final layoutStyle = PaginateCache.normalizeStyle(widget.style);
     return PaginateCache.paginateCached(
       text: c.text,
+      chapter: c,
       style: layoutStyle,
       size: size,
       title: title,

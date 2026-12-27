@@ -20,7 +20,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/services.dart' show MethodChannel, SystemChannels;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -32,6 +32,7 @@ Widget _paged(Chapter chapter, ReaderNav nav, {
   bool curl = false,
   bool dual = false,
   int start = 0,
+  double gap = 0,
   String title = '',
   String? cover,
   ChapterPeek? previous,
@@ -39,7 +40,7 @@ Widget _paged(Chapter chapter, ReaderNav nav, {
   InlineSpan Function(int, int, (int, int)?)? span,
   bool selectable = false,
 }) => MaterialApp(home: PagedBody(
-  chapter: chapter, nav: nav, style: _style, margin: 22, title: title, curl: curl, dual: dual, animate: false,
+  chapter: chapter, nav: nav, style: _style, margin: 22, title: title, curl: curl, dual: dual, animate: false, paragraphSpacing: gap,
   prevChapter: previous, lead: 1, volumeCover: cover, startOffset: start, color: Colors.black, background: Colors.white, showFooter: false,
   spanOf: (a, b) => TextSpan(text: chapter.text.substring(a, b), style: _style), spanOfHighlight: span, highlight: highlight,
   onOffset: (_) {}, onEnd: () {}, onPrev: null, onNext: null, onTapZone: () {}, onMark: (_) {}, hasSelection: () => false,
@@ -206,6 +207,27 @@ void main() {
       expect(a.viewport.height, greaterThanOrEqualTo(604));
       expect(await a.obtainKey(ImageConfiguration.empty), isNot(await provider(const Size(1200, 900)).obtainKey(ImageConfiguration.empty)));
     }
+  });
+
+  testWidgets('分页阅读收到字体更新后丢弃同名版面，退出后解除监听', (t) async {
+    PaginateCache.clear();
+    addTearDown(PaginateCache.clear);
+    _resize(t, const Size(320, 400));
+    final chapter = Chapter(text: '这是一个会折成多行的段落，测试同名字体重新载入。\n' * 10, images: const [], marks: const []);
+    final nav = ReaderNav();
+    Future<ByteData?> fontsChanged() => t.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'flutter/system', SystemChannels.system.codec.encodeMessage(const {'type': 'fontsChange'}), (_) {});
+    await t.pumpWidget(_paged(chapter, nav, gap: 8));
+    await t.pumpAndSettle();
+    expect(PaginateCache.debugMeasuredParagraphs, 10);
+    await fontsChanged();
+    expect(PaginateCache.debugMeasuredParagraphs, 0);
+    await t.pumpWidget(_paged(chapter, nav, gap: 8));
+    await t.pumpAndSettle();
+    expect(PaginateCache.debugMeasuredParagraphs, 10);
+    await t.pumpWidget(const SizedBox());
+    await fontsChanged();
+    expect(PaginateCache.debugMeasuredParagraphs, 10);
   });
 
   for (final curl in [false, true]) {
