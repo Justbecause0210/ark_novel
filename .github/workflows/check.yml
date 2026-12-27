@@ -4,12 +4,11 @@ name: Check
 on:
   pull_request:
     branches: [main]
-  # 在 main 保存可供后续 PR 恢复的缓存。依赖或构建工具变化时立即刷新。
+  # PR 已检查工作流和脚本。仅在依赖或原生构建配置变化时再为 main 预热缓存。
+  # 单独升级 Flutter SDK 或更换缓存键后，可用 workflow_dispatch 主动预热。
   push:
     branches: [main]
     paths:
-      - '.github/workflows/check.yml'
-      - '.github/scripts/**'
       - 'pubspec.lock'
       - 'android/**/*.gradle.kts'
       - 'android/gradle.properties'

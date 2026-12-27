@@ -64,6 +64,8 @@ gh pr merge --auto --merge --delete-branch --body ""
 
 PR 用合并提交保留用户可见的更新条目。合并正文留空，避免日志重复。CI 对纯说明文档、截图和校验通过的发版元数据跳过 Flutter 步骤，业务变更按路径选平台。发布脚本、依赖及关键平台适配层改动检查三端，定时任务每周全量编译。
 
+合入 `main` 后，只有 `pubspec.lock`、Gradle 构建配置、Podfile 或 CMakeLists.txt 等缓存输入变化时，才会自动重跑 Check 预热三端缓存。只改工作流或检查脚本的 PR 仍会检查三端。单独升级 Flutter SDK 或更换缓存键时，可在 Actions → Check → Run workflow 选择 `main` 主动预热。
+
 ### 合并后清理
 
 **每个项目/任务收尾前必须清理自己创建的所有临时 worktree**（包括并行子进程生成的工作区和临时分支）。先确认改动已完整合入当前任务分支且目标目录干净，再执行 `git worktree remove <工作区路径>` 并删除对应临时分支，最后运行 `git worktree prune`。严禁触碰其他任务或仍有未提交改动的工作区。
