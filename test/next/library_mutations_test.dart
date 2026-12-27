@@ -15,6 +15,7 @@ import 'package:ark_novel/next/data.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/session.dart';
+import 'package:ark_novel/next/sync.dart';
 
 class _Session extends SessionController {
   @override
@@ -96,6 +97,47 @@ void main() {
   LibraryController library() => container.read(libraryProvider.notifier);
   void login() => (container.read(sessionProvider.notifier) as _Session).set(loggedIn);
   BookshelfNovelInfo remote(String aid, String bid) => BookshelfNovelInfo(aid: aid, bid: bid, url: '', title: aid, img: '');
+
+  test('跨书架的不同书共用操作编号时，停止对账且不发送排队操作', () async {
+    await library().add('3', '保留', '');
+    login();
+    api.books = [remote('1', '9001')];
+    api.otherShelves[2] = [remote('2', '9001')];
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), contains('书架'));
+    expect(api.adds, isEmpty);
+    expect(api.removes, isEmpty);
+    expect(LibraryStore.aids(), ['3']);
+    expect((box.get('lib:ops') as Map).keys, ['3']);
+  });
+
+  Future<void> deleteOnPeer() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await Sync.merge({'v': 3, 'device': 'peer', 'at': now, 'books': {}, 'tomb': {'lib:1': now + 1000}});
+    expect(LibraryStore.contains('1'), isFalse);
+  }
+
+  test('同步移出本机待加的书后，登录再对账不会把它加入网站', () async {
+    await library().add('1', '离线添加', '');
+    await deleteOnPeer();
+    expect(box.get('lib:ops'), isEmpty);
+    login();
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.adds, isEmpty);
+    expect(api.removes, isEmpty);
+    expect(LibraryStore.contains('1'), isFalse);
+  });
+
+  test('同步移出已发出加入请求的书后，核对网站返回的编号再移出', () async {
+    await library().add('1', '离线添加', '');
+    await box.put('lib:ops', {'1': {'op': 'add', 'phase': 'sent'}});
+    await deleteOnPeer();
+    login();
+    api.books = [remote('1', '9001')];
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.adds, isEmpty);
+    expect(api.removes, ['9001']);
+    expect(LibraryStore.contains('1'), isFalse);
+  });
 
   test('恢复 A 书架到 B：清掉两边旧操作，首次对账前移除只使用 B 返回的 bid', () async {
     await box.putAll({
@@ -242,6 +284,58 @@ void main() {
     login();
     await library().remove(['1']);
     expect(api.removes, isEmpty);
+  });
+
+  test('切换账号后首项移出失败，后续推送不能把第二本的旧账号编号发出去', () async {
+    await box.putAll({
+      'lib:imported': 'previous',
+      'lib:books': {for (final id in ['1', '2']) id: LibBook(aid: id, title: id, img: '', bid: 'A-$id').toMap()},
+    });
+    login();
+    await library().remove(['1', '2']);
+    api.books = [remote('1', 'B-1'), remote('2', 'B-2')];
+    api.removeError = const Wenku8ActionRejectedException('稍后再试');
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), contains('稍后再试'));
+    api.removeError = null;
+    final pushed = box.watch(key: 'lib:ops').firstWhere((e) => !(e.value as Map).containsKey('3'));
+    await library().add('3', '触发普通推送', '');
+    await pushed;
+    await box.flush();
+    expect(api.adds, ['3']);
+    expect(api.removes, ['B-1']);
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.removes, ['B-1', 'B-1', 'B-2']);
+  });
+
+  test('时钟落后时移出远端书、重新加入或撤销移出后，重放旧快照保留本机操作', () async {
+    final future = DateTime.now().millisecondsSinceEpoch + 60000;
+    final book = LibBook(aid: '1', title: '一', img: '', added: future);
+    final old = {'v': 1, 'device': 'peer', 'books': {'1': book.toMap()}};
+    await Sync.merge(old);
+    await library().remove(['1']);
+    await Sync.merge(old);
+    expect(LibraryStore.contains('1'), isFalse);
+    final gone = {'v': 1, 'device': 'peer', 'books': {}, 'tomb': {'lib:1': future, 'lib:2': future}};
+    await Sync.merge(gone);
+    await library().restore([book]);
+    await library().add('2', '二', '');
+    await Sync.merge(gone);
+    expect(LibraryStore.aids(), unorderedEquals(['1', '2']));
+  });
+
+  test('时钟落后时网站对账移出的书不复活，新导入的书不被旧删除记录移走', () async {
+    final future = DateTime.now().millisecondsSinceEpoch + 60000;
+    final book = LibBook(aid: '1', title: '一', img: '', added: future, bid: 'B-1');
+    await box.putAll({
+      'lib:imported': loggedIn.user.uid,
+      'lib:books': {'1': book.toMap()},
+      'sync:tomb': {'lib:2': future},
+    });
+    login();
+    api.books = [remote('2', 'B-2')];
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    await Sync.merge({'v': 1, 'device': 'peer', 'books': {'1': book.toMap()}, 'tomb': {'lib:2': future}});
+    expect(LibraryStore.aids(), ['2']);
   });
 
   test('B 首次同步前加入的书不会在切回 A 后发给 A', () async {

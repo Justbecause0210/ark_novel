@@ -253,6 +253,24 @@ void main() {
     expect(Wenku8Parser.coverUrl('1973'), 'https://img.wenku8.com/image/1/1973/1973s.jpg');
     expect(Wenku8Parser.coverUrl('10086'), 'https://img.wenku8.com/image/10/10086/10086s.jpg');
   });
+  test('书架数据行缺失勾选框，居中且标题含书名也不能当表头跳过', () {
+    final broken = fixture('bookshelf.html')
+        .replaceFirst('<tr><td><input type="checkbox" name="checkid[]" value="9001">', '<tr align="center"><td>')
+        .replaceFirst('测试小说一', '书名待定');
+    expect(() => Wenku8Parser.bookshelf(broken, 0), throwsA(isA<Wenku8UnexpectedPageException>()));
+  });
+
+  test('书架操作编号不可重复，也不能与链接不符', () {
+    final valid = fixture('bookshelf.html');
+    for (final page in [
+      valid.replaceAll('9002', '9001'),
+      valid.replaceFirst('value="9002"', 'value="1234"'),
+      valid.replaceFirst('bid=9002', 'bid=1234&bid=9002'),
+    ]) {
+      expect(() => Wenku8Parser.bookshelf(page, 0), throwsA(isA<Wenku8UnexpectedPageException>()));
+    }
+  });
+
   test('书号可位于查询末尾，维护页、截断页和部分坏行不作为书架快照', () {
     final valid = fixture('bookshelf.html');
     expect(Wenku8Parser.bookshelf(valid.replaceAll(RegExp(r'&bid=\d+'), ''), 0).list.map((b) => b.aid), ['1973', '12']);
