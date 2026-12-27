@@ -530,7 +530,7 @@ class Backup {
         final mine = LibraryStore.snapshot();
         for (final b in (e.value as Map).entries) {
           if (!mine.containsKey(b.key) && !Sync.isDeleted('lib:${b.key}', ((b.value as Map)['added'] as int?) ?? 0)) {
-            mine[b.key as String] = b.value as Map;
+            mine[b.key as String] = Map.of(b.value as Map)..remove('bid');
             books++;
           }
         }
