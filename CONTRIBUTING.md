@@ -24,10 +24,13 @@ git fetch --prune origin
 ```bash
 flutter pub get --enforce-lockfile
 flutter run -t lib/next/main.dart --dart-define=cronetHttpNoPlay=true
+./tool/build.sh test test/next/sentences_test.dart   # 迭代时只跑指定测试
 ./tool/build.sh check     # 静态分析和全部 Flutter 测试
 ./tool/build.sh android   # Android arm64
 ./tool/build.sh macos     # Apple 芯片 Mac
 ```
+
+调试时可在 `./tool/build.sh test` 后一次列出多个测试文件。首次运行或依赖清单、锁文件有更新时，脚本先按锁文件准备依赖。测试遇到首个失败即停，输出失败详情和汇总。切换 Flutter SDK 或移除本地依赖覆盖后，先运行 `flutter pub get --enforce-lockfile`。提交前仍要执行 `./tool/build.sh check`，完成静态分析和全量测试。
 
 在 Windows 的 PowerShell 中运行以下命令。
 
@@ -114,5 +117,6 @@ bash tool/branches.sh --apply   # 再次核对、备份并删除本地候选
 bash .github/scripts/test-pr-platforms.sh
 bash .github/scripts/test-release-metadata.sh
 bash .github/scripts/test-branches.sh
+bash .github/scripts/test-build.sh
 python3 -B -m unittest discover -s tool/release
 ```
