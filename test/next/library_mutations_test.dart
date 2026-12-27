@@ -307,6 +307,37 @@ void main() {
     expect(api.removes, ['B-1', 'B-1', 'B-2']);
   });
 
+  test('时钟落后时移出远端书、重新加入或撤销移出后，重放旧快照保留本机操作', () async {
+    final future = DateTime.now().millisecondsSinceEpoch + 60000;
+    final book = LibBook(aid: '1', title: '一', img: '', added: future);
+    final old = {'v': 1, 'device': 'peer', 'books': {'1': book.toMap()}};
+    await Sync.merge(old);
+    await library().remove(['1']);
+    await Sync.merge(old);
+    expect(LibraryStore.contains('1'), isFalse);
+    final gone = {'v': 1, 'device': 'peer', 'books': {}, 'tomb': {'lib:1': future, 'lib:2': future}};
+    await Sync.merge(gone);
+    await library().restore([book]);
+    await library().add('2', '二', '');
+    await Sync.merge(gone);
+    expect(LibraryStore.aids(), unorderedEquals(['1', '2']));
+  });
+
+  test('时钟落后时网站对账移出的书不复活，新导入的书不被旧删除记录移走', () async {
+    final future = DateTime.now().millisecondsSinceEpoch + 60000;
+    final book = LibBook(aid: '1', title: '一', img: '', added: future, bid: 'B-1');
+    await box.putAll({
+      'lib:imported': loggedIn.user.uid,
+      'lib:books': {'1': book.toMap()},
+      'sync:tomb': {'lib:2': future},
+    });
+    login();
+    api.books = [remote('2', 'B-2')];
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    await Sync.merge({'v': 1, 'device': 'peer', 'books': {'1': book.toMap()}, 'tomb': {'lib:2': future}});
+    expect(LibraryStore.aids(), ['2']);
+  });
+
   test('B 首次同步前加入的书不会在切回 A 后发给 A', () async {
     final a = loggedIn.user.uid;
     final html = File('test/data/wenku8/fixtures/user_info.html').readAsStringSync().replaceFirst('>$a<', '>999999<');
