@@ -359,13 +359,16 @@ class LibraryController extends Notifier<LibraryState> {
     _refresh();
     final books = {...state.books};
     final removed = <String>[];
-    final claiming = _claimOps(_uid);
+    final uid = _uid;
+    final claiming = _claimOps(uid);
+    // 首次对账可能只推完部分操作。排队时就隔离旧账号编号，剩下的移出要等当前账号核对。
+    final bound = uid != null && _box.get('lib:imported') == uid;
     final ops = _ops();
     for (final aid in aids) {
       final b = books.remove(aid);
       if (b != null) {
         removed.add('lib:$aid');
-        _enqueue(ops, aid, {'op': 'remove', 'bid': b.bid});
+        _enqueue(ops, aid, {'op': 'remove', 'bid': bound ? b.bid : null});
       }
     }
     // 先在同一轮事件里提交全部改动，再等落盘；等待期间新增的书不能被旧 books 覆盖。

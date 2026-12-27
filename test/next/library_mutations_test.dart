@@ -286,6 +286,27 @@ void main() {
     expect(api.removes, isEmpty);
   });
 
+  test('切换账号后首项移出失败，后续推送不能把第二本的旧账号编号发出去', () async {
+    await box.putAll({
+      'lib:imported': 'previous',
+      'lib:books': {for (final id in ['1', '2']) id: LibBook(aid: id, title: id, img: '', bid: 'A-$id').toMap()},
+    });
+    login();
+    await library().remove(['1', '2']);
+    api.books = [remote('1', 'B-1'), remote('2', 'B-2')];
+    api.removeError = const Wenku8ActionRejectedException('稍后再试');
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), contains('稍后再试'));
+    api.removeError = null;
+    final pushed = box.watch(key: 'lib:ops').firstWhere((e) => !(e.value as Map).containsKey('3'));
+    await library().add('3', '触发普通推送', '');
+    await pushed;
+    await box.flush();
+    expect(api.adds, ['3']);
+    expect(api.removes, ['B-1']);
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.removes, ['B-1', 'B-1', 'B-2']);
+  });
+
   test('B 首次同步前加入的书不会在切回 A 后发给 A', () async {
     final a = loggedIn.user.uid;
     final html = File('test/data/wenku8/fixtures/user_info.html').readAsStringSync().replaceFirst('>$a<', '>999999<');
