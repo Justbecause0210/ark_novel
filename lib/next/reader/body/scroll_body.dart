@@ -107,7 +107,7 @@ class ScrollBody extends StatefulWidget {
 class _ScrollBodyState extends State<ScrollBody> {
   final _controller = ScrollController(keepScrollOffset: false);
   final _viewportKey = GlobalKey();
-  final _textList = GlobalKey();
+  var _textList = GlobalKey();
   final _imageList = GlobalKey();
   bool _internalJump = false;
   double? _scrollTarget;
@@ -119,6 +119,7 @@ class _ScrollBodyState extends State<ScrollBody> {
   Duration? _lastAutoReport;
   bool _reportScheduled = false;
   int _restoreToken = 0;
+  int? _headJumpToken;
   int? _settlingToken;
   Object? _layout;
   int? _layoutAnchor;
@@ -343,6 +344,14 @@ class _ScrollBodyState extends State<ScrollBody> {
         _pendingOffset = kToEnd;
         _restore(kToEnd, token, report: true);
       } else {
+        if (f == 0) {
+          final list = _textSliver;
+          final first = list?.firstChild;
+          // 远距离回章首时，SliverList 会倒序构建途经的每个块。至少能跳过 64 块才重建正文列表。
+          if (list != null && first != null && list.indexOf(first) >= 64 && !widget.hasSelection()) {
+            setState(() => _headJumpToken = token);
+          }
+        }
         _jumpWithoutReporting(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
         _settle(token);
       }
@@ -542,6 +551,11 @@ class _ScrollBodyState extends State<ScrollBody> {
       final token = ++_restoreToken;
       _afterLayout(token, () => _restore(anchor, token, report: initial && widget.reportInitialPosition, relayout: !initial));
     }
+    // 同一帧可能再次跳转。到布局时才换 key，让新导航仍能用原列表的坐标。
+    if (_headJumpToken == _restoreToken && _controller.hasClients && _controller.offset == 0 && !widget.hasSelection()) {
+      _textList = GlobalKey();
+    }
+    _headJumpToken = null;
     _layout = layout;
     final imgDecodeSize = Size(width, height);
     final head = hasText ? PaginateCache.headingHeightCached(widget.title, widget.style, width, options: widget.titleOptions) : 0.0;

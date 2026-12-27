@@ -87,6 +87,8 @@ class _OfflineImages extends Fake implements ImageStore {
 Widget _scroll(Chapter chapter, ReaderNav nav, {
   int start = 0,
   List<int>? reports,
+  SpanOf? span,
+  bool Function()? hasSelection,
   VoidCallback? onEnd,
   ValueNotifier<(int, int)?>? highlight,
   String title = '',
@@ -94,9 +96,9 @@ Widget _scroll(Chapter chapter, ReaderNav nav, {
   overrides: [imageStoreProvider.overrideWithValue(_OfflineImages())],
   child: MaterialApp(home: Scaffold(body: ScrollBody(
     chapter: chapter, nav: nav, style: _style, margin: 22, marginV: 8, paragraphSpacing: 4, title: title, highlight: highlight,
-    spanOf: (a, b) => TextSpan(text: chapter.text.substring(a, b), style: _style),
+    spanOf: span ?? (a, b) => TextSpan(text: chapter.text.substring(a, b), style: _style),
     startOffset: start, onOffset: reports?.add ?? (_) {}, onEnd: onEnd ?? () {}, onNext: () {}, onTapZone: () {},
-    onMark: (_) {}, hasSelection: () => false, wrap: (w) => w,
+    onMark: (_) {}, hasSelection: hasSelection ?? () => false, wrap: (w) => w,
   ))),
 );
 
@@ -520,6 +522,83 @@ void main() {
       }
     });
   }
+
+  testWidgets('长章拖回章首只构建开头的正文，首帧落点与继续滚动的进度一致', (t) async {
+    _resize(t, const Size(360, 300));
+    final text = List.generate(360, (i) => '第$i段${i.isEven ? '。' : '长短混排。' * 8}').join('\n');
+    final chapter = Chapter(text: text, images: const ['https://example.test/1'], marks: const []);
+    final nav = ReaderNav();
+    final reports = <int>[], built = <int>[];
+    final target = text.indexOf('第280段');
+    await t.pumpWidget(_scroll(chapter, nav, start: target, reports: reports, span: (a, b) {
+      built.add(a);
+      return TextSpan(text: text.substring(a, b), style: _style);
+    }));
+    await t.pumpAndSettle();
+    expect(reports, [target]);
+    final pos = _position(t);
+    final images = t.renderObject<RenderSliverList>(find.byType(SliverList, skipOffstage: false).last);
+    built.clear();
+    nav.toFraction!(0);
+    await t.pump();
+    expect(_position(t), same(pos));
+    expect(pos.pixels, 0);
+    expect(t.getTopLeft(find.text('第0段。', findRichText: true)).dy, closeTo(32, 0.01));
+    await t.pumpAndSettle();
+    expect(reports, [target, 0]);
+    expect(built, contains(0));
+    expect(built, everyElement(lessThan(text.indexOf('第40段'))));
+    expect(t.renderObject<RenderSliverList>(find.byType(SliverList, skipOffstage: false).last), same(images));
+    nav.next!();
+    await t.pumpAndSettle();
+    expect(reports.last, greaterThan(0));
+    nav.prev!();
+    await t.pumpAndSettle();
+    expect(reports.last, 0);
+  });
+
+  testWidgets('跳回章首被同帧定位打断时保留原列表和正确的目标段', (t) async {
+    _resize(t, const Size(360, 300));
+    final text = List.generate(360, (i) => '第$i段。').join('\n');
+    final chapter = Chapter(text: text, images: const [], marks: const []);
+    final nav = ReaderNav();
+    final reports = <int>[];
+    await t.pumpWidget(_scroll(chapter, nav, start: text.indexOf('第290段'), reports: reports));
+    await t.pumpAndSettle();
+    final list = t.renderObject<RenderSliverList>(find.byType(SliverList));
+    final preview = nav.previewOffset!(.55)!;
+    final start = text.lastIndexOf('\n', preview - 1) + 1;
+    reports.clear();
+    nav.toFraction!(0);
+    nav.toFraction!(.55);
+    await t.pumpAndSettle();
+    expect(reports, [start]);
+    expect(t.renderObject<RenderSliverList>(find.byType(SliverList)), same(list));
+    final line = text.substring(start, text.indexOf('\n', start));
+    expect(t.getTopLeft(find.text(line, findRichText: true)).dy, closeTo(8, 0.01));
+  });
+
+  testWidgets('保留选区或只回退一屏时复用原正文列表', (t) async {
+    _resize(t, const Size(360, 300));
+    final chapter = Chapter(text: '正文。\n' * 240, images: const [], marks: const []);
+    final nav = ReaderNav();
+    var selecting = true;
+    await t.pumpWidget(_scroll(chapter, nav, start: 640, hasSelection: () => selecting));
+    await t.pumpAndSettle();
+    final list = t.renderObject<RenderSliverList>(find.byType(SliverList));
+    for (final selected in [true, false]) {
+      selecting = selected;
+      if (!selected) {
+        nav.next!();
+        await t.pumpAndSettle();
+      }
+      expect(_position(t).pixels, greaterThan(0));
+      nav.toFraction!(0);
+      await t.pumpAndSettle();
+      expect(_position(t).pixels, 0);
+      expect(t.renderObject<RenderSliverList>(find.byType(SliverList)), same(list));
+    }
+  });
 
   testWidgets('打断微调后跳到章首，下一次微调从章首开始', (t) async {
     _resize(t, const Size(360, 300));
