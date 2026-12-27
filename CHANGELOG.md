@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.6](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.5...ark_novel-v1.14.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* 减少大书架检查更新前的等待 ([0b7e2c3](https://github.com/chenshi221/ark_novel/commit/0b7e2c375bcca575a3077e8c7f72a6b2aaf104c1))
+
 ## [1.14.5](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.4...ark_novel-v1.14.5) (2026-12-27)
 
 
