@@ -804,6 +804,8 @@ class TxtBuilder {
             ..writeln('简介：')
             ..writeln(safeDesc);
         }
+        // openWrite 异步打开文件，先写入书头并等待结果，避免等首章时打开错误无人接收。
+        await flush();
 
         final nonEmptyVols = [
           for (final v in volumes)
@@ -848,10 +850,14 @@ class TxtBuilder {
             onProgress?.call(done, totalChapters);
           }
         }
-        await flush();
-      } finally {
-        await sink.close();
+      } catch (_) {
+        // 写入失败时底层可能已经关闭，保留最初的异常和堆栈。
+        try {
+          await sink.close();
+        } catch (_) {}
+        rethrow;
       }
+      await sink.close();
       await tmpFile.rename(outFile.path);
     } catch (_) {
       try {
