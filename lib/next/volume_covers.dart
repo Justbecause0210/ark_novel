@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -33,8 +34,9 @@ class VolumeCoverQueue {
   static const _maxBgmConcurrent = 2;
   static const _sessionCap = 512;
   final _bgmTried = <(String, String)>{}; // 这次运行里已经按 Bangumi 补过（或者对不上）的卷
+  final _bgmRequested = <(String, String, String?)>{}; // 只记排队或补图中的显式请求，按请求顺序去重
   final _bgmFilling = <String>{};
-  final _bgmQueue = <String>[];
+  final _bgmQueue = <String>{};
   var _bgmRunning = 0;
   final _bgmFailed = <String>{}; // 连不上 Bangumi、图下不下来的书，这次运行不再试
   final _emptyTried = <(String, String, String?)>{}; // 之前记成 '' 但现在有插图章的卷，每个插图 cid 重抓一次
@@ -68,6 +70,7 @@ class VolumeCoverQueue {
   /// 清理长会话积累的辅助去重集合（保留活跃临时兜底封面），防止内存无限增长。
   void evictSessionCaches() {
     _bgmTried.clear();
+    _bgmRequested.clear();
     _bgmFailed.clear();
     _emptyTried.clear();
     _tempRequested.clear();
@@ -134,6 +137,7 @@ class VolumeCoverQueue {
     _bgmQueue.remove(aid);
     _bgmFailed.remove(aid);
     _bgmTried.removeWhere((k) => k.$1 == aid);
+    _bgmRequested.removeWhere((k) => k.$1 == aid);
     _emptyTried.removeWhere((k) => k.$1 == aid);
     _tempCovers.removeWhere((k, _) => k.$1 == aid);
     _tempRequested.removeWhere((k) => k.$1 == aid);
@@ -149,7 +153,15 @@ class VolumeCoverQueue {
   }
 
   /// 一卷的封面；这卷没有插图（比如短篇集）或者还没取到时用书的高清封面（第一卷的）。
-  String volCover(String aid, Vol v, String fallback) => get(aid, v) ?? bookCover(aid, fallback);
+  String volCover(String aid, Vol v, String fallback) {
+    final url = get(aid, v);
+    if (url != null) return url;
+    // 受限书可能由首卷兜底触发整书补图。只在这里记目标，避免 bookCover 抢占顺序。
+    if (_pendingCover(aid, v.title)) _addBounded(_bgmRequested, (aid, v.title, v.illus));
+    return bookCover(aid, fallback);
+  }
+
+  bool _pendingCover(String aid, String title) => _queue.contains((aid, title)) || _bgmQueue.contains(aid) || _bgmFilling.contains(aid);
 
   /// 这卷的封面，还没取过就排队去取（返回 null，若文库失败则返回临时 Bangumi 兜底）；没有插图、不在书架上的书也返回 null（只用网站的封面）。
   String? get(String aid, Vol v) {
@@ -241,7 +253,10 @@ class VolumeCoverQueue {
     return fallback;
   }
 
-  Future<void> _pump() => _pumping ??= _runPump().whenComplete(() => _pumping = null);
+  Future<void> _pump() => _pumping ??= _runPump().whenComplete(() {
+    _pumping = null;
+    _bgmRequested.removeWhere((k) => !_pendingCover(k.$1, k.$2));
+  });
 
   bool _unchanged(String aid, Vol original, String? url) {
     if (!LibraryStore.contains(aid) || Volumes.cover(aid, original.title) != url || Volumes.isManualCover(aid, original.title)) return false;
@@ -408,21 +423,46 @@ class VolumeCoverQueue {
   }
 
   void _enqueueBangumi(String aid) {
-    if (_bgmFailed.contains(aid) || _bgmFilling.contains(aid) || _bgmQueue.contains(aid)) return;
-    _bgmQueue.add(aid);
+    if (_bgmFailed.contains(aid) || _bgmFilling.contains(aid) || !_bgmQueue.add(aid)) return;
     Future.microtask(_pumpBangumi);
   }
 
   void _pumpBangumi() {
     if (_bgPauseCount > 0) return;
     while (_bgmRunning < _maxBgmConcurrent && _bgmQueue.isNotEmpty) {
-      final aid = _bgmQueue.removeAt(0);
-      if (_bgmFailed.contains(aid) || _bgmFilling.contains(aid)) continue;
+      final aid = _bgmQueue.first;
+      _bgmQueue.remove(aid);
       _bgmRunning++;
       _fillFromBangumi(aid).whenComplete(() {
+        _bgmRequested.removeWhere((k) => k.$1 == aid && !_pendingCover(aid, k.$2));
         _bgmRunning--;
         if (_bgmQueue.isNotEmpty) Future.microtask(_pumpBangumi);
       });
+    }
+  }
+
+  // 加载期间界面还会反复请求缺图的卷。每批每卷只查一次本地缓存，未命中不提前联网。
+  Future<void> _fillRequestedFromCache(String aid, Map<String, Vol> empty, Map<String, String> matched, Set<String> checked) async {
+    for (final request in _bgmRequested.where((r) => r.$1 == aid).toList()) {
+      final (_, title, illus) = request;
+      final v = empty[title];
+      if (v == null || v.illus != illus || !_bgmRequested.remove(request) || !checked.add(title)) continue;
+      final img = matched[title];
+      if (img == null || img.isEmpty || !_unchanged(aid, v, '')) continue;
+      // cached 只读当前显示版本。超分索引还没就绪时，交给 load 选择正确的版本并安排超分。
+      if (ImageStore.srSupported && (ImageStore.srAutoEnabled || wantsSr(img))) continue;
+      try {
+        final store = _ref.read(imageStoreProvider);
+        final current = store.decodeGuard(img);
+        final bytes = await store.cached(img);
+        if (bytes == null || !isValidImageBytes(bytes)) continue;
+        final url = await _trimBytes(img, bytes);
+        if (!current()) continue;
+        if (_unchanged(aid, v, '')) await Volumes.setCover(aid, title, url);
+        empty.remove(title);
+      } catch (_) {
+        // 本地缓存不可读或解码失败时仍按原顺序处理，不触发整书失败冷却。
+      }
     }
   }
 
@@ -438,7 +478,7 @@ class VolumeCoverQueue {
       final s = await _ref.read(bangumiProvider).series(aid);
       // 任务内去重不能受 512 项会话缓存淘汰影响，否则超长目录会一直重复扫描。
       final visited = <String>{};
-      while (true) {
+      while (LibraryStore.contains(aid)) {
         final vols = Volumes.of(aid);
         final empty = {
           for (final v in vols)
@@ -447,15 +487,19 @@ class VolumeCoverQueue {
         if (empty.isEmpty || s == null) break;
         // 拿所有卷去对（Bangumi 认不出卷号时要按全部正卷的顺序对），只用没插图的那些；正卷之外的（8.5 卷、外传）再按外传对
         final titles = [for (final v in vols) v.title];
-        for (final MapEntry(key: title, value: img) in {...matchExtraCovers(titles, s), ...matchVolumeCovers(titles, s.vols)}.entries) {
-          final volume = empty[title];
-          if (volume == null) continue;
+        final matched = {...matchExtraCovers(titles, s), ...matchVolumeCovers(titles, s.vols)};
+        final checked = <String>{};
+        for (final MapEntry(key: title, value: img) in matched.entries) {
+          final volume = empty.remove(title);
+          if (volume == null || !_unchanged(aid, volume, '')) continue;
           final url = await _trimmed(img);
           if (_unchanged(aid, volume, '')) await Volumes.setCover(aid, title, url);
+          // 保留首图和所有联网请求的原顺序，只在两张图之间提前发布已缓存的请求卷。
+          if (empty.length > 1 && _bgmRequested.isNotEmpty) await _fillRequestedFromCache(aid, empty, matched, checked);
         }
       }
     } catch (_) {
-      _addBounded(_bgmFailed, aid);
+      if (LibraryStore.contains(aid)) _addBounded(_bgmFailed, aid);
     } finally {
       _bgmFilling.remove(aid);
     }
@@ -495,13 +539,17 @@ class VolumeCoverQueue {
     if (url.isEmpty) return url;
     final bytes = await _ref.read(imageStoreProvider).load(url);
     try {
-      const full = ui.Rect.fromLTWH(0, 0, 1, 1);
-      final px = await CoverPixels.decode(bytes, maxSide: 800);
-      final r = await px.trimAsync(full, maxTrim: 0.1);
-      return r == full ? url : withCrop(url, r, auto: true);
+      return await _trimBytes(url, bytes);
     } catch (_) {
       return url;
     }
+  }
+
+  static Future<String> _trimBytes(String url, Uint8List bytes) async {
+    const full = ui.Rect.fromLTWH(0, 0, 1, 1);
+    final px = await CoverPixels.decode(bytes, maxSide: 800);
+    final r = await px.trimAsync(full, maxTrim: 0.1);
+    return r == full ? url : withCrop(url, r, auto: true);
   }
 
   /// 图片本来就要显示，下载后存在本机。
