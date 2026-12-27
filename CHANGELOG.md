@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.13](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.12...ark_novel-v1.14.13) (2026-12-27)
+
+
+### Bug Fixes
+
+* 修复手机阅读进度条首次拖动失效和切章后预览残留 ([8791192](https://github.com/chenshi221/ark_novel/commit/8791192616a8acbdcdfaf47e58365b39aafe515c))
+
 ## [1.14.12](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.11...ark_novel-v1.14.12) (2026-12-27)
 
 
