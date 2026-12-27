@@ -301,12 +301,18 @@ int _firstMarkOverlapping(List<Mark> marks, int target) {
   return lo;
 }
 
+// 绘制和点击共用同一章的划线快照。按起点排序时终点可能回退，前缀最大终点才可二分。
+final _highlightEnds = Expando<List<int>>();
+
 int _firstHighlightOverlapping(List<HighlightEntry> highlights, int target) {
+  if (highlights.length == 1) return highlights.first.end <= target ? 1 : 0;
+  var end = 0;
+  final ends = _highlightEnds[highlights] ??= [for (final h in highlights) end = math.max(end, h.end)];
   var lo = 0;
   var hi = highlights.length;
   while (lo < hi) {
     final mid = (lo + hi) >> 1;
-    if (highlights[mid].end <= target) {
+    if (ends[mid] <= target) {
       lo = mid + 1;
     } else {
       hi = mid;

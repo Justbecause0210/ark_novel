@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
 import 'package:ark_novel/next/hant.dart';
+import 'package:ark_novel/next/highlights.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/reader/page_physics.dart';
 import 'package:ark_novel/next/reader/paginator.dart';
@@ -282,6 +283,26 @@ void main() {
       t.view.physicalSize = size;
       await t.pumpAndSettle();
       expect(t.widget<PageView>(find.byType(PageView)).controller!.page, 5);
+    }
+  });
+
+  testWidgets('嵌套划线跨页后外层仍可见可点击，右端点不命中', (t) async {
+    final text = '山' * 120;
+    final chapter = Chapter(text: text, images: const [], marks: const []);
+    final highlights = placeHighlights(text, [
+      for (final (a, b) in [(2, 102), (12, 22)])
+        HighlightEntry(id: 'h$a', aid: 'a', cid: 'c', chapter: '章', start: a, end: b, quote: text.substring(a, b), at: 1),
+    ]);
+    final key = GlobalKey();
+    for (final start in [52, 102]) {
+      final span = buildSpan(chapter, start, start + 8, _style, {}, null, null, highlights);
+      await t.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: RichText(key: key, text: span)));
+      final paragraph = t.renderObject<RenderParagraph>(find.byKey(key));
+      final box = paragraph.getBoxesForSelection(const TextSelection(baseOffset: 0, extentOffset: 1)).single;
+      final hit = highlightAt(highlights, key, start, paragraph.localToGlobal(box.toRect().center));
+      final style = span.getSpanForPosition(const TextPosition(offset: 0))!.style;
+      expect(style?.decoration == TextDecoration.underline, start < 102);
+      expect(hit?.id, start < 102 ? 'h2' : null);
     }
   });
 
