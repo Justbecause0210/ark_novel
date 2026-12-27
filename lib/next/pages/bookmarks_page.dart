@@ -124,10 +124,11 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     final resolvedRadius = cardRadius.resolve(Directionality.of(context));
     final topRadius = BorderRadius.only(topLeft: resolvedRadius.topLeft, topRight: resolvedRadius.topRight);
     final bottomRadius = BorderRadius.only(bottomLeft: resolvedRadius.bottomLeft, bottomRight: resolvedRadius.bottomRight);
+    final stats = ReadingStatsView();
     // 拍平书籍头 + 单条书签 + 底部提示，交由 ListView.builder 按视口懒构建，避免一次性触发全部书签页码排版
     final rows = <_BmRow>[];
     for (final e in books.entries) {
-      final img = ReadingStats.info(e.key).img;
+      final img = stats.info(e.key).img;
       final coverUrl = queue.bookCover(e.key, img.isNotEmpty ? img : Wenku8Parser.coverUrl(e.key));
       rows.add(_BmHeaderRow(aid: e.key, book: LibraryStore.shown(e.key, e.value.first.book), count: e.value.length, coverUrl: coverUrl));
       for (var i = 0; i < e.value.length; i++) {

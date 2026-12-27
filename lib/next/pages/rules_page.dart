@@ -79,10 +79,10 @@ class _RulesPageState extends ConsumerState<RulesPage> {
     return true;
   }
 
-  Widget _row(ReplaceRule r) {
+  Widget _row(ReplaceRule r, ReadingStatsView stats) {
     final scheme = Theme.of(context).colorScheme;
     final replace = r.kind == RuleKind.replace;
-    final bookTitle = r.aid.isEmpty ? '' : LibraryStore.shown(r.aid, ReadingStats.info(r.aid).title);
+    final bookTitle = r.aid.isEmpty ? '' : LibraryStore.shown(r.aid, stats.info(r.aid).title);
     final scope = r.aid.isNotEmpty ? (bookTitle.isNotEmpty && !bookTitle.startsWith('#') ? ' · 仅《$bookTitle》' : ' · 仅本书') : ' · 全局';
     return Dismissible(
       key: ValueKey(r.id),
@@ -142,6 +142,7 @@ class _RulesPageState extends ConsumerState<RulesPage> {
       _swipeStarts.removeWhere((id, _) => _locate(rules, id) < 0);
     });
     final rules = ReplaceRules.allView();
+    final stats = ReadingStatsView();
     final replaces = [for (final r in rules) if (r.kind == RuleKind.replace) r];
     final marks = [for (final r in rules) if (r.kind != RuleKind.replace) r];
     return Scaffold(
@@ -158,9 +159,9 @@ class _RulesPageState extends ConsumerState<RulesPage> {
                 child: contentWidth(ListView(
                   padding: const EdgeInsets.only(bottom: 32),
                   children: [
-                    if (replaces.isNotEmpty) ...[const XGroupTitle('替换'), for (final r in replaces) _row(r)],
+                    if (replaces.isNotEmpty) ...[const XGroupTitle('替换'), for (final r in replaces) _row(r, stats)],
                     if (replaces.isNotEmpty && marks.isNotEmpty) const XDivider(),
-                    if (marks.isNotEmpty) ...[const XGroupTitle('着色与高亮'), for (final r in marks) _row(r)],
+                    if (marks.isNotEmpty) ...[const XGroupTitle('着色与高亮'), for (final r in marks) _row(r, stats)],
                   ],
                 )),
               ),
