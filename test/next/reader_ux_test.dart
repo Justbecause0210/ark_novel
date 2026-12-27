@@ -39,6 +39,7 @@ import 'package:ark_novel/next/reader/tts_notice.dart';
 import 'package:ark_novel/next/reader/reader_chrome.dart';
 import 'package:ark_novel/next/router.dart';
 import 'package:ark_novel/next/session.dart';
+import 'package:ark_novel/next/settings.dart' show readerPrefsProvider;
 import 'package:ark_novel/next/text.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
@@ -1786,6 +1787,92 @@ void main() {
       expect(chapter.excerptAt(1), '🌙台词 下一句');
       expect(chapter.excerptAt(chapter.text.length + 1), isEmpty);
       expect(const Chapter(text: '', images: ['cover'], marks: []).excerptAt(0), isEmpty);
+    });
+
+    group('手机阅读进度', () {
+      final android = TargetPlatformVariant.only(TargetPlatform.android);
+      final body = find.byType(ScrollBody);
+      final preview = find.byKey(const ValueKey('reader_scrub_preview'));
+      final undo = find.byIcon(Icons.undo_rounded).hitTestable();
+
+      Future<Rect> openProgress(WidgetTester t, String aid) async {
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = const Size(400, 750);
+        addTearDown(t.view.reset);
+        await openChapters(t, aid, _ChapterClient(), count: 0, mode: 0);
+        await t.tapAt(t.getCenter(body));
+        await t.pumpAndSettle();
+        expect(undo, findsNothing);
+        return t.getRect(find.byType(Slider));
+      }
+
+      Future<TestGesture> dragFromStart(WidgetTester t, Rect bounds) async {
+        final drag = await t.startGesture(bounds.centerLeft + const Offset(16, 0), pointer: 1);
+        await drag.moveTo(bounds.center);
+        await t.pump();
+        expect(preview, findsOneWidget);
+        return drag;
+      }
+
+      testWidgets('没有跳转历史时，首次拖到章首跨帧预览后松手才跳转', (t) async {
+        const aid = 'phone-scrub';
+        await t.runAsync(() => Hive.box('session').put('progress:$aid', ['1', 5100, 123]));
+        final bounds = await openProgress(t, aid);
+        final nav = t.widget<ScrollBody>(body).nav!;
+        final before = nav.scrollFraction!()!;
+        expect(before, greaterThan(0.5));
+        final drag = await t.startGesture(bounds.centerLeft + Offset(bounds.width * before, 0));
+        await drag.moveTo(bounds.centerLeft);
+        await t.pump();
+        expect(preview, findsOneWidget);
+        expect(nav.scrollFraction!(), before);
+        await drag.up();
+        await t.pumpAndSettle();
+        expect(nav.scrollFraction!(), 0);
+        expect(preview, findsNothing);
+        expect(undo, findsOneWidget);
+      }, variant: android);
+
+      for (final sameFrame in [false, true]) {
+        testWidgets('拖动时第二指切到已缓存的下一章，${sameFrame ? '同帧' : '跨帧'}松手不误跳或多记历史', (t) async {
+          final aid = 'scrub-switch-$sameFrame';
+          await t.runAsync(() => ChapterCache.put(aid, '2', Content(text: '第二章正文。' * 800, images: const [])));
+          final bounds = await openProgress(t, aid);
+          final container = ProviderScope.containerOf(t.element(body));
+          await pumpIoUntil(t, () => container.read(chapterProvider((aid, '2'))).hasValue);
+          final drag = await dragFromStart(t, bounds);
+          await t.tap(find.descendant(of: find.byKey(const ValueKey('reader_mac_progress')), matching: find.text('下一章')), pointer: 2);
+          await drag.moveBy(const Offset(20, 0));
+          if (!sameFrame) {
+            await t.pump();
+            await t.pump(const Duration(milliseconds: 32));
+          }
+          await drag.up();
+          await t.pumpAndSettle();
+          expect(t.widget<ScrollBody>(body).title, '第2章');
+          expect(t.widget<ScrollBody>(body).nav!.scrollFraction!(), 0);
+          await t.tapAt(t.getCenter(body));
+          await t.pumpAndSettle();
+          expect(preview, findsNothing);
+          await t.tap(undo);
+          await t.pumpAndSettle();
+          expect(t.widget<ScrollBody>(body).title, '第1章');
+        }, variant: android);
+      }
+
+      testWidgets('拖动中改为分页，不沿用滚动预览', (t) async {
+        final bounds = await openProgress(t, 'scrub-mode');
+        final drag = await dragFromStart(t, bounds);
+        final container = ProviderScope.containerOf(t.element(body));
+        container.read(readerPrefsProvider.notifier).preview(container.read(readerPrefsProvider).copyWith(mode: 1));
+        await drag.moveBy(const Offset(20, 0));
+        await t.pumpAndSettle();
+        await drag.up();
+        await t.pumpAndSettle();
+        expect(t.widget<PagedBody>(find.byType(PagedBody)).nav!.page.value.$1, 0);
+        expect(preview, findsNothing);
+        expect(undo, findsNothing);
+      }, variant: android);
     });
 
     for (final (mode, dual) in [(0, false), (1, false), (1, true)]) {

@@ -313,6 +313,13 @@ extension _MacReaderMenu on _ReaderPageState {
     final index = _chapterIndex[_cid] ?? -1;
     final width = MediaQuery.sizeOf(context).width;
     final boxWidth = phone ? math.min(560.0, width - 24) : math.min(680.0, width - 48);
+    // 切章到下一帧重建之间，旧滑块还可能收到移动或抬手事件。
+    final scrubKey = ValueKey((_cid, _epoch, prefs.mode));
+    bool current() => mounted && scrubKey.value == (_cid, _epoch, ref.read(readerPrefsProvider).mode);
+    void preview(double? value) {
+      if (current()) _slide.value = value;
+    }
+
     Widget chapterButton(String label, CatChapter? target) => TextButton(
       onPressed: target == null ? null : () => _jump(target.cid),
       style: TextButton.styleFrom(
@@ -388,6 +395,7 @@ extension _MacReaderMenu on _ReaderPageState {
                               child: Text(excerpt, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, color: fg)),
                             ),
                           Row(
+                            key: scrubKey,
                             children: [
                               chapterButton('上一章', prev),
                               Expanded(
@@ -395,15 +403,15 @@ extension _MacReaderMenu on _ReaderPageState {
                                     ? SliderTheme(
                                         data: _menuSlider(context, accent, palette),
                                         child: Listener(
-                                          onPointerCancel: (_) => _slide.value = null,
+                                          onPointerCancel: (_) => preview(null),
                                           child: Slider(
                                             min: 0,
                                             max: sliderMax.toDouble(),
                                             divisions: paged ? total - 1 : null,
                                             value: (slide ?? cur).clamp(0, sliderMax).toDouble(),
-                                            onChanged: (v) => _slide.value = v,
+                                            onChanged: preview,
                                             onChangeEnd: (v) {
-                                              if (_slide.value == null) return;
+                                              if (_slide.value == null || !current()) return;
                                               _slide.value = null;
                                               if (paged ? v.round() == pg.$1 : (v - cur).abs() < 0.0001) return;
                                               _markBack();

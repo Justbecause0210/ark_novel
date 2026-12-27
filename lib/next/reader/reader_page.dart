@@ -909,6 +909,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _pendingHighlight = highlight;
       _shown = null;
       _epoch++;
+      if (_macSidebar || _phoneMenu) _slide.value = null;
     });
   }
 
@@ -1330,6 +1331,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   @override
   Widget build(BuildContext context) {
     ref.listen(incognitoProvider, (_, _) => _tick());
+    if (_macSidebar || _phoneMenu) ref.listen(readerPrefsProvider.select((p) => p.mode), (_, _) => _slide.value = null);
     ref.listen<double>(
       readerPrefsProvider.select((p) => p.customBrightness ? p.brightness : -1.0),
       (_, want) => _applyBrightness(want),
