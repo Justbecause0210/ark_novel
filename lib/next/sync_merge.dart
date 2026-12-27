@@ -868,6 +868,14 @@ class SyncMerge {
         if (b['bid'] != null) {
           ops[aid] = {'op': 'remove', 'bid': b['bid']};
           opsChanged = true;
+        } else if (ops[aid] case {'op': 'add'}) {
+          // 只有未发送的加入能直接抵消。结果未知时先核对网站，不能沿用别处的编号。
+          if ((ops[aid] as Map)['phase'] == 'queued') {
+            ops.remove(aid);
+          } else {
+            ops[aid] = {'op': 'remove', 'phase': 'verify'};
+          }
+          opsChanged = true;
         }
         if (ReadingProgress.lastRead(aid) > tomb['lib:$aid']!) {
           try {

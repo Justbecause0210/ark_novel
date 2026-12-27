@@ -15,6 +15,7 @@ import 'package:ark_novel/next/data.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/session.dart';
+import 'package:ark_novel/next/sync.dart';
 
 class _Session extends SessionController {
   @override
@@ -107,6 +108,35 @@ void main() {
     expect(api.removes, isEmpty);
     expect(LibraryStore.aids(), ['3']);
     expect((box.get('lib:ops') as Map).keys, ['3']);
+  });
+
+  Future<void> deleteOnPeer() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await Sync.merge({'v': 3, 'device': 'peer', 'at': now, 'books': {}, 'tomb': {'lib:1': now + 1000}});
+    expect(LibraryStore.contains('1'), isFalse);
+  }
+
+  test('同步移出本机待加的书后，登录再对账不会把它加入网站', () async {
+    await library().add('1', '离线添加', '');
+    await deleteOnPeer();
+    expect(box.get('lib:ops'), isEmpty);
+    login();
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.adds, isEmpty);
+    expect(api.removes, isEmpty);
+    expect(LibraryStore.contains('1'), isFalse);
+  });
+
+  test('同步移出已发出加入请求的书后，核对网站返回的编号再移出', () async {
+    await library().add('1', '离线添加', '');
+    await box.put('lib:ops', {'1': {'op': 'add', 'phase': 'sent'}});
+    await deleteOnPeer();
+    login();
+    api.books = [remote('1', '9001')];
+    expect(await library().sync(force: true, details: false, shelfDelay: Duration.zero), isNull);
+    expect(api.adds, isEmpty);
+    expect(api.removes, ['9001']);
+    expect(LibraryStore.contains('1'), isFalse);
   });
 
   test('恢复 A 书架到 B：清掉两边旧操作，首次对账前移除只使用 B 返回的 bid', () async {
