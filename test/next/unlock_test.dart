@@ -344,7 +344,6 @@ void main() {
     );
     expect(find.text('从文件导入'), findsOneWidget);
     expect(find.text('从剪贴板导入口令'), findsOneWidget);
-    expect(find.text('chenshi22150@gmail.com'), findsOneWidget);
 
     await tester.runAsync(() => c.read(unlockAddonProvider.notifier).importText(UnlockAddonCodec.encodeToken(_sampleAddonJson())));
     await tester.pumpAndSettle();

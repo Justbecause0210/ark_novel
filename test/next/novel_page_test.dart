@@ -126,12 +126,10 @@ void main() {
 
   setUp(() {
     CoverImage.clearFailed();
-    CoverImage.clock = DateTime.now;
   });
 
   tearDownAll(() async {
     CoverImage.clearFailed();
-    CoverImage.clock = DateTime.now;
     try {
       await Hive.close().timeout(const Duration(seconds: 2));
     } catch (_) {}
@@ -482,18 +480,6 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(retried, 1);
-  });
-
-  test('CoverImage：失败记录使用 30s 短 TTL 并支持手动清除', () {
-    var now = DateTime(2026, 11, 22, 12, 0, 0);
-    CoverImage.clock = () => now;
-    const url = 'https://pic.wenku8.com/test/cover.jpg';
-    expect(CoverImage.isMarkedFailed(url), isFalse);
-    // 手动 clearFailed 幂等
-    CoverImage.clearFailed(url);
-    expect(CoverImage.isMarkedFailed(url), isFalse);
-    now = now.add(const Duration(seconds: 31));
-    expect(CoverImage.isMarkedFailed(url), isFalse);
   });
 
   test('novelProvider / readerNovelProvider / commentsProvider / repliesProvider：销毁时取消在途 CancelToken', () async {

@@ -28,6 +28,10 @@ void main() {
     await Hive.openBox('session');
   });
 
+  setUp(() async {
+    await Hive.box('session').clear();
+  });
+
   tearDownAll(() async {
     await Hive.close();
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);

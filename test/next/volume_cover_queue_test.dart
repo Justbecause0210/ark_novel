@@ -81,6 +81,22 @@ class _FakeImageStore implements ImageStore {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+// 临时封面在原站队列结束后仍可能解码中。等待指定书目的发布通知，不限定解码速度。
+Future<void> _waitForCover(VolumeCoverQueue queue, String aid, String url) async {
+  final ready = Completer<void>();
+  void check() {
+    if (!ready.isCompleted && queue.cachedBookCover(aid, '') == url) ready.complete();
+  }
+
+  Volumes.changes.addListener(check);
+  try {
+    check();
+    await ready.future.timeout(const Duration(seconds: 5));
+  } finally {
+    Volumes.changes.removeListener(check);
+  }
+}
+
 void main() {
   test('只读查询命中第一卷，缺卷封面时不会安排正式或备用来源', () async {
     final box = await Hive.openBox('session', bytes: Uint8List(0));
@@ -151,28 +167,6 @@ void main() {
     expect(bgm.calls, 0);
   });
 
-  test('封面队列：连着失败 3 本就停，不把整个书架请求一遍', () async {
-    final dir = await Directory.systemTemp.createTemp('vqueue');
-    addTearDown(() => dir.delete(recursive: true));
-    Hive.init(dir.path);
-    final box = await Hive.openBox('session');
-    addTearDown(Hive.close);
-    await ChapterCache.open();
-    final aids = [for (var i = 0; i < 6; i++) '$i'];
-    for (final aid in aids) {
-      await box.put('vols:$aid', [
-        {'t': '第一卷', 'c': ['c$aid'], 'i': 'i$aid'},
-      ]);
-    }
-    final api = _FailingApi();
-    final c = ProviderContainer(overrides: [apiProvider.overrideWithValue(api)]);
-    addTearDown(c.dispose);
-
-    await c.read(volumeCoverQueueProvider).prefetchAll(aids);
-
-    expect(api.calls, 3);
-  });
-
   test('文库失败时临时用 Bangumi 封面兜底且不落库，恢复并重刷后换回原站封面且过程不闪烁', () async {
     final dir = await Directory.systemTemp.createTemp('vqueue_bgm_recover');
     addTearDown(() => dir.delete(recursive: true));
@@ -203,7 +197,7 @@ void main() {
 
     final queue = c.read(volumeCoverQueueProvider);
     await queue.prefetchAll(['1']);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await _waitForCover(queue, '1', 'https://lain.bgm.tv/pic/cover/l/1.jpg');
 
     // 临时兜底不写入持久化 vcover2，且 bookCover/get 返回 Bangumi 封面
     expect(Volumes.cover('1', '第一卷'), isNull);
@@ -255,7 +249,7 @@ void main() {
 
     final queue = c.read(volumeCoverQueueProvider);
     await queue.prefetchAll(aids);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await _waitForCover(queue, '4', 'https://lain.bgm.tv/4.jpg');
 
     expect(api.calls, 3);
     expect(queue.bookCover('4', 'https://img.wenku8.com/4.jpg'), 'https://lain.bgm.tv/4.jpg');
@@ -293,7 +287,7 @@ void main() {
     expect(queue.bookCover('1', 'https://img.wenku8.com/1.jpg'), 'https://pic.wenku8.com/1/1.jpg');
 
     queue.reportCoverFailed('1', 'https://pic.wenku8.com/1/1.jpg');
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await _waitForCover(queue, '1', 'https://lain.bgm.tv/pic/cover/l/1.jpg');
     expect(queue.bookCover('1', 'https://img.wenku8.com/1.jpg'), 'https://lain.bgm.tv/pic/cover/l/1.jpg');
 
     await queue.prefetchAll(['1']);

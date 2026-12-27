@@ -674,6 +674,9 @@ void main() {
 
   testWidgets('缓存首帧损坏只自动重取一次，清掉原图、缩略图和所有解码尺寸', (tester) async {
     final store = images();
+    var now = DateTime(2026);
+    CoverImage.clock = () => now;
+    addTearDown(() => CoverImage.clock = DateTime.now);
     final broken = Uint8List.fromList(_png.take(46).toList());
     network.respond = (_) => broken;
     await tester.runAsync(() async {
@@ -689,13 +692,15 @@ void main() {
     await _pumpUntil(tester, () => ['imgcache', 'imgthumb'].every((dir) => Directory('${root.path}/$dir').listSync().isEmpty));
     await tester.pumpAndSettle();
     expect(network.urls, [_url, _url]);
+    now = now.add(const Duration(seconds: 29));
     expect(CoverImage.isMarkedFailed('http://img.example/cover.png#sr'), isTrue);
+    now = now.add(const Duration(seconds: 1));
+    expect(CoverImage.isMarkedFailed(_url), isFalse);
     expect(store.peek(_url), isNull);
     expect(store.peekThumb(_url), isNull);
     expect(PaintingBinding.instance.imageCache.pendingImageCount, 0);
     expect(await tester.runAsync(store.diskBytes), 0);
     network.respond = (_) => _png;
-    CoverImage.clearFailed(_url);
     await tester.pumpWidget(view(1));
     await _pumpUntil(tester, () => find.byType(RawImage).evaluate().isNotEmpty);
     expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
