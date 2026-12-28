@@ -1,4 +1,4 @@
-name: Build ArkNovel (Android, Windows & macOS)
+name: Build ArkNovel (Android & Windows)
 
 on:
   workflow_dispatch:
@@ -121,51 +121,3 @@ jobs:
         with:
           name: ArkNovel-${{ steps.version.outputs.app_version }}-Windows-x64
           path: build/windows/x64/runner/Release/
-
-  # 3. macOS 端（Apple 芯片 arm64，使用 CocoaPods 并打包为标准 DMG 磁盘映像）
-  build-macos:
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Extract App Version
-        id: version
-        run: |
-          RAW_VER=$(grep '^version:' pubspec.yaml | awk '{print $2}' | tr -d '\r')
-          SAFE_VER=$(echo "$RAW_VER" | tr '+' '-')
-          echo "app_version=$SAFE_VER" >> $GITHUB_OUTPUT
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.47.4'
-          channel: 'stable'
-          cache: true
-
-      - name: Use CocoaPods instead of SwiftPM
-        run: flutter config --no-enable-swift-package-manager
-
-      - name: Install dependencies
-        run: flutter pub get --enforce-lockfile
-
-      - name: Build macOS Release
-        run: flutter build macos --release --split-debug-info=build/app/outputs/symbols -t lib/next/main.dart
-
-      - name: Package macOS DMG
-        run: |
-          APP_PATH=$(find build/macos/Build/Products/Release -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP_PATH" ]; then
-            echo "::error::未找到编译生成的 .app 文件！"
-            exit 1
-          fi
-          mkdir -p dmg_stage
-          cp -R "$APP_PATH" dmg_stage/
-          ln -s /Applications dmg_stage/Applications
-          hdiutil create -volname "Ark Novel" -srcfolder dmg_stage -ov -format UDZO "ArkNovel-${{ steps.version.outputs.app_version }}-macOS-arm64.dmg"
-
-      - name: Upload macOS DMG
-        uses: actions/upload-artifact@v6
-        with:
-          name: ArkNovel-${{ steps.version.outputs.app_version }}-macOS-arm64
-          path: ArkNovel-${{ steps.version.outputs.app_version }}-macOS-arm64.dmg
