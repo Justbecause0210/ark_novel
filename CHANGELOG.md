@@ -1,5 +1,115 @@
 # Changelog
 
+## [1.14.15](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.14...ark_novel-v1.14.15) (2026-12-27)
+
+
+### Bug Fixes
+
+* 修复书架分类滚动后键盘错选或清空的问题 ([bed80de](https://github.com/chenshi221/ark_novel/commit/bed80de3c45c62081e7231ff8f0c571d53bd7eca))
+
+## [1.14.14](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.13...ark_novel-v1.14.14) (2026-12-27)
+
+
+### Bug Fixes
+
+* 减少书架分类较多时打开多选对话框和勾选的卡顿 ([9b40cce](https://github.com/chenshi221/ark_novel/commit/9b40ccecc9d87b6a18da257846be32ea58719c89))
+* 缩短存储页统计图片缓存占用的等待时间 ([d7f299c](https://github.com/chenshi221/ark_novel/commit/d7f299cc9b4c11846e6ec9d9777acb27a80b5bed))
+
+## [1.14.13](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.12...ark_novel-v1.14.13) (2026-12-27)
+
+
+### Bug Fixes
+
+* 修复手机阅读进度条首次拖动失效和切章后预览残留 ([8791192](https://github.com/chenshi221/ark_novel/commit/8791192616a8acbdcdfaf47e58365b39aafe515c))
+
+## [1.14.12](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.11...ark_novel-v1.14.12) (2026-12-27)
+
+
+### Bug Fixes
+
+* 优先显示已缓存的请求卷封面 ([3864d1f](https://github.com/chenshi221/ark_novel/commit/3864d1f5ae9cb53ff013762ef727a17b4361e331))
+
+## [1.14.11](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.10...ark_novel-v1.14.11) (2026-12-27)
+
+
+### Bug Fixes
+
+* 修正滚动阅读跳转后进度误存到屏外旧段落的问题 ([0c9b665](https://github.com/chenshi221/ark_novel/commit/0c9b66576c30127e011aa8b5efa68883e74ca905))
+
+## [1.14.10](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.9...ark_novel-v1.14.10) (2026-12-27)
+
+
+### Bug Fixes
+
+* 加快含连续空行或空格的章节正文解析 ([f9ddc62](https://github.com/chenshi221/ark_novel/commit/f9ddc625bc61e7d943dcb3c5951e529b04421d1d))
+
+## [1.14.9](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.8...ark_novel-v1.14.9) (2026-12-27)
+
+
+### Bug Fixes
+
+* 让有效的 Bangumi 系列缓存免于等待其他书的网络请求 ([7b01619](https://github.com/chenshi221/ark_novel/commit/7b01619a8652021a7a09691b6840f5aa2f1abe32))
+
+## [1.14.8](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.7...ark_novel-v1.14.8) (2026-12-27)
+
+
+### Bug Fixes
+
+* 同步清理已缺失的人物头像时跳过重复的全库扫描 ([0cbece9](https://github.com/chenshi221/ark_novel/commit/0cbece9cbab857ab5f27fb845913b509c45ba980))
+
+## [1.14.7](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.6...ark_novel-v1.14.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* 减少批量切换人物高亮时的卡顿 ([2639acb](https://github.com/chenshi221/ark_novel/commit/2639acb23dafb687b48a83f5bb522b598e097a73))
+* 减少批量查找书名时对阅读历史的重复扫描 ([5175f5b](https://github.com/chenshi221/ark_novel/commit/5175f5b9c7e1f01de4544e8346c6bcac267bfa8a))
+
+## [1.14.6](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.5...ark_novel-v1.14.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* 减少大书架检查更新前的等待 ([0b7e2c3](https://github.com/chenshi221/ark_novel/commit/0b7e2c375bcca575a3077e8c7f72a6b2aaf104c1))
+
+## [1.14.5](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.4...ark_novel-v1.14.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* 加快多插图章节的正文解析 ([db30d03](https://github.com/chenshi221/ark_novel/commit/db30d033ff7e9df8458ac771083a2c2114cef124))
+
+## [1.14.4](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.3...ark_novel-v1.14.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* 加快长篇小说的 TXT 导出 ([926db1d](https://github.com/chenshi221/ark_novel/commit/926db1ded6f26cba232626f853583a51e6f761b3))
+
+## [1.14.3](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.2...ark_novel-v1.14.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* 按当前书号应用正文和全文搜索的替换规则 ([06b947d](https://github.com/chenshi221/ark_novel/commit/06b947d50f358f14af821939bbefb5245ca4641d))
+* 跨页绘制和点击嵌套划线时保留外层范围 ([d185ad2](https://github.com/chenshi221/ark_novel/commit/d185ad202bef62c8ba67ebdc5f7582f0ff24dffc))
+
+## [1.14.2](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.1...ark_novel-v1.14.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* 同步时保留相邻书签和删除后重新添加的书签 ([38e1d0c](https://github.com/chenshi221/ark_novel/commit/38e1d0c702eb4b8e2ec98b97d05b5328b206bbdf))
+* 本机时钟落后时仍保存最新阅读进度 ([60d32f5](https://github.com/chenshi221/ark_novel/commit/60d32f57b935869030d65339c2a55495e7d6df23))
+* 防止快时钟设备的旧快照恢复已删除或覆盖已编辑的划线 ([693e978](https://github.com/chenshi221/ark_novel/commit/693e97885151360be1953a531f61567ede64dcfc))
+
+## [1.14.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.14.0...ark_novel-v1.14.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* 刷新目录和恢复自动封面时保留同名卷及离线插图 ([a3b5f4c](https://github.com/chenshi221/ark_novel/commit/a3b5f4c21bf17df9d5503b4857dab6ef77a16419))
+
 ## [1.14.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.13.1...ark_novel-v1.14.0) (2026-12-26)
 
 

@@ -1,8 +1,7 @@
-import 'dart:math' show max;
-
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import 'sync_merge.dart';
+import 'sync_validation.dart';
 
 class Bookmark {
   const Bookmark({required this.aid, required this.book, required this.cid, required this.chapter, required this.offset, required this.excerpt, required this.time});
@@ -158,14 +157,14 @@ class Bookmarks {
       await _save(list, removed);
       return false;
     }
-    final deleted = SyncMerge.tombs()['b:$aid:$cid:$offset'] ?? 0;
+    final deleted = SyncMerge.deletedAt('b:$aid:$cid:$offset', textLength: textLength) ?? 0;
     await _save([Bookmark(aid: aid, book: book, cid: cid, chapter: chapter, offset: offset, excerpt: excerpt, time: _after(deleted)), ...list]);
     return true;
   }
 
   static String _key(Bookmark b) => 'b:${b.aid}:${b.cid}:${b.offset}';
 
-  static DateTime _after(int time) => DateTime.fromMillisecondsSinceEpoch(max(DateTime.now().millisecondsSinceEpoch, time + 1));
+  static DateTime _after(int time) => DateTime.fromMillisecondsSinceEpoch(nextSyncTime(DateTime.now().millisecondsSinceEpoch, time));
 
   static Future<void> remove(Bookmark b) async {
     await removeWithUndo(b);

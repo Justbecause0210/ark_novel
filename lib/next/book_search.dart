@@ -290,6 +290,7 @@ typedef ChapterCachedChecker = bool Function(String aid, String cid);
 
 typedef _SearchWorkerInit = ({
   SendPort mainPort,
+  String aid,
   List<String> patterns,
   List<ReplaceRule>? rules,
   Hant? hant,
@@ -390,7 +391,7 @@ void _searchWorkerEntry(_SearchWorkerInit init) {
         text = ch.text;
       } else {
         var prepared = hant?.convert(ch.text) ?? ch.text;
-        if (rules != null) prepared = ReplaceRules.apply(prepared, rules);
+        if (rules != null) prepared = ReplaceRules.apply(prepared, rules, init.aid);
         text = formatChapterText(prepared);
       }
       if (text.isEmpty) continue;
@@ -539,12 +540,8 @@ class BookSearchEngine {
     // 预取启用的替换规则（与 reader_page.dart 的 chapterProvider 管线一致）
     List<ReplaceRule>? rules;
     if (applyReplaceRules && Hive.isBoxOpen('session')) {
-      final rawRules = ReplaceRules.allView();
-      final active = <ReplaceRule>[];
-      for (final r in rawRules) {
-        if (!r.enabled || r.kind != RuleKind.replace || r.pattern.isEmpty) continue;
-        active.add(hant == null ? r : r.copyWith(pattern: hant.convert(r.pattern), replacement: hant.convert(r.replacement)));
-      }
+      final display = hant == null ? ReplaceRules.allView() : ReplaceRules.traditionalView(hant);
+      final active = display.where((r) => r.replacesIn(aid)).toList();
       if (active.isNotEmpty) rules = active;
     }
 
@@ -718,6 +715,7 @@ class BookSearchEngine {
           _searchWorkerEntry,
           (
             mainPort: rx.sendPort,
+            aid: aid,
             patterns: patterns,
             rules: rules,
             hant: hant,
@@ -880,7 +878,7 @@ class BookSearchEngine {
   }) async {
     String prepareText(String raw) {
       final converted = hant?.convert(raw) ?? raw;
-      final replaced = rules == null ? converted : ReplaceRules.apply(converted, rules);
+      final replaced = rules == null ? converted : ReplaceRules.apply(converted, rules, aid);
       return formatChapterText(replaced);
     }
 

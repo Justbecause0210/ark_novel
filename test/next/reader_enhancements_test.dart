@@ -274,7 +274,7 @@ void main() {
       expect(t.takeException(), isNull);
     });
 
-    testWidgets('ReaderAutoTurnProgressBar 使用独立 RepaintBoundary + CustomPaint 绘制进度条', (t) async {
+    testWidgets('ReaderAutoTurnProgressBar 更新进度时复用画笔', (t) async {
       final ctrl = ReaderAutoScrollController(initialMode: 3, initialTurnSeconds: 10);
       addTearDown(ctrl.dispose);
       ctrl.start(mode: 3);
@@ -295,10 +295,13 @@ void main() {
         ),
       );
       await t.pump();
-      expect(find.descendant(of: find.byType(ReaderAutoTurnProgressBar), matching: find.byType(CustomPaint)), findsOneWidget);
-      expect(find.descendant(of: find.byType(ReaderAutoTurnProgressBar), matching: find.byType(FractionallySizedBox)), findsNothing);
+      final bar = find.descendant(of: find.byType(ReaderAutoTurnProgressBar), matching: find.byType(CustomPaint));
+      final painter = t.widget<CustomPaint>(bar).painter!;
+      final progress = ctrl.progress.value;
       ctrl.stepDelta(const Duration(seconds: 2));
       await t.pump();
+      expect(ctrl.progress.value, greaterThan(progress));
+      expect(t.widget<CustomPaint>(bar).painter, same(painter));
       ctrl.stop();
       await t.pumpAndSettle();
       expect(t.takeException(), isNull);

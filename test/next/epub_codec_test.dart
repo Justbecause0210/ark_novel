@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -6,6 +7,80 @@ import 'package:archive/archive_io.dart';
 import 'package:ark_novel/next/epub_codec.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+
+// 只拦截临时文件的写入，仍由真实文件接收数据并执行重命名。
+class _TxtTempFile extends Fake implements File, StreamConsumer<List<int>> {
+  _TxtTempFile(this.file, {this.onFlush, this.onClose, this.failOpen = false});
+
+  final File file;
+  final void Function(int writes, int bytes)? onFlush;
+  final void Function()? onClose;
+  final bool failOpen;
+  late final IOSink sink;
+
+  @override
+  Future<File> create({bool recursive = false, bool exclusive = false}) async {
+    await file.create(recursive: recursive, exclusive: exclusive);
+    return this;
+  }
+
+  @override
+  IOSink openWrite({FileMode mode = FileMode.write, Encoding encoding = utf8}) {
+    // 普通文件下不能创建子项，让原生 openWrite 异步失败。
+    if (failOpen) return File(p.join(file.path, 'child')).openWrite(mode: mode, encoding: encoding);
+    sink = file.openWrite(mode: mode);
+    return IOSink(this, encoding: encoding);
+  }
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    var writes = 0, bytes = 0;
+    await sink.addStream(stream.map((chunk) {
+      writes++;
+      bytes += chunk.length;
+      return chunk;
+    }));
+    onFlush?.call(writes, bytes);
+  }
+
+  @override
+  Future<void> close() async {
+    await sink.close();
+    onClose?.call();
+  }
+
+  @override
+  Future<File> rename(String newPath) => file.rename(newPath);
+  @override
+  Future<bool> exists() => file.exists();
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) => file.delete(recursive: recursive);
+}
+
+Future<void> _observeTxtWrites(
+  Future<void> Function() export, {
+  void Function(int writes, int bytes)? onFlush,
+  void Function()? onClose,
+  bool failOpen = false,
+}) {
+  final parent = Zone.current;
+  return IOOverrides.runZoned(export, createFile: (path) {
+    final file = parent.run(() => File(path));
+    return path.endsWith('.tmp') ? _TxtTempFile(file, onFlush: onFlush, onClose: onClose, failOpen: failOpen) : file;
+  });
+}
+
+class _StreamingVolume implements ExportVolumeSource {
+  _StreamingVolume(this.read);
+
+  final Stream<EpubChapterData> Function() read;
+  @override
+  String get title => '正文';
+  @override
+  int get chapterCount => 2;
+  @override
+  Stream<EpubChapterData> readChapters() => read();
+}
 
 Uint8List _samplePng() => Uint8List.fromList([
   0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -300,6 +375,121 @@ void main() {
       final outPath = p.join(tmp.path, 'book.txt');
       await TxtBuilder.buildToFile(outPath, title: '双语测试录', author: '作者B', description: '简介', volumes: vols);
       expect(File(outPath).readAsBytesSync(), equals(memBytes));
+    });
+
+    test('没有章节也写入完整书名、作者和简介', () async {
+      final tmp = await Directory.systemTemp.createTemp('ark_txt_empty_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final file = File(p.join(tmp.path, 'book.txt'));
+      await TxtBuilder.buildToFile(file.path, title: ' ', author: ' 甲 ', description: ' 介绍 ', volumes: const []);
+      expect(await file.readAsString(), '未命名书籍\n作者：甲\n\n简介：\n介绍\n');
+    });
+
+    test('大章合并短段、分块写超长行，整章写完才报告进度并读取下一章', () async {
+      final tmp = await Directory.systemTemp.createTemp('ark_txt_batches_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final file = File(p.join(tmp.path, 'book.txt'))..writeAsStringSync('原件');
+      final long = '😀字' * 40000;
+      final first = '书\n\n序\n\n${'　　段😀\n' * 4096}　　$long\n';
+      final expected = '$first\n第 2 章\n\n　　尾\n';
+      var writes = 0, flushed = 0;
+      final progress = <(int, int, int)>[];
+      Stream<EpubChapterData> chapters() async* {
+        yield EpubChapterData(title: '序', text: '${'　 段😀 \r\n\t\r' * 4096}$long');
+        expect(progress, [(1, 2, utf8.encode(first).length)]);
+        yield const EpubChapterData(title: ' ', text: '\r 尾 \n');
+      }
+
+      await _observeTxtWrites(
+        () => TxtBuilder.buildToFile(file.path, title: '书', volumes: [_StreamingVolume(chapters)], onProgress: (done, total) {
+          expect(file.readAsStringSync(), '原件');
+          progress.add((done, total, flushed));
+        }),
+        onFlush: (count, bytes) {
+          writes += count;
+          flushed += bytes;
+          expect(bytes, lessThanOrEqualTo(64 * 1024), reason: '单次 flush 前累计了 $count 次写入');
+        },
+      );
+      expect(writes, lessThan(64), reason: '避免按段写入文件');
+      expect(progress, [(1, 2, utf8.encode(first).length), (2, 2, utf8.encode(expected).length)]);
+      expect(await file.readAsString(), expected);
+    });
+
+    test('首章延迟时临时文件打开失败只通过导出 Future 报错', () async {
+      final tmp = await Directory.systemTemp.createTemp('ark_txt_open_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final file = File(p.join(tmp.path, 'book.txt'))..writeAsStringSync('原件');
+      final uncaught = <Object>[], progress = <int>[];
+      Object? reported;
+      Stream<EpubChapterData> chapters() async* {
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        yield const EpubChapterData(title: '序', text: '正文');
+        yield const EpubChapterData(title: '终', text: '尾声');
+      }
+
+      await runZonedGuarded(() async {
+        try {
+          await _observeTxtWrites(
+            () => TxtBuilder.buildToFile(file.path, title: '书', volumes: [_StreamingVolume(chapters)], onProgress: (done, _) => progress.add(done)),
+            failOpen: true,
+          );
+        } catch (error) {
+          reported = error;
+        }
+      }, (error, _) => uncaught.add(error))!.timeout(const Duration(seconds: 5));
+      expect(reported, isA<FileSystemException>().having((e) => e.path, '打开失败的路径', endsWith('child')));
+      expect(uncaught, isEmpty);
+      expect(progress, isEmpty);
+      expect(await file.readAsString(), '原件');
+      expect(await tmp.list().length, 1);
+    });
+
+    test('关闭失败时报告异常，但不覆盖先发生的写入错误', () async {
+      final tmp = await Directory.systemTemp.createTemp('ark_txt_close_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final file = File(p.join(tmp.path, 'book.txt'))..writeAsStringSync('原件');
+      const writeError = FileSystemException('写入失败'), closeError = FileSystemException('关闭失败');
+      for (final failWrite in [false, true]) {
+        var closes = 0;
+        await expectLater(_observeTxtWrites(
+          () => TxtBuilder.buildToFile(file.path, title: '书', volumes: const []),
+          onFlush: (_, _) {
+            if (failWrite) throw writeError;
+          },
+          onClose: () {
+            closes++;
+            throw closeError;
+          },
+        ), throwsA(same(failWrite ? writeError : closeError)));
+        expect(closes, 1);
+        expect(await file.readAsString(), '原件');
+        expect(await tmp.list().length, 1);
+      }
+    });
+
+    test('章节流中断或写入失败时保留原件并清理临时文件', () async {
+      final tmp = await Directory.systemTemp.createTemp('ark_txt_failure_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final file = File(p.join(tmp.path, 'book.txt'))..writeAsStringSync('原件');
+      const readError = FileSystemException('读取中断'), writeError = FileSystemException('写入失败');
+      Stream<EpubChapterData> chapters() async* {
+        yield const EpubChapterData(title: '序', text: '正文');
+        throw readError;
+      }
+
+      for (final error in [readError, writeError]) {
+        final progress = <int>[];
+        await expectLater(_observeTxtWrites(
+          () => TxtBuilder.buildToFile(file.path, title: '书', volumes: [_StreamingVolume(chapters)], onProgress: (done, _) => progress.add(done)),
+          onFlush: (_, _) {
+            if (error == writeError) throw writeError;
+          },
+        ), throwsA(same(error)));
+        expect(progress, error == writeError ? isEmpty : [1]);
+        expect(await file.readAsString(), '原件');
+        expect(await tmp.list().length, 1);
+      }
     });
   });
 

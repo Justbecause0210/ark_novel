@@ -76,7 +76,7 @@ class _FakeImages implements ImageStore {
 void main() {
   late Directory tmp;
 
-  setUpAll(() async {
+  setUp(() async {
     tmp = Directory.systemTemp.createTempSync('ark_chapter_test');
     Hive.init(tmp.path);
     await Hive.openBox('session');
@@ -86,9 +86,11 @@ void main() {
     final index = await Hive.openBox('chapter_index');
     await index.putAll({'migrated': true, '9:1': 4, 'pt|https://www.wenku8.net/a': 1});
     await ChapterCache.open();
+    await ChapterCache.ensureTextReady();
+    await ChapterCache.ensurePagesReady();
   });
 
-  tearDownAll(() async {
+  tearDown(() async {
     await Hive.close();
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
   });

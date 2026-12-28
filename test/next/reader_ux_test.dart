@@ -39,6 +39,7 @@ import 'package:ark_novel/next/reader/tts_notice.dart';
 import 'package:ark_novel/next/reader/reader_chrome.dart';
 import 'package:ark_novel/next/router.dart';
 import 'package:ark_novel/next/session.dart';
+import 'package:ark_novel/next/settings.dart' show readerPrefsProvider;
 import 'package:ark_novel/next/text.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
@@ -235,7 +236,8 @@ void main() {
     expect(requested, isTrue);
     tts.dispose();
     ready.complete(handler);
-    await t.pump();
+    // 若上一轮绑定过系统通知，释放时还会等待原生端收到暂停和停止。
+    await t.pump(const Duration(milliseconds: 350));
     expect(handler.onPlay, isNull);
     expect(handler.mediaItem.value, isNull);
     expect(tts.text, isEmpty);
@@ -278,7 +280,9 @@ void main() {
   setUpAll(() async {
     tempDir = Directory.systemTemp.createTempSync('ark_reader_ux_test');
     Hive.init(tempDir.path);
-    await Hive.openBox('session');
+    // UI 写入的规则和偏好在测试时钟内完成，避免磁盘回调留在已结束的 FakeAsync 中。
+    // 正文和页面缓存仍使用临时目录，覆盖离线读写与无痕模式。
+    await Hive.openBox('session', bytes: Uint8List(0));
     await ChapterCache.open();
     // 在真实事件循环初始化共享的缓存队列，避免队列绑定到某一用例的 fakeAsync。
     await ChapterCache.get('startup', '0');
@@ -946,7 +950,8 @@ void main() {
         await selectLastWord(t);
         final revision = ReplaceRules.changes.value;
         await t.tap(find.byKey(ValueKey(action)), kind: PointerDeviceKind.mouse);
-        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pump();
+        expect(ReplaceRules.changes.value, isNot(revision));
         final container = ProviderScope.containerOf(t.element(find.byType(ReaderPage)));
         await pumpIoUntil(t, () => !container.read(chapterProvider((aid, '401'))).isLoading);
         await t.pumpAndSettle();
@@ -1003,7 +1008,8 @@ void main() {
       Future<void> apply(Finder action) async {
         final revision = ReplaceRules.changes.value;
         await t.tap(action, kind: PointerDeviceKind.mouse);
-        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pump();
+        expect(ReplaceRules.changes.value, isNot(revision));
         await t.pumpAndSettle();
       }
 
@@ -1066,7 +1072,8 @@ void main() {
       Future<void> confirm(String action) async {
         final revision = ReplaceRules.changes.value;
         await t.tap(find.widgetWithText(FilledButton, action));
-        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pump();
+        expect(ReplaceRules.changes.value, isNot(revision));
         await t.pumpAndSettle();
         expect(paged(t).chapter.ink, isEmpty);
         expect(paged(t).chapter.marks, hasLength(2));
@@ -1109,7 +1116,8 @@ void main() {
         await selectLastWord(t);
         final revision = ReplaceRules.changes.value;
         await t.tap(find.byKey(ValueKey(enabled ? 'reader_highlight_3' : 'reader_highlight_clear')));
-        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pump();
+        expect(ReplaceRules.changes.value, isNot(revision));
         await t.pumpAndSettle();
         final mark = ReplaceRules.all().single;
         expect((mark.id, mark.enabled), (id, enabled));
@@ -1460,12 +1468,10 @@ void main() {
         expect(rect.top, lessThan(titlePill.bottom), reason: key);
         expect(rect.left, greaterThan(200), reason: key);
       }
-      // 底部卡片：留出手势条，里面是进度和四个常用按钮，不再有章数、页数那行小字
+      // 底部卡片：留出手势条，里面是进度和四个常用按钮
       final card = t.getRect(find.byKey(const ValueKey('reader_mac_progress')));
       expect(card.bottom, lessThanOrEqualTo(860 - 24));
       expect(card.width, lessThan(400));
-      expect(find.textContaining('全书 '), findsNothing);
-      expect(find.textContaining('本章 '), findsNothing);
       for (final label in ['目录', '书签', '夜间', '设置']) {
         expect(t.getRect(find.text(label)).top, greaterThan(card.top), reason: label);
       }
@@ -1476,7 +1482,7 @@ void main() {
       // 顶部的书签按钮加当前页书签，再点取消
       await t.runAsync(() async {
         await t.tap(find.byKey(const ValueKey('reader_phone_bookmark')));
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await Hive.box('session').flush();
       });
       await t.pumpAndSettle();
       expect(Bookmarks.all('1'), hasLength(1));
@@ -1783,6 +1789,92 @@ void main() {
       expect(const Chapter(text: '', images: ['cover'], marks: []).excerptAt(0), isEmpty);
     });
 
+    group('手机阅读进度', () {
+      final android = TargetPlatformVariant.only(TargetPlatform.android);
+      final body = find.byType(ScrollBody);
+      final preview = find.byKey(const ValueKey('reader_scrub_preview'));
+      final undo = find.byIcon(Icons.undo_rounded).hitTestable();
+
+      Future<Rect> openProgress(WidgetTester t, String aid) async {
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = const Size(400, 750);
+        addTearDown(t.view.reset);
+        await openChapters(t, aid, _ChapterClient(), count: 0, mode: 0);
+        await t.tapAt(t.getCenter(body));
+        await t.pumpAndSettle();
+        expect(undo, findsNothing);
+        return t.getRect(find.byType(Slider));
+      }
+
+      Future<TestGesture> dragFromStart(WidgetTester t, Rect bounds) async {
+        final drag = await t.startGesture(bounds.centerLeft + const Offset(16, 0), pointer: 1);
+        await drag.moveTo(bounds.center);
+        await t.pump();
+        expect(preview, findsOneWidget);
+        return drag;
+      }
+
+      testWidgets('没有跳转历史时，首次拖到章首跨帧预览后松手才跳转', (t) async {
+        const aid = 'phone-scrub';
+        await t.runAsync(() => Hive.box('session').put('progress:$aid', ['1', 5100, 123]));
+        final bounds = await openProgress(t, aid);
+        final nav = t.widget<ScrollBody>(body).nav!;
+        final before = nav.scrollFraction!()!;
+        expect(before, greaterThan(0.5));
+        final drag = await t.startGesture(bounds.centerLeft + Offset(bounds.width * before, 0));
+        await drag.moveTo(bounds.centerLeft);
+        await t.pump();
+        expect(preview, findsOneWidget);
+        expect(nav.scrollFraction!(), before);
+        await drag.up();
+        await t.pumpAndSettle();
+        expect(nav.scrollFraction!(), 0);
+        expect(preview, findsNothing);
+        expect(undo, findsOneWidget);
+      }, variant: android);
+
+      for (final sameFrame in [false, true]) {
+        testWidgets('拖动时第二指切到已缓存的下一章，${sameFrame ? '同帧' : '跨帧'}松手不误跳或多记历史', (t) async {
+          final aid = 'scrub-switch-$sameFrame';
+          await t.runAsync(() => ChapterCache.put(aid, '2', Content(text: '第二章正文。' * 800, images: const [])));
+          final bounds = await openProgress(t, aid);
+          final container = ProviderScope.containerOf(t.element(body));
+          await pumpIoUntil(t, () => container.read(chapterProvider((aid, '2'))).hasValue);
+          final drag = await dragFromStart(t, bounds);
+          await t.tap(find.descendant(of: find.byKey(const ValueKey('reader_mac_progress')), matching: find.text('下一章')), pointer: 2);
+          await drag.moveBy(const Offset(20, 0));
+          if (!sameFrame) {
+            await t.pump();
+            await t.pump(const Duration(milliseconds: 32));
+          }
+          await drag.up();
+          await t.pumpAndSettle();
+          expect(t.widget<ScrollBody>(body).title, '第2章');
+          expect(t.widget<ScrollBody>(body).nav!.scrollFraction!(), 0);
+          await t.tapAt(t.getCenter(body));
+          await t.pumpAndSettle();
+          expect(preview, findsNothing);
+          await t.tap(undo);
+          await t.pumpAndSettle();
+          expect(t.widget<ScrollBody>(body).title, '第1章');
+        }, variant: android);
+      }
+
+      testWidgets('拖动中改为分页，不沿用滚动预览', (t) async {
+        final bounds = await openProgress(t, 'scrub-mode');
+        final drag = await dragFromStart(t, bounds);
+        final container = ProviderScope.containerOf(t.element(body));
+        container.read(readerPrefsProvider.notifier).preview(container.read(readerPrefsProvider).copyWith(mode: 1));
+        await drag.moveBy(const Offset(20, 0));
+        await t.pumpAndSettle();
+        await drag.up();
+        await t.pumpAndSettle();
+        expect(t.widget<PagedBody>(find.byType(PagedBody)).nav!.page.value.$1, 0);
+        expect(preview, findsNothing);
+        expect(undo, findsNothing);
+      }, variant: android);
+    });
+
     for (final (mode, dual) in [(0, false), (1, false), (1, true)]) {
       testWidgets('拖动进度先预览正文、松手才跳转（mode=$mode, dual=$dual）', (t) async {
         t.view.physicalSize = Size(dual ? 1200 : 600, 800);
@@ -1809,8 +1901,6 @@ void main() {
           final footer = t.widgetList<material.Text>(find.byType(material.Text)).map((w) => w.data ?? '')
               .firstWhere((line) => RegExp(r'^\d+ / \d+$').hasMatch(line));
           expect(footer, startsWith(dual ? '2 / ' : '1 / '), reason: '页脚右边默认只显示页码');
-          // 手机菜单里不再显示「本章 x / y 页」那行小字
-          expect(find.textContaining('本章 1'), findsNothing);
         }
         final slider = t.widget<Slider>(find.byType(Slider));
         final target = mode == 0 ? 51.0 : (slider.max / 2).roundToDouble();

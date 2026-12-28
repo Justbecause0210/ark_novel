@@ -61,18 +61,24 @@ class SyncMerge {
 
   /// [time] 时的 [key] 是否已被删除（有不早于它的墓碑）。
   static bool isDeleted(String key, int time) {
+    final at = deletedAt(key);
+    return at != null && at >= time;
+  }
+
+  /// 重建书签也要越过所有能影响当前位置的删除记录，包括同章的偏移变化。
+  static int? deletedAt(String key, {int? textLength}) {
     final tomb = _box.get('sync:tomb');
-    if (tomb is! Map) return false;
+    if (tomb is! Map) return null;
     if (key.startsWith('b:')) {
       final split = key.lastIndexOf(':');
       final offset = int.tryParse(key.substring(split + 1));
       if (offset != null && offset >= 0) {
         final prefix = key.substring(0, split + 1);
         final bookEnd = key.indexOf(':', 2);
-        if (bookEnd <= 2 || bookEnd >= split) return false;
+        if (bookEnd <= 2 || bookEnd >= split) return null;
         final chapter = (key.substring(2, bookEnd), key.substring(bookEnd + 1, split));
-        final limit = _textLengths(Bookmarks.storedRecords(_box.get('bookmarks')))[chapter];
-        return _deletedNear(offset, time, (i) {
+        final limit = textLength ?? _textLengths(Bookmarks.storedRecords(_box.get('bookmarks')))[chapter];
+        return _latestDeletion(offset, (i) {
           final at = tomb['$prefix$i'];
           if (at is! int) return null;
           if (i != offset && (tomb['i:$prefix$i'] == at || limit != null && (offset > limit || i > limit))) return null;
@@ -81,7 +87,7 @@ class SyncMerge {
       }
     }
     final t = tomb[key];
-    return t is int && t >= time;
+    return t is int ? t : null;
   }
 
   static final _illustration = RegExp(r'^插[图圖] ([1-9]\d*)$');
@@ -105,17 +111,15 @@ class SyncMerge {
     return textLengths;
   }
 
-  static bool _deletedNear(int offset, int time, int? Function(int) deletedAt) {
+  static int? _latestDeletion(int offset, int? Function(int) lookup) {
     // 旧快照的章首墓碑只有偏移 0，没有摘录。章首和正文的墓碑不能相互覆盖。
-    if (offset == 0) {
-      final at = deletedAt(0);
-      return at != null && at >= time;
-    }
+    if (offset == 0) return lookup(0);
+    int? latest;
     for (var delta = max(1 - offset, -Bookmarks.textTolerance); delta <= Bookmarks.textTolerance; delta++) {
-      final at = deletedAt(offset + delta);
-      if (at != null && at >= time) return true;
+      final at = lookup(offset + delta);
+      if (at != null && (latest == null || at > latest)) latest = at;
     }
-    return false;
+    return latest;
   }
 
   /// 记下被删掉的东西（`b:书:章:偏移`、`r:规则编号`），同步时告诉其他设备也删掉。
@@ -135,10 +139,17 @@ class SyncMerge {
       if (key.startsWith('b:')) removed.add(key);
     }
     if (removed.isNotEmpty) {
-      // 沿用已有的精确删除标记，旧接收端也不会把章首墓碑扩散到开头正文。
+      // 曾在同一份列表里共存的相邻书签是两个位置。沿用章首、插图的精确删除标记，避免误删另一枚。
       for (final mark in Bookmarks.storedRecords(_box.get('bookmarks'))) {
         final key = bookmarkKey(mark);
-        if (removed.contains(key) && (mark['offset'] == 0 || _textLength(mark) != null)) tomb['i:$key'] = tomb[key]!;
+        if (!removed.contains(key)) continue;
+        final offset = mark['offset'] as int;
+        final exact = offset == 0 || _textLength(mark) != null || Bookmarks.storedRecords(writes['bookmarks']).any((other) {
+          final pos = other['offset'] as int;
+          return other['aid'] == mark['aid'] && other['cid'] == mark['cid'] && pos != 0 && pos != offset &&
+              (pos - offset).abs() <= Bookmarks.textTolerance && _textLength(other) == null;
+        });
+        if (exact) tomb['i:$key'] = tomb[key]!;
       }
     }
     await _box.putAll({'sync:tomb': tomb, ...writes});
@@ -506,7 +517,9 @@ class SyncMerge {
       if (dead(bookmarkKey(mark), time)) return true;
       if (imageMark(mark)) return false;
       final bucket = markTombs[(mark['aid'], mark['cid'])];
-      return bucket != null && _deletedNear(mark['offset'] as int, time, (i) => bucket[i]);
+      if (bucket == null) return false;
+      final at = _latestDeletion(mark['offset'] as int, (i) => bucket[i]);
+      return at != null && at >= time;
     }
 
     final marks = <Map>[];
@@ -744,9 +757,9 @@ class SyncMerge {
         catById['${c['id']}'] = idx;
         catByName.putIfAbsent('${c['name']}', () => idx);
       }
-      for (final r in _maps(remote['cats'])) {
-        final rId = '${r['id']}';
-        final rName = '${r['name']}';
+      for (final r in validRows(remote['cats'], validShelfCategory)) {
+        final rId = r['id'] as String;
+        final rName = r['name'] as String;
         final rTs = ts(r);
         if (dead('cat:$rId', rTs)) continue;
         final byId = catById[rId];
@@ -796,8 +809,8 @@ class SyncMerge {
         (dead('lib:$aid', (b['added'] as int?) ?? 0) ? gone : localBooks)[aid] = b;
       }
       for (final e in ((remote['books'] as Map?) ?? const {}).entries) {
-        final aid = '${e.key}';
-        if (e.value is! Map) continue;
+        final aid = e.key;
+        if (aid is! String || !validShelfBook(aid, e.value)) continue;
         // 1.6.0 导入的本地书（书号 local:）在别的设备上也打不开，旧版本设备同步过来的不再加进书架
         if (_isLocalBook(aid)) continue;
         final r = Map<String, dynamic>.from(e.value as Map);
@@ -854,6 +867,14 @@ class SyncMerge {
         // 本机推到过网站书架的也从网站移出，不然下次对网站书架时又被加回来
         if (b['bid'] != null) {
           ops[aid] = {'op': 'remove', 'bid': b['bid']};
+          opsChanged = true;
+        } else if (ops[aid] case {'op': 'add'}) {
+          // 只有未发送的加入能直接抵消。结果未知时先核对网站，不能沿用别处的编号。
+          if ((ops[aid] as Map)['phase'] == 'queued') {
+            ops.remove(aid);
+          } else {
+            ops[aid] = {'op': 'remove', 'phase': 'verify'};
+          }
           opsChanged = true;
         }
         if (ReadingProgress.lastRead(aid) > tomb['lib:$aid']!) {

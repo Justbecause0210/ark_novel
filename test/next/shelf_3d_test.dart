@@ -81,11 +81,12 @@ void main() {
     await tester.tap(find.text('开始读'));
     expect(log.last, 'open 2'); // cid 为空时按钮就是打开
 
-    await tester.tap(find.byKey(const ValueKey('shelf-3d-hit-2')));
-    expect(log.last, 'open 2');
+    // 点击和长按由书架按坐标分发。上面的按钮已打开一次，点击封面应再触发一次。
+    await tester.tapAt(stage.center);
+    expect(log, ['read 1 101', 'open 2', 'open 2']);
 
-    await tester.longPress(find.byKey(const ValueKey('shelf-3d-hit-2')));
-    expect(log.last, 'toggle 2');
+    await tester.longPressAt(stage.center);
+    expect(log, ['read 1 101', 'open 2', 'open 2', 'toggle 2']);
 
     // 左右滑
     await tester.drag(find.byKey(const ValueKey('shelf-3d-stage')), const Offset(-250, 0));
@@ -99,7 +100,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('继续读'), findsNothing); // 多选时按钮换成选中
     expect(find.text('选中'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('shelf-3d-hit-1')));
+    await tester.tapAt(tester.getCenter(find.byKey(const ValueKey('shelf-3d-stage'))));
     expect(log, ['toggle 1']);
 
     // 滑到第 2 本，再把书单倒过来：还是第 2 本在中间

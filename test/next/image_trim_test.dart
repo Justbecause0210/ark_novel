@@ -50,8 +50,10 @@ class _FakeAdapter implements HttpClientAdapter {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final notFound = throwsA(isA<DioException>().having((e) => e.response?.statusCode, 'status', 404));
+
   test('缩略图的原图下载走网络队列：首屏几张封面同时下载，取消在途的会中止请求', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('thumb_slots');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -93,7 +95,6 @@ void main() {
   });
 
   test('404 和 410 只重建状态码，负缓存丢弃响应与大字节体', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('image_negative');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -137,7 +138,6 @@ void main() {
   });
 
   test('load 下载完能返回（不会自己等自己卡死），封面图床走 http，第二次从缓存拿', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -154,7 +154,6 @@ void main() {
   });
 
   test('预取跳过磁盘命中，超过内存预算的原图和缩略图仍可显示并保留已有热图', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_prefetch_disk');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -187,7 +186,6 @@ void main() {
   });
 
   test('pic.777743.xyz 下载失败时自动回退到 pic.wenku8.com，并按原地址缓存', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_fallback');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -208,7 +206,6 @@ void main() {
   });
 
   test('pic.777743.xyz 返回 HTML 拦截页时也回退到 pic.wenku8.com；无备用地址的失败不重复请求', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_html');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -224,12 +221,11 @@ void main() {
     expect(await store.load('https://pic.777743.xyz/pictures/1/1/1.jpg'), _jpeg(4));
     expect(net.urls, ['https://pic.777743.xyz/pictures/1/1/1.jpg', 'https://pic.wenku8.com/pictures/1/1/1.jpg']);
 
-    await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/fail.jpg'), throwsA(isA<Object>()));
+    await expectLater(store.load('https://pic.wenku8.com/pictures/1/1/fail.jpg'), notFound);
     expect(net.urls, hasLength(3));
   });
 
   test('图床 403 时同域名并发只拉起一次网页过盾，放行后其余图继续走 Dio 下载', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_cf_dedup');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -276,7 +272,6 @@ void main() {
   });
 
   test('主地址断连且备用域名 403 时，只对备用域名过盾；404 不触发网页过盾', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_cf_alt');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -302,12 +297,11 @@ void main() {
     expect(await store.load('https://pic.777743.xyz/pictures/1/1/cover.jpg'), _jpeg(9));
     expect(challengeCalls, ['https://pic.wenku8.com/pictures/1/1/cover.jpg']);
 
-    await expectLater(store.load('https://pic.777743.xyz/pictures/1/1/404.jpg'), throwsA(isA<Object>()));
+    await expectLater(store.load('https://pic.777743.xyz/pictures/1/1/404.jpg'), notFound);
     expect(challengeCalls, hasLength(1));
   });
 
   test('imageDioProvider 会自动恢复并携带该图床保存的 cf_clearance cookie', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_cookie');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -331,7 +325,6 @@ void main() {
   });
 
   test('非图片魔数响应拒绝落盘并回退备用图床；无备用地址时报错且不污染缓存', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_magic');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -391,7 +384,6 @@ void main() {
   });
 
   test('图床 challenge 失败后进入冷却窗口，冷却期内同域名不重复拉起过盾', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_cooldown');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -419,7 +411,6 @@ void main() {
   });
 
   test('过盾因为超时等原因失败时，冷却期内报真实原因，不笼统说被验证拦截', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_cooldown_reason');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -442,7 +433,6 @@ void main() {
   });
 
   test('后台 prefetch 撞 403 不拉起无头 WebView 过盾，前景 load 仍正常触发过盾', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_prefetch_no_cf');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -473,7 +463,6 @@ void main() {
   });
 
   test('cancelPrefetch 取消尚未开始的低优预取，且可见图加载优先于预取队列', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_priority');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -520,7 +509,6 @@ void main() {
   });
 
   test('缩略图缓存键规范化、烘焙裁剪落盘、独立内存 LRU、预热与 remove/trim/clearDisk 同步清理', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_thumb');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -610,7 +598,6 @@ void main() {
   });
 
   test('网络调度：高优队列 LIFO 优先唤醒最新视口图，低优队列保持 FIFO', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_lifo');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -661,7 +648,6 @@ void main() {
   });
 
   test('CancelToken 取消与共享订阅计数：多订阅者未全部取消前不误杀，全取消后立即中止请求并释放槽位', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_cancel_token');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);
@@ -742,7 +728,6 @@ void main() {
   });
 
   test('ImageStore 磁盘损坏图自愈、15 分钟确定性负缓存与 forceRetry 绕过、trim 冷却与 force 强制清理', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
     final dir = await Directory.systemTemp.createTemp('imgstore_resilience');
     addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => dir.path);

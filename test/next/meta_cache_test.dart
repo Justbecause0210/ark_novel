@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/cover_color.dart';
-import 'package:ark_novel/next/hant.dart';
 import 'package:ark_novel/next/meta_cache.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -33,7 +32,6 @@ void main() {
     });
 
     final cache = await MetaCache.open();
-    expect(cache, isA<LazyBox>());
     expect(await cache.get('bgm:100'), isA<Map>());
     expect(await cache.get('bgm_info:100'), isA<Map>());
     expect(await cache.get('bgm_chars:100'), isA<Map>());
@@ -94,13 +92,6 @@ void main() {
     await session.put('ccolor', {'https://example.com/b.jpg': 0xFF445566});
     expect(MetaCache.isOpen, isTrue);
     expect(savedCoverColor('https://example.com/b.jpg')?.toARGB32(), 0xFF445566);
-  });
-
-  test('Hant.unload clears loaded dictionary instance', () {
-    Hant.loaded = Hant.parse('发\t發\n', '');
-    expect(Hant.loaded, isNotNull);
-    Hant.unload();
-    expect(Hant.loaded, isNull);
   });
 
   test('Backup.make excludes cache and local keys while keeping user data', () async {

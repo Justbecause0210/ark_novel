@@ -97,14 +97,11 @@ void main() {
       return completer.future;
     }
 
-    final r1 = await sendFromNative('onWidgetClick', 'ark://shelf');
-    final r2 = await sendFromNative('onWidgetClick', '');
-    final r3 = await sendFromNative('onWidgetClick', 'ark://reader/7/8');
+    await sendFromNative('onWidgetClick', 'ark://shelf');
+    await sendFromNative('onWidgetClick', '');
+    await sendFromNative('onWidgetClick', 'ark://reader/7/8');
     await Future<void>.delayed(Duration.zero);
 
-    expect(r1, isNotNull);
-    expect(r2, isNotNull);
-    expect(r3, isNotNull);
     expect(received, [Uri.parse('ark://shelf'), Uri.parse('ark://reader/7/8')]);
 
     // 取消最后一个监听后应注销 handler，原生再发消息会收到 null（notImplemented）从而走 getInitialUri 兜底

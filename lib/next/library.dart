@@ -12,6 +12,8 @@ import 'data.dart';
 import 'progress.dart';
 import 'session.dart';
 import 'sync.dart';
+import 'sync_merge.dart';
+import 'sync_validation.dart';
 
 final _titleEdgeTrimRe = RegExp(r'^[\s\-—–_]+|[\s\-—–_]+$');
 
@@ -99,7 +101,7 @@ typedef RemoteBook = ({String bid, String title, String img, int shelf});
 /// - 本地同步过（有 bid）、网站上没了、也不是本地刚加入的：说明在网站上被移出了，本地也移出
 /// - 网站整个是空的：多半是页面不对，不按它删本地的书
 Map<String, LibBook> reconcile(Map<String, LibBook> local, Map<String, RemoteBook> remote, Map<String, String> ops, {
-  required int now, bool firstImport = false, bool complete = true,
+  required int now, bool firstImport = false, bool complete = true, Map<String, int> tomb = const {},
 }) {
   final out = <String, LibBook>{};
   for (final stored in local.values) {
@@ -114,7 +116,8 @@ Map<String, LibBook> reconcile(Map<String, LibBook> local, Map<String, RemoteBoo
   }
   for (final MapEntry(key: aid, value: r) in remote.entries) {
     if (out.containsKey(aid) || ops[aid] == 'remove') continue;
-    out[aid] = LibBook(aid: aid, title: r.title, img: r.img, added: now, bid: r.bid, cats: firstImport && r.shelf > 0 ? ['shelf${r.shelf}'] : const []);
+    final added = nextSyncTime(now, tomb['lib:$aid'] ?? 0);
+    out[aid] = LibBook(aid: aid, title: r.title, img: r.img, added: added, bid: r.bid, cats: firstImport && r.shelf > 0 ? ['shelf${r.shelf}'] : const []);
   }
   return out;
 }
@@ -152,9 +155,15 @@ class LibraryStore {
     final base = _raw[aid] as Map?;
     if (base == null) return null;
     final patch = _box.get('$_patchPrefix$aid') as Map?;
-    if (patch != null && patch['base'] == base[_revisionField]) return patch['book'] as Map;
-    if (!base.containsKey(_revisionField)) return base;
-    return Map.of(base)..remove(_revisionField);
+    final book = patch != null && patch['base'] == base[_revisionField] ? patch['book'] as Map : base;
+    // 旧版导入可能已写入非字符串书名。只修正读出的副本，空标题可由正常快照补回。
+    final badTitle = book['title'] is! String;
+    final badName = book['name'] != null && book['name'] is! String;
+    if (!badTitle && !badName && !book.containsKey(_revisionField)) return book;
+    final row = Map.of(book)..remove(_revisionField);
+    if (badTitle) row['title'] = '';
+    if (badName) row.remove('name');
+    return row;
   }
 
   /// 备份和跨设备快照保持原有完整书架格式。热路径单书查询走 get。
@@ -341,7 +350,7 @@ class LibraryController extends Notifier<LibraryState> {
   Future<void> add(String aid, String title, String img, {List<String> cats = const []}) async {
     _refresh();
     if (state.books.containsKey(aid)) return;
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = nextSyncTime(DateTime.now().millisecondsSinceEpoch, SyncMerge.tombs()['lib:$aid'] ?? 0);
     await Future.wait([
       _save({...state.books, aid: LibBook(aid: aid, title: title, img: img, added: now, cats: cats, ts: now)}),
       _queue(aid, {'op': 'add'}),
@@ -352,18 +361,21 @@ class LibraryController extends Notifier<LibraryState> {
   Future<void> remove(Iterable<String> aids) async {
     _refresh();
     final books = {...state.books};
-    final removed = <String>[];
-    final claiming = _claimOps(_uid);
+    final removed = <String, int>{};
+    final uid = _uid;
+    final claiming = _claimOps(uid);
+    // 首次对账可能只推完部分操作。排队时就隔离旧账号编号，剩下的移出要等当前账号核对。
+    final bound = uid != null && _box.get('lib:imported') == uid;
     final ops = _ops();
     for (final aid in aids) {
       final b = books.remove(aid);
       if (b != null) {
-        removed.add('lib:$aid');
-        _enqueue(ops, aid, {'op': 'remove', 'bid': b.bid});
+        removed['lib:$aid'] = b.added;
+        _enqueue(ops, aid, {'op': 'remove', 'bid': bound ? b.bid : null});
       }
     }
     // 先在同一轮事件里提交全部改动，再等落盘；等待期间新增的书不能被旧 books 覆盖。
-    await Future.wait([claiming, _save(books), _box.put('lib:ops', ops), Sync.tombstone(removed)]);
+    await Future.wait([claiming, _save(books), _box.put('lib:ops', ops), SyncMerge.writeWithTombstones(removed.keys, const {}, minimumTimes: removed)]);
     if (removed.isNotEmpty) PageStore.invalidateLooseCount();
     unawaited(_push());
   }
@@ -373,7 +385,11 @@ class LibraryController extends Notifier<LibraryState> {
     _refresh();
     final now = DateTime.now().millisecondsSinceEpoch;
     final cats = {for (final c in state.cats) c.id};
-    final back = [for (final b in books) if (!state.books.containsKey(b.aid)) restoredBook(b, cats, now)];
+    final tomb = SyncMerge.tombs();
+    final back = [
+      for (final b in books)
+        if (!state.books.containsKey(b.aid)) restoredBook(b, cats, nextSyncTime(now, tomb['lib:${b.aid}'] ?? 0)),
+    ];
     if (back.isEmpty) return;
     // 不走 [_queue]：同步排的「移出」要直接换成「加入」，不能当成本机加了又移、互相抵消（网站上可能早就移出了）
     final claiming = _claimOps(_uid);
@@ -577,6 +593,7 @@ class LibraryController extends Notifier<LibraryState> {
       if (!_sameAccount(s.user.uid)) return null;
       final api = ref.read(apiProvider);
       final remote = <String, RemoteBook>{};
+      final bidOwners = <String, String>{};
       final shelvesToScan = [..._shelvesForSync(s.user.uid, fullScan: first || force)];
       final nonEmptyShelves = <int>{0};
       for (var i = 0; i < shelvesToScan.length; i++) {
@@ -587,6 +604,9 @@ class LibraryController extends Notifier<LibraryState> {
         if (!_sameAccount(s.user.uid)) return null;
         if (shelfBooks.isNotEmpty) nonEmptyShelves.add(shelf);
         for (final b in shelfBooks) {
+          if (bidOwners.putIfAbsent(b.bid, () => b.aid) != b.aid) {
+            throw const Wenku8UnexpectedPageException('网站书架编号冲突，已保留本地书架');
+          }
           remote.putIfAbsent(b.aid, () => (bid: b.bid, title: b.title, img: b.img, shelf: shelf));
         }
         if (i + 1 == shelvesToScan.length && shelvesToScan.length < _allShelves.length) {
@@ -607,13 +627,13 @@ class LibraryController extends Notifier<LibraryState> {
         cats = [...cats, for (final n in used.toList()..sort()) if (!cats.any((c) => c.id == 'shelf$n')) LibCategory('shelf$n', shelfNames[n])];
       }
       final ops = {for (final e in _ops().entries) e.key: e.value['op'] as String};
-      final next = reconcile(state.books, remote, ops, now: now, firstImport: first, complete: complete);
+      final next = reconcile(state.books, remote, ops, now: now, firstImport: first, complete: complete, tomb: SyncMerge.tombs());
       // 网站上被移除的：记下删除，不然别的设备下次同步又把它带回来
-      final removed = [for (final aid in state.books.keys) if (!next.containsKey(aid)) 'lib:$aid'];
+      final removed = {for (final b in state.books.values) if (!next.containsKey(b.aid)) 'lib:${b.aid}': b.added};
       final readAfter = removedButRead(state.books, next, since: since, lastRead: ReadingProgress.lastRead);
       await Future.wait([
         _save(next, cats),
-        Sync.tombstone(removed),
+        SyncMerge.writeWithTombstones(removed.keys, const {}, minimumTimes: removed),
         _box.putAll({
           'lib:imported': s.user.uid,
           'lib:sync': now,

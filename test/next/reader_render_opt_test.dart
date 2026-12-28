@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
 import 'package:ark_novel/next/hant.dart';
+import 'package:ark_novel/next/highlights.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/reader/page_physics.dart';
 import 'package:ark_novel/next/reader/paginator.dart';
@@ -19,7 +20,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/services.dart' show MethodChannel, SystemChannels;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -31,6 +32,7 @@ Widget _paged(Chapter chapter, ReaderNav nav, {
   bool curl = false,
   bool dual = false,
   int start = 0,
+  double gap = 0,
   String title = '',
   String? cover,
   ChapterPeek? previous,
@@ -38,7 +40,7 @@ Widget _paged(Chapter chapter, ReaderNav nav, {
   InlineSpan Function(int, int, (int, int)?)? span,
   bool selectable = false,
 }) => MaterialApp(home: PagedBody(
-  chapter: chapter, nav: nav, style: _style, margin: 22, title: title, curl: curl, dual: dual, animate: false,
+  chapter: chapter, nav: nav, style: _style, margin: 22, title: title, curl: curl, dual: dual, animate: false, paragraphSpacing: gap,
   prevChapter: previous, lead: 1, volumeCover: cover, startOffset: start, color: Colors.black, background: Colors.white, showFooter: false,
   spanOf: (a, b) => TextSpan(text: chapter.text.substring(a, b), style: _style), spanOfHighlight: span, highlight: highlight,
   onOffset: (_) {}, onEnd: () {}, onPrev: null, onNext: null, onTapZone: () {}, onMark: (_) {}, hasSelection: () => false,
@@ -86,6 +88,9 @@ class _OfflineImages extends Fake implements ImageStore {
 Widget _scroll(Chapter chapter, ReaderNav nav, {
   int start = 0,
   List<int>? reports,
+  SpanOf? span,
+  bool selectable = false,
+  bool Function()? hasSelection,
   VoidCallback? onEnd,
   ValueNotifier<(int, int)?>? highlight,
   String title = '',
@@ -93,9 +98,9 @@ Widget _scroll(Chapter chapter, ReaderNav nav, {
   overrides: [imageStoreProvider.overrideWithValue(_OfflineImages())],
   child: MaterialApp(home: Scaffold(body: ScrollBody(
     chapter: chapter, nav: nav, style: _style, margin: 22, marginV: 8, paragraphSpacing: 4, title: title, highlight: highlight,
-    spanOf: (a, b) => TextSpan(text: chapter.text.substring(a, b), style: _style),
+    spanOf: span ?? (a, b) => TextSpan(text: chapter.text.substring(a, b), style: _style),
     startOffset: start, onOffset: reports?.add ?? (_) {}, onEnd: onEnd ?? () {}, onNext: () {}, onTapZone: () {},
-    onMark: (_) {}, hasSelection: () => false, wrap: (w) => w,
+    onMark: (_) {}, hasSelection: hasSelection ?? () => false, wrap: (w) => selectable ? SelectionArea(child: w) : w,
   ))),
 );
 
@@ -205,6 +210,27 @@ void main() {
     }
   });
 
+  testWidgets('分页阅读收到字体更新后丢弃同名版面，退出后解除监听', (t) async {
+    PaginateCache.clear();
+    addTearDown(PaginateCache.clear);
+    _resize(t, const Size(320, 400));
+    final chapter = Chapter(text: '这是一个会折成多行的段落，测试同名字体重新载入。\n' * 10, images: const [], marks: const []);
+    final nav = ReaderNav();
+    Future<ByteData?> fontsChanged() => t.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'flutter/system', SystemChannels.system.codec.encodeMessage(const {'type': 'fontsChange'}), (_) {});
+    await t.pumpWidget(_paged(chapter, nav, gap: 8));
+    await t.pumpAndSettle();
+    expect(PaginateCache.debugMeasuredParagraphs, 10);
+    await fontsChanged();
+    expect(PaginateCache.debugMeasuredParagraphs, 0);
+    await t.pumpWidget(_paged(chapter, nav, gap: 8));
+    await t.pumpAndSettle();
+    expect(PaginateCache.debugMeasuredParagraphs, 10);
+    await t.pumpWidget(const SizedBox());
+    await fontsChanged();
+    expect(PaginateCache.debugMeasuredParagraphs, 10);
+  });
+
   for (final curl in [false, true]) {
     testWidgets('双页前章异步到达与移除按同一正文位置重新映射，复用分页（curl=$curl）', (t) async {
       _resize(t, const Size(994, 152));
@@ -282,6 +308,26 @@ void main() {
       t.view.physicalSize = size;
       await t.pumpAndSettle();
       expect(t.widget<PageView>(find.byType(PageView)).controller!.page, 5);
+    }
+  });
+
+  testWidgets('嵌套划线跨页后外层仍可见可点击，右端点不命中', (t) async {
+    final text = '山' * 120;
+    final chapter = Chapter(text: text, images: const [], marks: const []);
+    final highlights = placeHighlights(text, [
+      for (final (a, b) in [(2, 102), (12, 22)])
+        HighlightEntry(id: 'h$a', aid: 'a', cid: 'c', chapter: '章', start: a, end: b, quote: text.substring(a, b), at: 1),
+    ]);
+    final key = GlobalKey();
+    for (final start in [52, 102]) {
+      final span = buildSpan(chapter, start, start + 8, _style, {}, null, null, highlights);
+      await t.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: RichText(key: key, text: span)));
+      final paragraph = t.renderObject<RenderParagraph>(find.byKey(key));
+      final box = paragraph.getBoxesForSelection(const TextSelection(baseOffset: 0, extentOffset: 1)).single;
+      final hit = highlightAt(highlights, key, start, paragraph.localToGlobal(box.toRect().center));
+      final style = span.getSpanForPosition(const TextPosition(offset: 0))!.style;
+      expect(style?.decoration == TextDecoration.underline, start < 102);
+      expect(hit?.id, start < 102 ? 'h2' : null);
     }
   });
 
@@ -499,6 +545,128 @@ void main() {
       }
     });
   }
+
+  for (final select in [false, true]) {
+    testWidgets('${select ? '长按选字' : '轻点正文'}后跳到远处，屏外保活段不影响顶部读位', (t) async {
+      _resize(t, const Size(360, 300));
+      final text = List.generate(240, (i) => '第$i段 hello').join('\n');
+      final chapter = Chapter(text: text, images: const [], marks: const []);
+      final nav = ReaderNav();
+      final reports = <int>[];
+      await t.pumpWidget(_scroll(chapter, nav, reports: reports, selectable: true, hasSelection: () => nav.selectionRange != null));
+      await t.pumpAndSettle();
+      final old = find.text('第4段 hello', findRichText: true);
+      final paragraph = t.renderObject<RenderParagraph>(old);
+      if (select) {
+        await t.longPress(old);
+      } else {
+        await t.tap(old);
+      }
+      await t.pumpAndSettle();
+      final selection = nav.selectionRange;
+      expect(selection, select ? isNotNull : isNull);
+      final preview = nav.previewOffset!(.75)!;
+      final start = text.lastIndexOf('\n', preview - 1) + 1;
+      final line = text.substring(start, text.indexOf('\n', start));
+      nav.toFraction!(.75);
+      await t.pumpAndSettle();
+      expect(paragraph.attached, isTrue);
+      expect(paragraph.localToGlobal(Offset.zero).dy.isFinite, isFalse);
+      expect(t.getTopLeft(find.text(line, findRichText: true)).dy, closeTo(t.getTopLeft(find.byType(CustomScrollView)).dy, 0.01));
+      expect(reports, [start]);
+      expect(nav.selectionRange, selection);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  testWidgets('段落坐标全部无效时，沿用最后一个已挂载段落的末尾', (t) async {
+    _resize(t, const Size(360, 300));
+    final chapter = Chapter(text: List.filled(60, '正文。').join('\n'), images: const [], marks: const []);
+    final nav = ReaderNav();
+    final reports = <int>[];
+    await t.pumpWidget(Transform(transform: Matrix4.zero(), child: _scroll(chapter, nav, reports: reports)));
+    await t.pumpAndSettle();
+    nav.toFraction!(1);
+    await t.pumpAndSettle();
+    expect(t.getTopLeft(find.text('正文。', findRichText: true).first).dy.isFinite, isFalse);
+    expect(reports, [chapter.text.length]);
+  });
+
+  testWidgets('长章拖回章首只构建开头的正文，首帧落点与继续滚动的进度一致', (t) async {
+    _resize(t, const Size(360, 300));
+    final text = List.generate(360, (i) => '第$i段${i.isEven ? '。' : '长短混排。' * 8}').join('\n');
+    final chapter = Chapter(text: text, images: const ['https://example.test/1'], marks: const []);
+    final nav = ReaderNav();
+    final reports = <int>[], built = <int>[];
+    final target = text.indexOf('第280段');
+    await t.pumpWidget(_scroll(chapter, nav, start: target, reports: reports, span: (a, b) {
+      built.add(a);
+      return TextSpan(text: text.substring(a, b), style: _style);
+    }));
+    await t.pumpAndSettle();
+    expect(reports, [target]);
+    final pos = _position(t);
+    final images = t.renderObject<RenderSliverList>(find.byType(SliverList, skipOffstage: false).last);
+    built.clear();
+    nav.toFraction!(0);
+    await t.pump();
+    expect(_position(t), same(pos));
+    expect(pos.pixels, 0);
+    expect(t.getTopLeft(find.text('第0段。', findRichText: true)).dy, closeTo(32, 0.01));
+    await t.pumpAndSettle();
+    expect(reports, [target, 0]);
+    expect(built, contains(0));
+    expect(built, everyElement(lessThan(text.indexOf('第40段'))));
+    expect(t.renderObject<RenderSliverList>(find.byType(SliverList, skipOffstage: false).last), same(images));
+    nav.next!();
+    await t.pumpAndSettle();
+    expect(reports.last, greaterThan(0));
+    nav.prev!();
+    await t.pumpAndSettle();
+    expect(reports.last, 0);
+  });
+
+  testWidgets('跳回章首被同帧定位打断时保留原列表和正确的目标段', (t) async {
+    _resize(t, const Size(360, 300));
+    final text = List.generate(360, (i) => '第$i段。').join('\n');
+    final chapter = Chapter(text: text, images: const [], marks: const []);
+    final nav = ReaderNav();
+    final reports = <int>[];
+    await t.pumpWidget(_scroll(chapter, nav, start: text.indexOf('第290段'), reports: reports));
+    await t.pumpAndSettle();
+    final list = t.renderObject<RenderSliverList>(find.byType(SliverList));
+    final preview = nav.previewOffset!(.55)!;
+    final start = text.lastIndexOf('\n', preview - 1) + 1;
+    reports.clear();
+    nav.toFraction!(0);
+    nav.toFraction!(.55);
+    await t.pumpAndSettle();
+    expect(reports, [start]);
+    expect(t.renderObject<RenderSliverList>(find.byType(SliverList)), same(list));
+    final line = text.substring(start, text.indexOf('\n', start));
+    expect(t.getTopLeft(find.text(line, findRichText: true)).dy, closeTo(8, 0.01));
+  });
+
+  testWidgets('保留选区或只回退一屏时复用原正文列表', (t) async {
+    _resize(t, const Size(360, 300));
+    final chapter = Chapter(text: '正文。\n' * 240, images: const [], marks: const []);
+    final nav = ReaderNav();
+    var selecting = true;
+    await t.pumpWidget(_scroll(chapter, nav, start: 640, hasSelection: () => selecting));
+    await t.pumpAndSettle();
+    final list = t.renderObject<RenderSliverList>(find.byType(SliverList));
+    for (final selected in [true, false]) {
+      selecting = selected;
+      if (!selected) {
+        nav.next!();
+        await t.pumpAndSettle();
+      }
+      expect(_position(t).pixels, greaterThan(0));
+      nav.toFraction!(0);
+      await t.pumpAndSettle();
+      expect(_position(t).pixels, 0);
+      expect(t.renderObject<RenderSliverList>(find.byType(SliverList)), same(list));
+    }
+  });
 
   testWidgets('打断微调后跳到章首，下一次微调从章首开始', (t) async {
     _resize(t, const Size(360, 300));

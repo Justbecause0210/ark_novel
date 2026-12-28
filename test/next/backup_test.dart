@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/backup.dart';
+import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/rules.dart';
 import 'package:ark_novel/next/sync.dart';
 import 'package:ark_novel/next/updates.dart';
@@ -572,6 +573,47 @@ void main() {
     expect(legacyRestored.get('palette'), 6);
     expect(legacyRestored.containsKey('reader_bg:path'), isFalse);
     expect(Directory(p.join(support, 'reader_bg')).listSync(), isEmpty);
+  });
+
+  test('旧版 JSON 恢复隔离原账号编号，保留本机绑定且完整对账不误移新书', () async {
+    final box = await Hive.openBox('session');
+    await box.put('lib:books', {'1': const LibBook(aid: '1', title: '本机', img: '', bid: '222').toMap()});
+    final restored = await Backup.restore(jsonEncode({
+      'v': 2, 'device': 'legacy',
+      'extra': {
+        'lib:books': {
+          '1': {'aid': '1', 'title': '旧名', 'bid': '333'},
+          '9': {'aid': '9', 'title': '旧书', 'bid': '111', 'added': 100},
+        },
+      },
+    }));
+    expect(restored, 1);
+    final books = {for (final aid in LibraryStore.aids()) aid: LibBook.fromMap(LibraryStore.get(aid)!)};
+    expect(books['1']!.bid, '222');
+    expect(books['9']!.bid, isNull);
+    final remote = {'1': (bid: '222', title: '本机', img: '', shelf: 0)};
+    expect(reconcile(books, remote, {}, now: 200, firstImport: false, complete: true).keys, contains('9'));
+  });
+
+  test('旧版 JSON 恢复逐条过滤损坏的书和分类，正常行仍可读', () async {
+    final box = await Hive.openBox('session');
+    final restored = await Backup.restore(jsonEncode({
+      'v': 2, 'device': 'legacy',
+      'extra': {
+        'lib:books': {
+          '1': {'aid': '1', 'title': 42},
+          '2': {'aid': '2', 'title': '正常书', 'cats': ['c']},
+          '3': {'aid': '3', 'title': '损坏分类', 'cats': [0]},
+          '4': {'aid': '5', 'title': '串号'},
+          '6': {'aid': '6', 'title': '时间错误', 'added': 'bad'},
+        },
+        'lib:cats': [{'id': 'b', 'name': 1}, {'id': 'c', 'name': '正常分类'}],
+      },
+    }));
+    expect(restored, 1);
+    expect(LibraryStore.aids(), ['2']);
+    expect(LibBook.fromMap(LibraryStore.get('2')!).cats, ['c']);
+    expect(box.get('lib:cats'), [{'id': 'c', 'name': '正常分类'}]);
   });
 
   test('lib:shelves 属于本机私有键不进入备份，且 Backup.restore 正常合并旧版 JSON 备份', () async {

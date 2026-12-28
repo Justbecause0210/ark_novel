@@ -60,6 +60,10 @@ void main() {
   final tmp = tmpDir.path;
   TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => tmp);
 
+  setUp(() async {
+    if (Hive.isBoxOpen('session')) await Hive.box('session').clear();
+  });
+
   tearDownAll(() async {
     await Hive.close();
     if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
@@ -311,6 +315,7 @@ void main() {
 
   test('首个校验请求前只检查两个恢复站点，旧站点在空闲清理', () async {
     final store = await SessionStore.open();
+    await store.setNode(Wenku8Node.wwwWenku8Net);
     await store.setCookie('jieqiUserInfo=x');
     const main = 'https://www.wenku8.net';
     const mirror = 'https://www.wenku8.cc';

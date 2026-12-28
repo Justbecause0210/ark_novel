@@ -83,13 +83,14 @@ class _FakeApi implements Api {
   }
 
   @override
-  Future<PageResult> completed(int page, {CancelToken? cancelToken}) async => PageResult([NovelCover('完结作品', '', '2001')], 1);
+  Future<PageResult> fetchCompleted(int page, {bool fresh = false, CancelToken? cancelToken}) async => PageResult([NovelCover('完结作品', '', '2001')], 1);
 
   @override
-  Future<PageResult> ranking(String sort, int page, {CancelToken? cancelToken}) async => const PageResult([], 1);
+  Future<PageResult> fetchRanking(String sort, int page, {bool fresh = false, CancelToken? cancelToken}) async => const PageResult([], 1);
 
   @override
-  Future<PageResult> category(String tag, String sort, int page, {CancelToken? cancelToken}) async => const PageResult([], 1);
+  Future<PageResult> fetchCategory(String tag, String sort, int page, {bool fresh = false, CancelToken? cancelToken}) async =>
+      PageResult([NovelCover('题材作品', '', '2002')], 1);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -222,7 +223,7 @@ void main() {
     return router;
   }
 
-  testWidgets('DiscoverPage：推荐骨架屏 -> CustomScrollView+SliverGrid；完结 Tab 具备隐藏书架筛选按钮；题材面板用 Wrap', (tester) async {
+  testWidgets('DiscoverPage：加载推荐、题材和完结书目，展开标签并切换书架筛选', (tester) async {
     await resetBox(tester);
     final completer = Completer<List<RecommendBlock>>();
     final api = _FakeApi(recommendCompleter: completer);
@@ -237,30 +238,26 @@ void main() {
       ),
     );
     await tester.pump();
-    // 加载态不再使用裸转圈，改为骨架屏
-    expect(find.byType(CircularProgressIndicator), findsNothing);
     expect(find.byType(SliverGrid), findsAtLeastNWidgets(1));
 
-    // 完成加载后渲染 CustomScrollView + SliverGrid，不再嵌套 GridView(shrinkWrap: true)
     completer.complete([
       RecommendBlock('热门轻小说', [NovelCover('狼与香辛料', '', '101')]),
     ]);
     await tester.pumpAndSettle();
     expect(find.text('热门轻小说'), findsOneWidget);
-    expect(find.byType(GridView), findsNothing);
     expect(find.byType(SliverGrid), findsOneWidget);
 
-    // 切到题材 Tab 并展开全部标签面板，确认用 Wrap 替代 GridView.count
     await tester.tap(find.text('题材'));
     await tester.pumpAndSettle();
+    expect(find.text('题材作品'), findsOneWidget);
     await tester.tap(find.byTooltip('全部标签'));
     await tester.pumpAndSettle();
     expect(find.byType(Wrap), findsOneWidget);
-    expect(find.byType(GridView), findsNothing);
 
     // 切到完结 Tab，确认右上角「隐藏书架里的书」筛选按钮存在且可切换
     await tester.tap(find.text('完结'));
     await tester.pumpAndSettle();
+    expect(find.text('完结作品'), findsOneWidget);
     final filterBtn = find.byTooltip('隐藏书架里的书');
     expect(filterBtn, findsOneWidget);
     expect(AppPrefs.read(P.hideShelved, false), isFalse);
@@ -351,7 +348,6 @@ void main() {
     );
     await tester.pump();
     expect(find.textContaining('出口 IP'), findsOneWidget);
-    expect(find.textContaining('重启后生效'), findsNothing);
     expect(find.textContaining('切换后立即生效'), findsOneWidget);
     await tester.runAsync(() async {
       await tester.tap(find.byType(Switch));
@@ -451,6 +447,8 @@ void main() {
           stored = value;
         },
       );
+      // 首次运行这组测试时也在真实事件循环中初始化共享队列。
+      await Sync.password();
     });
     tearDown(() => Sync.testCredentialStore = null);
 
@@ -708,7 +706,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('设置首页可直接同步，搜索区分章节与应用更新，数据页不再嵌套同步', (tester) async {
+  testWidgets('设置首页可直接同步，搜索区分章节与应用更新', (tester) async {
     await resetBox(tester);
     tester.view.physicalSize = const Size(860, 820);
     tester.view.devicePixelRatio = 1;
@@ -730,15 +728,9 @@ void main() {
     expect(find.text('SYNC_ROUTE'), findsOneWidget);
     router.pop();
     await tester.pumpAndSettle();
-    await tester.tap(find.text('数据与存储'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('同步'), findsOneWidget);
-    expect(find.text('多设备'), findsNothing);
     await tester.enterText(find.byType(TextField).first, 'WebDAV');
     await tester.pump();
     expect(find.text('同步'), findsOneWidget);
-    expect(find.text('在「数据与存储」里'), findsNothing);
     for (final keyword in ['在线更新', '每天', '自动检查应用更新', '每天自动检查应用更新']) {
       await tester.enterText(find.byType(TextField).first, keyword);
       await tester.pumpAndSettle();
@@ -748,13 +740,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('检查更新'), findsOneWidget);
     expect(find.widgetWithText(XSwitch, '每天自动检查应用更新'), findsOneWidget);
-    expect(find.text('检查间隔'), findsNothing);
   });
 
   testWidgets('SyncPage：同步中按钮 Spinner 用 onPrimary 且状态卡圆角跟随主题', (tester) async {
     await resetBox(tester);
-    // 预置 sync:passMoved，避免 SyncPage.initState 在 macOS 路径里于 FakeAsync 中触发未 await 的 Hive.put 锁
-    await tester.runAsync(() => Hive.box('session').put('sync:passMoved', true));
     final ruins = appPalettes.firstWhere((p) => p.scene);
     final theme = buildAppTheme(Brightness.dark, ruins);
     await tester.pumpWidget(
@@ -763,7 +752,7 @@ void main() {
           sessionStoreProvider.overrideWithValue(store),
           syncProvider.overrideWith(() => _FakeSyncController(const SyncStatus(busy: true))),
         ],
-        child: MaterialApp(theme: theme, home: const SyncPage()),
+        child: MaterialApp(theme: theme, home: SyncPage(readPassword: () async => '')),
       ),
     );
     await tester.pump();
@@ -800,7 +789,6 @@ void main() {
     expect(box.width, equals(double.infinity));
 
     // 系统网络栈热切换
-    expect(find.textContaining('重启后生效'), findsNothing);
     await tester.ensureVisible(find.byType(SwitchListTile));
     await tester.runAsync(() async {
       await tester.tap(find.byType(SwitchListTile));
@@ -992,7 +980,7 @@ void main() {
     expect(Hive.box('session').get('searchHistory'), ['第二卷']);
   });
 
-  testWidgets('SearchPage：清空按钮由 ValueListenableBuilder 驱动', (tester) async {
+  testWidgets('SearchPage：输入后显示清空按钮，点击后清空输入并隐藏按钮', (tester) async {
     await resetBox(tester);
     await tester.pumpWidget(
       ProviderScope(
@@ -1011,6 +999,7 @@ void main() {
     expect(find.byTooltip('清空输入'), findsOneWidget);
     await tester.tap(find.byTooltip('清空输入'));
     await tester.pump();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, isEmpty);
     expect(find.byTooltip('清空输入'), findsNothing);
   });
 

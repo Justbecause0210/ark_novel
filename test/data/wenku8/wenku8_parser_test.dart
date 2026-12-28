@@ -62,6 +62,63 @@ void main() {
     expect(content.text, isNot(contains('轻小说文库')));
   });
 
+  test('正文：连续空行合并为段落间隔，段内不换行空格原样保留', () {
+    final content = Wenku8Parser.chapterContent(
+      '<div id="content">甲<img src="a.png">${'\n' * 4096}乙${'&nbsp;' * 4096}丙<img src="b.png"></div>',
+    );
+    expect(content.text, '甲\n\n   乙${'\u00A0' * 4096}丙');
+    expect(content.images, ['a.png', 'b.png']);
+  });
+
+  test('正文：处理 BOM 和罕见空白，保留零宽空格和段内的 U+0085', () {
+    const edge = '\uFEFF\u1680\u2007\u202F\u205F　\r\n';
+    final content = Wenku8Parser.chapterContent('<div id="content">$edge\u200B甲\r\n\u0085\r\n乙\r\n\uFEFF\n𠀀\u200B$edge</div>');
+    expect(content.text, '\u200B甲\n\u0085\n乙\n\n   𠀀\u200B');
+    expect(Wenku8Parser.chapterContent('<div id="content">$edge字$edge</div>').text, '字');
+  });
+
+  test('正文：空白章无插图时报空内容，有插图时保留空文本', () {
+    const blank = '\uFEFF&nbsp;\n　\t\r\n';
+    for (final body in ['', blank, '$blank\u0085$blank']) {
+      expect(
+        () => Wenku8Parser.chapterContent('<div id="content">$body</div>'),
+        throwsA(isA<Wenku8UnexpectedPageException>().having((e) => e.message, 'message', 'chapter: empty content')),
+      );
+    }
+    final content = Wenku8Parser.chapterContent('<div id="content">$blank<img src="a.png">$blank</div>');
+    expect(content.text, isEmpty);
+    expect(content.images, ['a.png']);
+  });
+
+  test('正文：文字中没有链接时保留分段和插图顺序', () {
+    const url = 'https://example.invalid/a.png';
+    final content = Wenku8Parser.chapterContent(
+      '<div id="content">第一段<img src="$url">\n\n第二段<img src="/b.png"><img src="//example.invalid/a.png"></div>',
+    );
+    expect(content.text, '第一段\n\n   第二段');
+    expect(content.images, [url, 'https://pic.wenku8.com/b.png', url]);
+  });
+
+  test('正文：移除所有匹配规范化插图地址的文字，保留其他链接', () {
+    const url = 'https://example.invalid/a.png';
+    final content = Wenku8Parser.chapterContent(
+      '<div id="content">甲$url乙$url丙https://example.invalid/c.png'
+      '<img src="http://example.invalid/a.png"><img src="/b.png"></div>',
+    );
+    expect(content.text, '甲乙丙https://example.invalid/c.png');
+    expect(content.images, [url, 'https://pic.wenku8.com/b.png']);
+  });
+
+  test('正文：按插图顺序移除地址，包括删除相对路径后拼成的链接', () {
+    const url = 'https://example.invalid/a.png';
+    const start = '<div id="content">甲https:gap.png//example.invalid/a.png乙<img src="$url"><img src="gap.png">';
+    expect(Wenku8Parser.chapterContent('$start</div>').text, '甲$url乙');
+
+    final content = Wenku8Parser.chapterContent('$start<img src="$url"><img><img src=""><img src=" "></div>');
+    expect(content.text, '甲乙');
+    expect(content.images, [url, 'gap.png', url, '']);
+  });
+
   test('正文：页面结构不对时抛出明确异常', () {
     expect(() => Wenku8Parser.chapterContent('<html></html>'), throwsA(isA<Wenku8UnexpectedPageException>()));
   });
@@ -253,6 +310,24 @@ void main() {
     expect(Wenku8Parser.coverUrl('1973'), 'https://img.wenku8.com/image/1/1973/1973s.jpg');
     expect(Wenku8Parser.coverUrl('10086'), 'https://img.wenku8.com/image/10/10086/10086s.jpg');
   });
+  test('书架数据行缺失勾选框，居中且标题含书名也不能当表头跳过', () {
+    final broken = fixture('bookshelf.html')
+        .replaceFirst('<tr><td><input type="checkbox" name="checkid[]" value="9001">', '<tr align="center"><td>')
+        .replaceFirst('测试小说一', '书名待定');
+    expect(() => Wenku8Parser.bookshelf(broken, 0), throwsA(isA<Wenku8UnexpectedPageException>()));
+  });
+
+  test('书架操作编号不可重复，也不能与链接不符', () {
+    final valid = fixture('bookshelf.html');
+    for (final page in [
+      valid.replaceAll('9002', '9001'),
+      valid.replaceFirst('value="9002"', 'value="1234"'),
+      valid.replaceFirst('bid=9002', 'bid=1234&bid=9002'),
+    ]) {
+      expect(() => Wenku8Parser.bookshelf(page, 0), throwsA(isA<Wenku8UnexpectedPageException>()));
+    }
+  });
+
   test('书号可位于查询末尾，维护页、截断页和部分坏行不作为书架快照', () {
     final valid = fixture('bookshelf.html');
     expect(Wenku8Parser.bookshelf(valid.replaceAll(RegExp(r'&bid=\d+'), ''), 0).list.map((b) => b.aid), ['1973', '12']);

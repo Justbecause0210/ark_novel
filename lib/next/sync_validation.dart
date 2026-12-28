@@ -9,9 +9,28 @@ bool validRule(Object? v) => v is Map && v['p'] is String && v['r'] is String &&
 
 bool validMillis(Object? v) => v is int && v >= -8640000000000000 && v <= 8640000000000000;
 
+/// 本机时钟落后时也让新操作排在已见版本之后，不越过 DateTime 的上限。
+int nextSyncTime(int now, int previous) {
+  if (now > previous) return now;
+  return previous >= 8640000000000000 ? 8640000000000000 : previous + 1;
+}
+
 bool validHistory(Object? v) => v is Map && const ['aid', 'cid', 'title', 'img', 'chapter'].every((k) => v[k] is String) && validMillis(v['time']);
 
 bool validUpdate(Object? v) => validHistory(v);
+
+/// 旧快照可省略书号和可选字段。网站操作编号属于当前账号，导入时单独忽略。
+bool validShelfBook(String aid, Object? v) {
+  if (aid.isEmpty || v is! Map || (v['aid'] != null && v['aid'] != aid)) return false;
+  final cats = v['cats'];
+  return const ['title', 'img', 'name'].every((k) => v[k] == null || v[k] is String) &&
+      const ['added', 'ts'].every((k) => v[k] == null || validMillis(v[k])) &&
+      (v['done'] == null || v['done'] is bool) &&
+      (cats == null || cats is List && cats.every((c) => c is String));
+}
+
+bool validShelfCategory(Object? v) =>
+    v is Map && v['id'] is String && (v['id'] as String).isNotEmpty && v['name'] is String && (v['ts'] == null || validMillis(v['ts']));
 
 /// 旧词条可省略书号和可选字段，名称、别名等不能把错误类型带进人物词典。
 bool validCharacter(Object? v, String aid) {

@@ -13,30 +13,40 @@ import '../text.dart';
 /// 选分类（可多选，一个都不选就是"默认"）。取消返回 null。
 Future<List<String>?> pickCategories(BuildContext context, List<LibCategory> cats, List<String> initial) {
   final chosen = {...initial};
+
+  // 手动滚动或从按钮循环切回时，Tab 的目标可能在视口另一侧。只在焦点改变时把它滚回可见范围。
+  void showFocusedTile(bool focused) {
+    if (focused) FocusManager.instance.primaryFocus?.context?.findRenderObject()?.showOnScreen();
+  }
+
   return showDialog<List<String>>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setState) => AlertDialog(
         title: const Text('选择分类'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // 一个分类都不选就是放在"默认"；勾它会清掉其他分类
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('默认（不分类）'),
-                value: chosen.isEmpty,
-                onChanged: (v) => setState(chosen.clear),
-              ),
-              for (final c in cats)
+        content: FocusTraversalGroup(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // 一个分类都不选就是放在"默认"；勾它会清掉其他分类
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: Text(c.name),
-                  value: chosen.contains(c.id),
-                  onChanged: (v) => setState(() => v! ? chosen.add(c.id) : chosen.remove(c.id)),
+                  title: const Text('默认（不分类）'),
+                  value: chosen.isEmpty,
+                  onFocusChange: showFocusedTile,
+                  onChanged: (v) => setState(chosen.clear),
                 ),
-            ],
+                for (final c in cats)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(c.name),
+                    value: chosen.contains(c.id),
+                    onFocusChange: showFocusedTile,
+                    onChanged: (v) => setState(() => v! ? chosen.add(c.id) : chosen.remove(c.id)),
+                  ),
+              ],
+            ),
           ),
         ),
         actions: [

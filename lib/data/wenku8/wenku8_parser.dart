@@ -64,7 +64,6 @@ class Wenku8Parser {
   static final _ridRe = RegExp(r'rid=(\d+)');
   static final _uidRe = RegExp(r'uid=(\d+)');
   static final _digitsRe = RegExp(r'^\d+$');
-  static final _trimEdgesRe = RegExp(r'^[\n\s]*|[\n\s]*$');
   static final _paraSplitRe = RegExp(r'\n\s*\n');
 
   static String? _listAid(String href) {
@@ -382,17 +381,23 @@ class Wenku8Parser {
     if (!shelfMarker && table.querySelector('input[name="checkid[]"]') == null) _throwUnexpected(doc, error);
     final novels = <BookshelfNovelInfo>[];
     final aids = <String>{};
+    final bids = <String>{};
     for (final row in table.getElementsByTagName('tr')) {
       final tds = row.children.where((e) => e.localName == 'td').toList();
-      if (row.querySelector('th') != null || (tds.isNotEmpty && tds.first.classes.contains('foot'))) continue;
       final checkbox = row.querySelector('input[name="checkid[]"]');
-      if (checkbox == null && row.attributes.containsKey('align') && tds.any((e) => _bookNameHeader.hasMatch(e.text))) continue;
+      if (checkbox == null && row.querySelector('a[href*="aid="]') == null) {
+        if (row.querySelector('th') != null || (tds.isNotEmpty && tds.first.classes.contains('foot'))) continue;
+        if (row.attributes.containsKey('align') && tds.any((e) => _bookNameHeader.hasMatch(e.text))) continue;
+      }
       final bid = checkbox?.attributes['value'] ?? '';
       final link = tds.length >= 2 ? tds[1].querySelector('a') : null;
       final bookUrl = link?.attributes['href'] ?? '';
-      final aid = Uri.tryParse(bookUrl)?.queryParameters['aid'] ?? '';
+      final params = Uri.tryParse(bookUrl)?.queryParametersAll;
+      final aid = params?['aid']?.singleOrNull ?? '';
+      final linkBids = params?['bid'];
       final title = link?.text.trim() ?? '';
-      if (!_digitsRe.hasMatch(bid) || !_digitsRe.hasMatch(aid) || title.isEmpty || !aids.add(aid)) _throwUnexpected(doc, error);
+      if (!_digitsRe.hasMatch(bid) || !bids.add(bid) || (linkBids != null && linkBids.singleOrNull != bid)) _throwUnexpected(doc, error);
+      if (!_digitsRe.hasMatch(aid) || title.isEmpty || !aids.add(aid)) _throwUnexpected(doc, error);
       novels.add(BookshelfNovelInfo(bid: bid, aid: aid, url: bookUrl, title: title, img: coverUrl(aid)));
     }
     return Bookshelf(list: novels, classId: classId.toString());
@@ -512,6 +517,26 @@ class Wenku8Parser {
     }
   }
 
+  // 与 ECMAScript 的 \s 一致，包含 BOM，保留 String.trim() 会移除的 U+0085。
+  static bool _isChapterWhitespace(int unit) => switch (unit) {
+    >= 0x09 && <= 0x0D || 0x20 || 0xA0 || 0x1680 => true,
+    >= 0x2000 && <= 0x200A || 0x2028 || 0x2029 || 0x202F || 0x205F || 0x3000 || 0xFEFF => true,
+    _ => false,
+  };
+
+  // 从两端扫描，避免在段内长空白的每个位置重试 \s+$。
+  static String _trimChapterEdges(String text) {
+    var start = 0;
+    var end = text.length;
+    while (start < end && _isChapterWhitespace(text.codeUnitAt(start))) {
+      start++;
+    }
+    while (end > start && _isChapterWhitespace(text.codeUnitAt(end - 1))) {
+      end--;
+    }
+    return text.substring(start, end);
+  }
+
   /// 章节正文：文本（段落首行缩进）+ 插图地址列表。
   static Content chapterContent(String html) {
     final doc = parse(html);
@@ -529,7 +554,7 @@ class Wenku8Parser {
 
     contentElement.querySelectorAll('ul#contentdp').forEach((e) => e.remove());
 
-    final String trimmed = contentElement.text.replaceAll(_trimEdgesRe, '');
+    final String trimmed = _trimChapterEdges(contentElement.text);
     final paragraphs = trimmed.split(_paraSplitRe).map((paragraph) {
       if (paragraph.trim().isEmpty) return '';
       final lines = paragraph.split('\n');
@@ -538,8 +563,12 @@ class Wenku8Parser {
     });
 
     String text = paragraphs.join('\n\n').trim();
-    for (final src in images) {
-      text = text.replaceAll(src, '');
+    // 正文缺少所有插图共有的前缀时，只需扫描一次。否则按原顺序移除，前一次移除可能拼出后一个地址。
+    final canSkipRemoval = images.length > 1 && images.every((src) => src.startsWith('https://')) && !text.contains('https://');
+    if (!canSkipRemoval) {
+      for (final src in images) {
+        text = text.replaceAll(src, '');
+      }
     }
     if (text.isEmpty && images.isEmpty) throw const Wenku8UnexpectedPageException('chapter: empty content');
     return Content(text: text, images: images);

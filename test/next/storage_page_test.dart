@@ -27,14 +27,16 @@ class _Images implements ImageStore {
 void main() {
   late Directory dir;
 
-  setUpAll(() async {
+  setUp(() async {
     dir = await Directory.systemTemp.createTemp('ark_storage_test');
     Hive.init(dir.path);
     await Hive.openBox('session');
     await ChapterCache.open();
+    await ChapterCache.ensureTextReady();
+    await ChapterCache.ensurePagesReady();
   });
 
-  tearDownAll(() async {
+  tearDown(() async {
     await Hive.close();
     await dir.delete(recursive: true);
   });

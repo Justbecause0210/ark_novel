@@ -787,14 +787,25 @@ class TxtBuilder {
     try {
       final sink = tmpFile.openWrite(encoding: utf8);
       try {
-        sink.writeln(safeTitle);
-        if (safeAuthor.isNotEmpty) sink.writeln('作者：$safeAuthor');
+        // 合并短段，写满一批就等文件接收，避免大章在 IOSink 中排队堆积。
+        const batchSize = 16 * 1024;
+        final buf = StringBuffer()..writeln(safeTitle);
+        Future<void> flush() async {
+          if (buf.isEmpty) return;
+          sink.write(buf);
+          buf.clear();
+          await sink.flush();
+        }
+
+        if (safeAuthor.isNotEmpty) buf.writeln('作者：$safeAuthor');
         if (safeDesc.isNotEmpty) {
-          sink
+          buf
             ..writeln()
             ..writeln('简介：')
             ..writeln(safeDesc);
         }
+        // openWrite 异步打开文件，先写入书头并等待结果，避免等首章时打开错误无人接收。
+        await flush();
 
         final nonEmptyVols = [
           for (final v in volumes)
@@ -808,30 +819,45 @@ class TxtBuilder {
           var first = true;
           await for (final ch in _checkedChapters(vol)) {
             if (first && volTitle.isNotEmpty && (nonEmptyVols.length > 1 || volTitle != '正文')) {
-              sink
+              buf
                 ..writeln()
                 ..writeln(volTitle);
             }
             first = false;
             done++;
             final chTitle = ch.title.trim();
-            sink
+            buf
               ..writeln()
               ..writeln(chTitle.isEmpty ? '第 $done 章' : chTitle)
               ..writeln();
-            for (final rawLine in ch.text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n')) {
+            for (final rawLine in LineSplitter.split(ch.text)) {
               final line = rawLine.replaceFirst(_leadingSpaceRe, '').trimRight();
               if (line.isEmpty) continue;
-              sink.writeln('　　$line');
+              if (buf.length + line.length + 3 > batchSize) await flush();
+              buf.write('　　');
+              var start = 0;
+              while (line.length - start > batchSize) {
+                var end = start + batchSize;
+                // 超长段分批编码时不要拆开 UTF-16 代理对。
+                if ((line.codeUnitAt(end - 1) & 0xfc00) == 0xd800) end--;
+                buf.write(line.substring(start, end));
+                await flush();
+                start = end;
+              }
+              buf.writeln(line.substring(start));
             }
-            await sink.flush();
+            await flush();
             onProgress?.call(done, totalChapters);
           }
         }
-        await sink.flush();
-      } finally {
-        await sink.close();
+      } catch (_) {
+        // 写入失败时底层可能已经关闭，保留最初的异常和堆栈。
+        try {
+          await sink.close();
+        } catch (_) {}
+        rethrow;
       }
+      await sink.close();
       await tmpFile.rename(outFile.path);
     } catch (_) {
       try {

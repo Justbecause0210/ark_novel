@@ -197,6 +197,10 @@ void main() {
       await ChapterCache.open();
     });
 
+    setUp(() async {
+      await Hive.box('session').clear();
+    });
+
     tearDownAll(() async {
       await Hive.close();
       if (dir.existsSync()) dir.deleteSync(recursive: true);
@@ -216,7 +220,6 @@ void main() {
       await ReadingStats.deleteBook('cow');
       await ReadingStats.addSeconds('cow', 4, cid: 'b', at: now);
       expect(ReadingStats.chapterSeconds('cow'), {'b': {'2026-01-01': 4}});
-      await box.clear();
     });
 
     test('年度时长仅取当年，估算字数仍使用所有年份的阅读速度', () async {
@@ -238,7 +241,6 @@ void main() {
       expect(yearlyReportPixelRatio(const Size(400, 500)), 2);
       final ratio = yearlyReportPixelRatio(const Size(1000, 16000));
       expect((1000 * ratio).ceil() * (16000 * ratio).ceil(), lessThanOrEqualTo(6 << 20));
-      await box.clear();
     });
 
     test('同一轮统计汇总复用设备数据，下一轮能读到新合并的统计', () async {
@@ -258,7 +260,6 @@ void main() {
       final prevYearKey = '${now.year - 1}-05-10';
       await t.runAsync(() async {
         final box = Hive.box('session');
-        await box.clear();
         await box.put('vols:10', [
           {'t': '第一卷', 'c': ['1'], 'i': null},
         ]);

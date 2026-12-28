@@ -215,10 +215,43 @@ final _chapterSource = Provider.autoDispose.family<_ChapterSource, (String, Stri
 // 切回简体后应用会释放全局词表。只在有摘录需要跨字形匹配的阅读页里保留它。
 final _highlightDictionary = FutureProvider.autoDispose<Hant>((ref) => Hant.loaded ?? Hant.load(), retry: (_, _) => null);
 
+/// 仅复用 HighlightStore.forChapter 的不可变快照。正文替换、摘录编辑都会换对象，
+/// 按章节、快照和词典分别用弱键，避免保留旧标注、整章正文或已卸载的词表。
+class _HighlightPlacement {
+  static var _byChapter = Expando<Expando<_HighlightPlacement>>();
+  static final _noDictionary = Object();
+  final _byDictionary = Expando<List<HighlightEntry>>();
+  bool? _missing;
+
+  static _HighlightPlacement _of(Chapter chapter, List<HighlightEntry> entries) {
+    final byEntries = _byChapter[chapter] ??= Expando();
+    return byEntries[entries] ??= _HighlightPlacement();
+  }
+
+  static bool hasMissing(Chapter chapter, List<HighlightEntry> entries) {
+    final text = chapter.text;
+    return _of(chapter, entries)._missing ??= entries.any((h) => h.quote.isNotEmpty &&
+        !(h.start >= 0 && h.start <= text.length && text.startsWith(h.quote, h.start)) && !text.contains(h.quote));
+  }
+
+  static List<HighlightEntry> place(Chapter chapter, List<HighlightEntry> entries, Hant? hant) {
+    if (entries.isEmpty) return entries;
+    final cache = _of(chapter, entries)._byDictionary;
+    final key = hant ?? _noDictionary;
+    final hit = cache[key];
+    if (hit != null) return hit;
+    final placed = placeHighlights(chapter.text, entries, hant: hant);
+    return cache[key] = identical(placed, entries) ? entries : List<HighlightEntry>.unmodifiable(placed);
+  }
+
+  static void clear() => _byChapter = Expando();
+}
+
 /// 收缩章节内存保活队列：[clearAll] 为 true（如内存压力告警）时关闭全部保活章节；
 /// 为 false（如退出阅读器）时仅保留最新 1 章，其余立即关闭释放。
 void trimReaderChapterCache({bool clearAll = false}) {
   ReplaceRules.clearColorCache();
+  if (clearAll) _HighlightPlacement.clear();
   final keep = clearAll ? 0 : 1;
   final toClose = <({Object link, VoidCallback close, Timer timer})>[];
   while (_keptChapters.length > keep) {
@@ -331,7 +364,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
   // 繁体：先转正文，规则也转成繁体再套，简体、繁体下做的替换和高亮都能匹配上
   final hant = hantOn ? await Hant.load() : null;
   final rules = hant == null ? null : ReplaceRules.traditionalView(hant);
-  final text = formatChapter(ReplaceRules.apply(hant?.convert(raw.text) ?? raw.text, rules));
+  final text = formatChapter(ReplaceRules.apply(hant?.convert(raw.text) ?? raw.text, rules, key.$1));
   return Chapter.marked(text, raw.images, key.$1, rules: rules);
 });
 

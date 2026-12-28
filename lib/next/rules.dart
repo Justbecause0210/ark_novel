@@ -45,6 +45,8 @@ class ReplaceRule {
 
   String get label => name.isEmpty ? pattern : name;
 
+  bool replacesIn(String bookId) => enabled && kind == RuleKind.replace && pattern.isNotEmpty && (aid.isEmpty || aid == bookId);
+
   /// 选字规则按词保存，跨段的空白、换行和缩进视为同一处分隔。
   static final _space = RegExp(r'[\s　]+');
   static String selectionPattern(String text) => text.split(_space).where((s) => s.isNotEmpty).map(RegExp.escape).join(r'\s*');
@@ -293,11 +295,11 @@ class ReplaceRules {
     return _compiled[pattern] = RegExp(pattern, multiLine: true);
   }
 
-  /// 依次套用启用的替换规则；替换串里可用 `$1` 引用分组。无效的规则直接跳过。
-  static String apply(String text, [List<ReplaceRule>? rules]) {
+  /// 依次套用启用的替换规则，未指定书号时只使用全局规则。替换串里可用 `$1` 引用分组。
+  static String apply(String text, [List<ReplaceRule>? rules, String aid = '']) {
     var out = text;
     for (final r in rules ?? allView()) {
-      if (!r.enabled || r.kind != RuleKind.replace || r.pattern.isEmpty) continue;
+      if (!r.replacesIn(aid)) continue;
       try {
         final re = _regex(r.pattern);
         if (!r.replacement.contains('\$')) {

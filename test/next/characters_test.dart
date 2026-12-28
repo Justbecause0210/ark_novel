@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:ark_novel/models/cat_chapter.dart';
@@ -213,6 +214,118 @@ void main() {
       expect(RuleNotes.of(aid), isEmpty);
     });
 
+    group('批量切换人物高亮', () {
+      const aid = 'toggle';
+      final future = DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch;
+      Map<String, Object?> character(String id, String ruleId, {String? name}) =>
+          BookCharacter(id: id, aid: aid, name: name ?? id, ruleId: ruleId, ts: 10).toMap();
+      Map<String, Object> rule(String id, {bool enabled = true, RuleKind kind = RuleKind.highlight, int ts = 20}) =>
+          {'id': id, 'a': aid, 'p': '原文$id', 'r': '', 'k': kind.index, 'e': enabled, 'c': 1, 'n': '', 'ts': ts};
+
+      test('默认绑定只移除关闭的规则，保留同 ID 中已启用的变色规则和备注版本', () async {
+        final box = Hive.box('session');
+        await box.putAll({
+          'chars:$aid': [
+            character('a', 'chr_a'),
+            character('b', 'chr_b'),
+            character('c', 'chr_c'),
+            character('d', ''),
+            character('empty', 'chr_empty', name: ' '),
+          ],
+          'rules': [
+            rule('chr_a', enabled: false),
+            rule('chr_b', kind: RuleKind.replace),
+            rule('chr_c', enabled: false),
+            rule('other')..['a'] = 'other',
+            rule('chr_a', ts: future),
+            rule('chr_b', kind: RuleKind.color),
+            rule('chr_c', kind: RuleKind.replace),
+            rule('chr_empty'),
+          ],
+          'sync:tomb': {'r:chr_c': future},
+        });
+        await RuleNotes.set(aid, 'chr_a', '保留备注');
+        final meta = box.get('noteMeta:$aid');
+        final seen = <String>[];
+        bool want(BookCharacter c) {
+          seen.add(c.id);
+          return c.id != 'a';
+        }
+
+        await BookCharacters.setHighlightForAll(aid, predicate: want);
+        expect(seen, ['a', 'b', 'c', 'd']);
+        expect(BookCharacters.of(aid).map((c) => c.ruleId), ['', 'chr_b', 'chr_c', 'chr_d']);
+        expect(BookCharacters.of(aid)[1].ts, 10);
+        final rules = ReplaceRules.allView();
+        expect(rules.map((r) => r.id), ['chr_b', 'chr_c', 'other', 'chr_b', 'chr_c', 'chr_empty', 'chr_d']);
+        expect(rules.map((r) => r.pattern), ['原文chr_b', 'c', '原文other', '原文chr_b', '原文chr_c', '原文chr_empty', 'd']);
+        expect(rules[3].kind, RuleKind.color);
+        expect(SyncMerge.tombs(), {'r:chr_c': future, 'r:chr_a': future});
+        expect(box.get('rules')[1]['ts'], future + 1);
+        expect(RuleNotes.of(aid), {'chr_a': '保留备注'});
+        expect(box.get('noteMeta:$aid'), same(meta));
+
+        final versions = (BookCharacters.changes.value, ReplaceRules.changes.value);
+        seen.clear();
+        await BookCharacters.setHighlightForAll(aid, predicate: want);
+        expect(seen, ['a', 'b', 'c', 'd']);
+        expect((BookCharacters.changes.value, ReplaceRules.changes.value), versions);
+      });
+
+      test('重复人物 ID 先解绑再开启时，旧规则全部删除，新规则排到末尾', () async {
+        final box = Hive.box('session');
+        await box.putAll({
+          'chars:$aid': [character('a', 'chr_a'), character('a', '', name: '新名')],
+          'rules': [rule('chr_a'), rule('other'), rule('chr_a')],
+        });
+        await BookCharacters.setHighlightForAll(aid, predicate: (c) => c.name == '新名');
+        expect(BookCharacters.of(aid).map((c) => c.ruleId), ['', 'chr_a']);
+        expect(ReplaceRules.allView().map((r) => (r.id, r.pattern)), [('other', '原文other'), ('chr_a', '新名')]);
+        expect(SyncMerge.tombs(), isEmpty);
+      });
+
+      test('自定义共用绑定仍逐条合并冲突备注，最后一个人物解绑时才删除规则', () async {
+        final box = Hive.box('session');
+        await box.putAll({
+          'chars:$aid': [character('a', 'chr_b'), character('b', 'chr_b')],
+          'rules': [rule('chr_b')],
+          'notes:$aid': {'chr_a': '原有', 'chr_b': '共用'},
+        });
+        await BookCharacters.setHighlightForAll(aid, predicate: (c) => c.id == 'b');
+        expect(ReplaceRules.allView().single.id, 'chr_b');
+        expect(RuleNotes.of(aid), {'chr_a': '原有\n\n共用', 'chr_b': '共用'});
+        await BookCharacters.setHighlightForAll(aid, predicate: (_) => false);
+        expect(ReplaceRules.allView(), isEmpty);
+        expect(RuleNotes.of(aid), {'chr_a': '原有\n\n共用', 'chr_b': '共用'});
+      });
+
+      test('回调中途抛错不写入已处理的变更，解除缺失绑定不重写规则', () async {
+        final box = Hive.box('session');
+        await box.putAll({
+          'chars:$aid': [character('b', 'chr_b'), character('a', 'chr_a'), character('c', '')],
+          'rules': [rule('chr_b')],
+        });
+        final before = box.toMap();
+        final versions = (BookCharacters.changes.value, ReplaceRules.changes.value);
+        final seen = <String>[];
+        await expectLater(
+          BookCharacters.setHighlightForAll(aid, predicate: (c) {
+            seen.add(c.id);
+            if (c.id == 'a') throw StateError('中断');
+            return false;
+          }),
+          throwsStateError,
+        );
+        expect(seen, ['b', 'a']);
+        expect(box.toMap(), before);
+        expect((BookCharacters.changes.value, ReplaceRules.changes.value), versions);
+        await BookCharacters.setHighlightForAll(aid, predicate: (c) => c.id == 'b');
+        expect(BookCharacters.byId(aid, 'a')!.ruleId, isEmpty);
+        expect(ReplaceRules.changes.value, versions.$2);
+        expect(SyncMerge.tombs(), isEmpty);
+      });
+    });
+
     test('共用规则的人物分别换绑和删除时保留共用笔记，迁移遇到同键两份正文时均可找回', () async {
       const aid = 'shared';
       final first = await BookCharacters.upsert(const BookCharacter(id: '1', aid: aid, name: '甲', ruleId: 'shared'), note: '共用备注');
@@ -316,6 +429,73 @@ void main() {
 
       // 西式音译名中点拆分
       expect(out[5], containsAll(['艾莉丝', '格雷拉特']));
+    });
+
+    group('批量推导人物称呼', () {
+      ({String name, String originalName, String spacedName, String role, List<String> aliases}) entry(
+        String name, {
+        String role = CharacterRole.support,
+        List<String> aliases = const [],
+      }) => (name: name, originalName: '', spacedName: '', role: role, aliases: aliases);
+
+      test('亲属称谓参与各长度姓氏的冲突判断，与词条顺序无关', () {
+        final batch = [
+          entry('　小佐内（母） '),
+          entry('小佐直树'),
+          entry('小佐内由纪'),
+          entry(' 堂岛母 ', role: CharacterRole.main),
+          entry('堂岛健吾', role: CharacterRole.main),
+          entry('阿尔·赛斯'),
+          entry('阿尔 和真'),
+          entry('格雷拉特夫人'),
+          entry('艾莉丝·格雷拉特'),
+        ];
+        final expected = [
+          <String>[],
+          ['直树'],
+          ['由纪'],
+          <String>[],
+          ['健吾'],
+          ['赛斯', '阿尔'],
+          ['和真'],
+          <String>[],
+          ['艾莉丝'],
+        ];
+        expect(BookCharacter.deriveCallNamesForBatch(batch), expected);
+        expect(BookCharacter.deriveCallNamesForBatch(batch.reversed.toList()), expected.reversed.toList());
+      });
+
+      test('共享名字只归唯一主角，保留原别名顺序且不派生他人全名', () {
+        final batch = [
+          entry('温水和彦', role: CharacterRole.main, aliases: [' 小温 ', '温水 和彦', '温水', '小温']),
+          entry('堂岛和彦'),
+          entry('雪之下雪乃', role: CharacterRole.main, aliases: ['阿雪']),
+          entry('　雪之下 '),
+          entry(' 雪乃 ', role: CharacterRole.setting),
+        ];
+        expect(BookCharacter.deriveCallNamesForBatch(batch), [
+          ['小温', '温水', '和彦'],
+          ['堂岛'],
+          ['阿雪'],
+          <String>[],
+          <String>[],
+        ]);
+      });
+
+      test('同名词条分别计数，同一词条的姓氏只计一次', () {
+        final batch = [
+          entry('堂岛健吾'),
+          entry('堂岛健吾', role: CharacterRole.main),
+          entry('小佐内由纪', role: CharacterRole.main),
+          entry(' 小佐内由纪 ', role: CharacterRole.main),
+        ];
+        expect(BookCharacter.deriveCallNamesForBatch(batch), [
+          <String>[],
+          ['堂岛', '健吾'],
+          <String>[],
+          <String>[],
+        ]);
+      });
     });
 
     test('批量分层高亮、整理已有别名与批量删除', () async {
@@ -511,20 +691,90 @@ void main() {
       expect(third.length, 2);
     });
 
-    test('本地头像目录索引：ensureAvatarDirLoaded 扫描建索引，增删同步维护且不回退 existsSync', () async {
+    void mockAvatarDir(Future<String> Function(MethodCall) handler) {
       TestWidgetsFlutterBinding.ensureInitialized();
       BookCharacters.resetAvatarCacheForTest();
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-        const MethodChannel('plugins.flutter.io/path_provider'),
-        (_) async => tmp.path,
-      );
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, handler);
       addTearDown(() {
         BookCharacters.resetAvatarCacheForTest();
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-          const MethodChannel('plugins.flutter.io/path_provider'),
-          null,
-        );
+        messenger.setMockMethodCallHandler(channel, null);
       });
+    }
+
+    test('同步清理缺失的头像不重复遍历其他书的人物，存在的头像仍在删除前复查', () async {
+      mockAvatarDir((_) async => tmp.path);
+      final file = File('${tmp.path}/char_avatar/hero.png')..createSync(recursive: true);
+      final box = Hive.box('session');
+      const avatars = {'a': 'old/missing.png', 'b': r'C:\old\hero.png', 'c': 'missing2.png'};
+      var reads = 0;
+      final retained = UnmodifiableListView(Iterable.generate(1, (_) {
+        reads++;
+        return const BookCharacter(id: 'kept', aid: '2', name: '保留').toMap();
+      }));
+      await box.putAll({
+        'chars:1': [for (final e in avatars.entries) BookCharacter(id: e.key, aid: '1', name: '待清理', localAvatar: e.value).toMap()],
+        'chars:2': retained,
+      });
+      reads = 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await SyncMerge.merge({
+        'v': 3,
+        'device': 'peer',
+        'at': now,
+        'tomb': {for (final id in avatars.keys) 'ch:1:$id': now},
+      }, deviceId: 'local');
+      expect(reads, 2, reason: '合并时统一检查一次，只有 hero.png 需要在删除前再检查一次');
+      expect(BookCharacters.of('1'), isEmpty);
+      expect(file.existsSync(), isFalse);
+      expect(BookCharacters.localAvatarFileSync('hero.png'), isNull);
+    });
+
+    test('等待头像目录加载期间其他书新增了引用，清理时保留文件', () async {
+      final file = File('${tmp.path}/char_avatar/hero.png')..createSync(recursive: true);
+      mockAvatarDir((_) async {
+        await Hive.box('session').put('chars:2', [const BookCharacter(id: 'kept', aid: '2', name: '保留', localAvatar: r'C:\old\hero.png').toMap()]);
+        return tmp.path;
+      });
+      await BookCharacters.deleteLocalAvatar('old/hero.png');
+      expect(BookCharacters.localAvatarFileSync('hero.png'), isNotNull);
+      expect(file.existsSync(), isTrue);
+    });
+
+    test('连续清理时跳过缺失头像，下一张仍能看到等待期间写入的引用', () async {
+      mockAvatarDir((_) async => tmp.path);
+      final file = File('${tmp.path}/char_avatar/hero.png')..createSync(recursive: true);
+      await BookCharacters.ensureAvatarDirLoaded();
+      Future<void> cleanup() async {
+        await BookCharacters.deleteLocalAvatar('missing.png');
+        await BookCharacters.deleteLocalAvatar('hero.png');
+      }
+
+      final pending = cleanup();
+      // 目录已缓存，原先的目录查询和空删除各让出一次微任务。
+      await Future<void>.value();
+      await Future<void>.value();
+      await Hive.box('session').put('chars:2', [const BookCharacter(id: 'kept', aid: '2', name: '保留', localAvatar: 'hero.png').toMap()]);
+      await pending;
+      expect(file.existsSync(), isTrue);
+    });
+
+    test('首次获取头像目录失败时保留文件，再次清理时重试加载', () async {
+      final file = File('${tmp.path}/char_avatar/hero.png')..createSync(recursive: true);
+      var attempts = 0;
+      mockAvatarDir((_) async {
+        if (++attempts == 1) throw PlatformException(code: 'unavailable');
+        return tmp.path;
+      });
+      await BookCharacters.deleteLocalAvatar('hero.png');
+      expect(file.existsSync(), isTrue);
+      await BookCharacters.deleteLocalAvatar('hero.png');
+      expect(file.existsSync(), isFalse);
+    });
+
+    test('本地头像目录索引：ensureAvatarDirLoaded 扫描建索引，增删同步维护且不回退 existsSync', () async {
+      mockAvatarDir((_) async => tmp.path);
 
       final fileName = await BookCharacters.saveLocalAvatar('hero1', Uint8List.fromList([1, 2, 3, 4]));
       final resolved = BookCharacters.localAvatarFileSync(fileName);
